@@ -238,6 +238,135 @@ int32_t halo_net_socket(int32_t family, int32_t type, int32_t protocol)
     return succeed(descriptor);
 }
 
+/* The internet tunnel's IPv6 calls use compact addresses rather than the
+   game's Winsock sockaddr. Resolve each guest pointer before BSD sees it. */
+int32_t halo_net_socket_udp6(uint32_t address, uint16_t port, uint32_t bound_port)
+{
+    const uint8_t *bind_address = address ? resolve(address, 16) : NULL;
+    uint16_t *actual_port = bound_port ? resolve(bound_port, sizeof(uint16_t)) : NULL;
+    struct sockaddr_in6 local;
+    socklen_t local_length = sizeof(local);
+    int only = 1;
+    int descriptor;
+
+    if ((address && !bind_address) || (bound_port && !actual_port))
+        return bad_pointer();
+    descriptor = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (descriptor < 0)
+        return fail();
+    quiet_socket(descriptor);
+    memset(&local, 0, sizeof(local));
+    local.sin6_len = sizeof(local);
+    local.sin6_family = AF_INET6;
+    local.sin6_port = port;
+    if (bind_address)
+        memcpy(&local.sin6_addr, bind_address, 16);
+    if (setsockopt(descriptor, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof(only)) < 0 ||
+        bind(descriptor, (struct sockaddr *)&local, sizeof(local)) < 0 ||
+        getsockname(descriptor, (struct sockaddr *)&local, &local_length) < 0 ||
+        fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL, 0) | O_NONBLOCK) < 0)
+    {
+        fail();
+        close(descriptor);
+        return -1;
+    }
+    if (actual_port)
+        *actual_port = local.sin6_port;
+    g_last_error = 0;
+    return descriptor;
+}
+
+int32_t halo_net_socket_sendto6(int32_t descriptor, uint32_t buffer, int32_t length, uint32_t address, uint16_t port)
+{
+    const void *data = resolve(buffer, length > 0 ? (size_t)length : 1);
+    const uint8_t *target = resolve(address, 16);
+    struct sockaddr_in6 to;
+
+    if (!data || !target || length < 0)
+        return bad_pointer();
+    memset(&to, 0, sizeof(to));
+    to.sin6_len = sizeof(to);
+    to.sin6_family = AF_INET6;
+    to.sin6_port = port;
+    memcpy(&to.sin6_addr, target, 16);
+    return succeed((int)sendto(descriptor, data, (size_t)length, 0, (struct sockaddr *)&to, sizeof(to)));
+}
+
+int32_t halo_net_socket_recvfrom6(int32_t descriptor, uint32_t buffer, int32_t length, uint32_t address, uint32_t port)
+{
+    void *data = resolve(buffer, length > 0 ? (size_t)length : 1);
+    uint8_t *source = resolve(address, 16);
+    uint16_t *source_port = resolve(port, sizeof(uint16_t));
+    struct sockaddr_in6 from;
+    socklen_t from_length = sizeof(from);
+    int result;
+
+    if (!data || !source || !source_port || length < 0)
+        return bad_pointer();
+    memset(&from, 0, sizeof(from));
+    result = (int)recvfrom(descriptor, data, (size_t)length, 0, (struct sockaddr *)&from, &from_length);
+    if (result < 0)
+        return fail();
+    if (from.sin6_family != AF_INET6)
+    {
+        errno = EAFNOSUPPORT;
+        return fail();
+    }
+    memcpy(source, &from.sin6_addr, 16);
+    *source_port = from.sin6_port;
+    return succeed(result);
+}
+
+int32_t halo_net_local_ipv6_address(uint32_t address)
+{
+    static const uint8_t destination[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    uint8_t *result = resolve(address, 16);
+    struct sockaddr_in6 route;
+    socklen_t route_length = sizeof(route);
+    int probe;
+    int found = 0;
+
+    if (!result)
+        return 0;
+    probe = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (probe < 0)
+        return 0;
+    memset(&route, 0, sizeof(route));
+    route.sin6_len = sizeof(route);
+    route.sin6_family = AF_INET6;
+    route.sin6_port = htons(9);
+    memcpy(&route.sin6_addr, destination, 16);
+    if (connect(probe, (struct sockaddr *)&route, sizeof(route)) == 0 &&
+        getsockname(probe, (struct sockaddr *)&route, &route_length) == 0 && route.sin6_family == AF_INET6)
+    {
+        memcpy(result, &route.sin6_addr, 16);
+        found = 1;
+    }
+    close(probe);
+    return found;
+}
+
+int32_t halo_net_ipv6_address_present(uint32_t address)
+{
+    const uint8_t *candidate = resolve(address, 16);
+    struct sockaddr_in6 local;
+    int probe;
+    int present;
+
+    if (!candidate)
+        return 0;
+    probe = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (probe < 0)
+        return 0;
+    memset(&local, 0, sizeof(local));
+    local.sin6_len = sizeof(local);
+    local.sin6_family = AF_INET6;
+    memcpy(&local.sin6_addr, candidate, 16);
+    present = bind(probe, (struct sockaddr *)&local, sizeof(local)) == 0;
+    close(probe);
+    return present;
+}
+
 int32_t halo_net_close(int32_t socket_descriptor)
 {
     return succeed(close(socket_descriptor));

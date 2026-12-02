@@ -398,12 +398,17 @@ static const struct config_setting config_settings[] =
 		"Audio lists it, or \"default\" for the system's (also if it is not found)." },
 
 	{ "input.touch_controls", _config_string, "\"auto\"", "HALO_TOUCH_CONTROLS", _environment_value, _platform_android | _platform_web,
+#ifdef HALO_ANDROID
+		"The on-screen touch controls in a game: \"auto\" hides them for\n"
+		"controller input and brings them back on touch. \"on\" keeps the\n"
+		"gameplay touch buttons visible with a controller. \"off\" turns off\n"
+		"the overlay and its device gyro and vibration. Menus still take taps." },
+#else
 		"The on-screen touch controls in a game: \"auto\" shows them on a\n"
 		"touchscreen while no controller is connected, \"on\" also with a\n"
 		"controller, \"off\" never. A device without a touchscreen never shows\n"
-		"them. The menus take taps in any case. On Android, the carnage\n"
-		"report's CONTINUE and LEAVE buttons follow the same rule (otherwise\n"
-		"it shows its A and B prompt)." },
+		"them. The menus take taps in any case." },
+#endif
 	{ "input.touch_aim_assist", _config_boolean, "true", "HALO_TOUCH_AIM_ASSIST", _environment_value, _platform_android | _platform_web,
 		"The touch controls' swipe aiming gets a controller's aim assist: the\n"
 		"aim slows over a target and follows a moving one. false: none, as a\n"
@@ -565,8 +570,9 @@ static const struct config_setting config_settings[] =
 		"The overshield as this machine draws it: its flare rising up the body as\n"
 		"it charges (2 seconds, 3 from a shield that was down) and staying lit,\n"
 		"its energy slower, green above 200% shield and pink through 200%; on the\n"
-		"arms too with viewmodel_shield; a hit on it plays what the projectile\n"
-		"plays on an Elite's shield. Only what is drawn and heard changes.\n"
+		"arms too with viewmodel_shield, and as faint as a cloak is strong; a hit\n"
+		"on it plays what the projectile plays on an Elite's shield. Only what is\n"
+		"drawn and heard changes.\n"
 		"In a network game, the host's network.shield_effects decides, unless\n"
 		"it is \"players\" (each player's own) or the game is co-op." },
 	{ "display.shield_glow", _config_boolean, "false", "HALO_SHIELD_GLOW", _environment_value, _platform_all,
@@ -662,10 +668,21 @@ static const struct config_setting config_settings[] =
 		"networks whose NAT stops connections: when a player joins this\n"
 		"machine's game, and when joining a game takes too long. False never\n"
 		"asks." },
+	{ "network.ipv6", _config_boolean, "true", "HALO_NET_IPV6", _environment_value, _platform_all,
+		"Let internet play reach machines over IPv6 too, where this machine has\n"
+		"a global IPv6 address: IPv6 has no NAT, so it connects machines whose\n"
+		"carrier NATs stop IPv4 connections. False uses IPv4 alone." },
 	{ "network.public_lobby", _config_boolean, "true", "HALO_NET_PUBLIC_LOBBY", _environment_value, _platform_all,
 		"The server browser: public games are listed through the signalling\n"
 		"brokers, and Join Game > Server Browser shows them. False lists no\n"
 		"game of this machine's and shows none." },
+	{ "network.advertise_version", _config_integer, "0", "HALO_NET_ADVERTISE_VERSION", _environment_value,
+		_platform_all,
+		"When you host: the network version your game says it is of. 0: this\n"
+		"build's. Builds from before this setting join only a host of their own\n"
+		"version: an older one this build plays with (43) lets that version's\n"
+		"players join, and turns away those of this version; this build and\n"
+		"later ones join either. An MCC map's game says 44 at least." },
 	{ "network.host_public", _config_boolean, "true", "HALO_NET_HOST_PUBLIC", _environment_value, _platform_all,
 		"Whether a new game of Create Game > Internet starts as PUBLIC (listed\n"
 		"in everyone's server browser: anyone can see and join it) or, false,\n"
@@ -714,6 +731,13 @@ static const struct config_setting config_settings[] =
 		"Hosting: let the players vote to end the game (\"!endgame\" in the chat;\n"
 		"F1 votes yes, F2 no), counted as a vote to kick. The game ends with its\n"
 		"scores, as sv_end_game ends it." },
+	{ "network.one_team_ends_game", _config_boolean, "true", "HALO_NET_ONE_TEAM_ENDS_GAME", _environment_value,
+		_platform_all,
+		"Hosting: a team game ends as soon as only one team's players are in it\n"
+		"(the Xbox game's rule): one that starts before the other team's players\n"
+		"have loaded, or that they leave. false: it goes on to its score or time\n"
+		"limit; a team out of lives still ends it. A dedicated server goes by\n"
+		"server.one_team_ends_game." },
 	{ "network.votekick_minutes", _config_integer, "5", "HALO_NET_VOTEKICK_MINUTES", _environment_value,
 		_platform_all,
 		"Hosting: the minutes a player must have played on this server to start\n"
@@ -889,12 +913,12 @@ static const struct config_setting config_settings[] =
 		_platform_all,
 		"The server browser lists games of one kind only: \"any\", \"ctf\",\n"
 		"\"slayer\", \"oddball\", \"king\" or \"race\" (its Filters screen)." },
-	{ "network.browser_sort", _config_string, "\"servers\"", "HALO_NET_BROWSER_SORT", _environment_value,
+	{ "network.browser_sort", _config_string, "\"players\"", "HALO_NET_BROWSER_SORT", _environment_value,
 		_platform_all,
-		"The server browser's order: \"servers\" (dedicated servers first, then by\n"
-		"players), \"players\", \"name\", \"map\", \"type\" or \"locked\" (a password's\n"
-		"first); \"-\" before one reverses it (\"-players\"). A column title sorts by\n"
-		"it, and again the other way." },
+		"The server browser's order: \"players\" (the most players first),\n"
+		"\"dedicated\" (dedicated servers first, then by players), \"name\", \"map\",\n"
+		"\"type\" or \"locked\" (a password's first); \"-\" before one reverses it\n"
+		"(\"-players\"). A column title sorts by it, and again the other way." },
 	{ "network.stun_servers", _config_string, "\"stun.l.google.com:19302,stun.cloudflare.com:3478\"",
 		"HALO_NET_STUN", _environment_value, _platform_all,
 		"Public STUN servers that tell this machine its internet address;\n"
@@ -954,6 +978,12 @@ static const struct config_setting config_settings[] =
 		"A team game: \"one\" starts with one team's players (the next joiners\n"
 		"balance), \"both\" waits for a player on each team, \"skip\" skips team\n"
 		"games while one player waits." },
+	{ "server.one_team_ends_game", _config_boolean, "false", "HALO_SERVER_ONE_TEAM_ENDS_GAME", _environment_value,
+		_platform_server,
+		"true: a team game ends as soon as only one team's players are in it, as\n"
+		"the Xbox game's does: one that starts while the other team's players\n"
+		"still load the map, or that they leave. false: it goes on to its score\n"
+		"or time limit; a team out of lives still ends it." },
 	{ "server.team_switch", _config_boolean, "true", "HALO_SERVER_TEAM_SWITCH", _environment_value,
 		_platform_server,
 		"A player in a team game may say \"!switch\" (or \"!team\") in the chat to\n"
@@ -1341,7 +1371,7 @@ static const struct config_setting config_settings[] =
 		"Flush the GPU's pipeline every this many draws: -1 for every 3 on Intel\n"
 		"graphics with Mesa's driver (which can hang without), 0 never." },
 	{ "debug.gpu_stats", _config_boolean, "false", "HALO_GPU_STATS", _environment_set_is_true, _platform_all,
-		"Log the renderer's draw counts once a second." },
+		"Log the renderer's draw counts once a second, and when a map's geometry buffers are made, replaced or released." },
 	{ "debug.gpu_trace_frame", _config_integer, "-1", "HALO_GPU_TRACE", _environment_value, _platform_all,
 		"Log every draw of this frame; -1 none." },
 	{ "debug.gpu_trace_constants", _config_boolean, "false", "HALO_GPU_TRACE_CONSTANTS", _environment_set_is_true, _platform_all,
