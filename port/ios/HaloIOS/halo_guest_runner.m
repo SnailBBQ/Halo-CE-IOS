@@ -3232,6 +3232,10 @@ static void ios_net_log(const char *line)
 static int ios_posix_socket_last_error(void){return halo_net_last_error();}
 static int ios_posix_minus_one(void){return -1;}
 static int ios_posix_zero_int(void){return 0;}
+/* Android's frame hint has no iOS host equivalent; the iOS display loop owns pacing. */
+static void ios_frame_paced(int64_t interval){(void)interval;}
+/* The iOS chat field is managed by UIKit, not SDL text input. */
+static int ios_sdl_text_input_active(uint32_t window){(void)window;return 0;}
 /* UPnP needs a router library the iOS build does not carry; internet play falls back to STUN. */
 static int ios_posix_upnp_forward(uint32_t port, uint32_t preferred_port, uint32_t external_address, uint32_t external_port, uint32_t error_va, int32_t error_size)
 {
@@ -3397,6 +3401,8 @@ static void *resolve_host_import(const char *name)
     MAP("host_crc_checksum", ios_crc_checksum);
     MAP("host_texture_decode_texels", ios_texture_decode_texels);
     MAP("host_frame_phase", ios_frame_phase);
+    MAP("host_frame_paced", ios_frame_paced);
+    MAP("host_sdl_text_input_active", ios_sdl_text_input_active);
     MAP("host_frame_counts", ios_frame_counts);
     MAP("host_silent_advance", ios_silent_advance);
     MAP("host_audio_open", ios_audio_open);
@@ -3519,6 +3525,8 @@ static void *resolve_host_import(const char *name)
         PMAP("register_url_scheme", ios_posix_register_url);
         PMAP("socket_last_error", ios_posix_socket_last_error);
         PMAP("local_ipv4_address", halo_net_local_ipv4);
+        PMAP("local_ipv6_address", halo_net_local_ipv6_address);
+        PMAP("ipv6_address_present", halo_net_ipv6_address_present);
         PMAP("resolve_ipv4", halo_net_resolve_ipv4);
         PMAP("socket", halo_net_socket);
         PMAP("socket_close", halo_net_close);
@@ -3528,6 +3536,9 @@ static void *resolve_host_import(const char *name)
         PMAP("socket_accept", halo_net_accept);
         PMAP("socket_send", halo_net_send);
         PMAP("socket_sendto", halo_net_sendto);
+        PMAP("socket_udp6", halo_net_socket_udp6);
+        PMAP("socket_sendto6", halo_net_socket_sendto6);
+        PMAP("socket_recvfrom6", halo_net_socket_recvfrom6);
         PMAP("socket_recv", halo_net_recv);
         PMAP("socket_recvfrom", halo_net_recvfrom);
         PMAP("socket_shutdown", halo_net_shutdown);

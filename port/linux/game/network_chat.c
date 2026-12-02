@@ -5,10 +5,14 @@ The text chat of network games (port/linux/NETCODE.md), as the PC version
 had it: T (controls.chat) starts a line to everyone, Y (controls.team_chat)
 one to the player's team; Tab, while typing, turns it to everyone, the team
 or the vehicle in turn; Enter sends it, Escape lets it go. A controller's
-D-pad Up (the touch controls' too) opens an on-screen keyboard instead,
-whose keys the stick moves through and A types, a tap types (the
+D-pad Up (a browser's touch controls' too) opens an on-screen keyboard
+instead, whose keys the stick moves through and A types, a tap types (the
 touchscreen), and the controller then drives nothing else (xinput_sdl.c's
-halo_chat_pad_buttons, halo_chat_taps). The lines are
+halo_chat_pad_buttons, halo_chat_taps). On Android the touch controls'
+D-pad Up brings up Android's own keyboard instead
+(halo_chat_system_keyboard), whose keys come as a keyboard's; back or a tap
+elsewhere lets the line go, and the touch controls hide meanwhile, as for
+the chat's keyboard. The lines are
 drawn above the motion sensor, at half the HUD font's size, each with its
 player's name in their team's colour, the host's name white, wrapped to a
 column a little over half the view wide, and fade after a while; where the
@@ -41,18 +45,12 @@ connection's stream, which no other machine can send as the host. A build
 without the chat drops the three kinds as unknown: its players neither send
 nor see lines.
 
-The host's settings (network.text_chat: on, links allowed, or off; off in a
-game a player hosts that is listed in the server browser) go to every
-client (_distributed_message_chat_config). A line they refuse is refused by
-its sender's machine and again by the host, which tells the sender why; a
-client without them (from a host without the chat) has the chat off. A
-client in a public game it joined from the server browser has the chat off
-whatever the host says (a changed host could turn it on): it takes no line
-from it and sends none. A dedicated server is the exception on both sides
-(chat_listing_allows): its network.text_chat holds when it is listed, and
-a client that joined it from a master server's list (an approved
-operator's, by its key, not the listing's own word) follows it.
-display.text_chat hides the chat on this machine.
+The host's settings (network.text_chat: on, links allowed, or off) go to
+every client (_distributed_message_chat_config), in every game: a private
+or LAN one, a public one a player hosts and a dedicated server's alike. A
+line they refuse is refused by its sender's machine and again by the host,
+which tells the sender why; a client without them (from a host without the
+chat) has the chat off. display.text_chat hides the chat on this machine.
 
 The host may type "/mute <player> [minutes]" (20 when it gives none, a day
 at most) or "/unmute <player>", the player as the console's kick finds one
@@ -109,10 +107,6 @@ int platform_clipboard_get(char *text, int size);
 int config_boolean(const char *name);
 const char *config_string(const char *name);
 unsigned long config_changes(void);
-/* p2p_lobby.c's, p2p.c's */
-int p2p_hosting_listed(void);
-int p2p_joined_listed_host(void);
-int p2p_joined_listed_dedicated(void);
 /* server_mode.c's: a dedicated server (halo --server) */
 int halo_server_mode(void);
 void platform_log(char const *format, ...);
@@ -334,6 +328,8 @@ static struct
 	short channel, controller;
 	long player;
 	boolean physical;
+	/* typed on the system's keyboard (Android's), not the chat's own */
+	boolean system_keyboard;
 	char text[CHAT_TEXT_SIZE];
 } chat_input;
 
@@ -416,8 +412,7 @@ static struct
 go as the next starts) */
 static boolean chat_in_game;
 
-/* (system_milliseconds) when "Text chat is off in this game" was last said
-(once a while, however often D-pad Up is pressed) */
+/* throttle the chat availability notice when D-pad Up is held */
 static unsigned long chat_off_noticed_at;
 static boolean chat_off_noticed;
 
@@ -1001,21 +996,7 @@ static boolean chat_host(
 	return game_connection() == _game_connection_network_server;
 }
 
-/* whether a game's text chat may be on: not in a public game (listed in
-the server browser), unless its host is a dedicated server, whose own
-network.text_chat then decides. On the host, listed is its listing and
-dedicated whether it runs halo --server; on a client, listed is the game
-joined from the browser and dedicated whether a master server listed it as
-a dedicated server's */
-static boolean chat_listing_allows(
-	boolean listed,
-	boolean dedicated)
-{
-	return !listed || dedicated;
-}
-
-/* (the host) its chat settings: network.text_chat's, the chat off in a game
-a player hosts that is listed in the server browser */
+/* (the host) its chat settings: network.text_chat's */
 static byte chat_host_config_flags(
 	void)
 {
@@ -1023,8 +1004,7 @@ static byte chat_host_config_flags(
 	byte flags = 0;
 
 	/* (in either case: HALO_NET_TEXT_CHAT=OFF is off) */
-	if (setting && !chat_names_equal(setting, "off") &&
-		chat_listing_allows(p2p_hosting_listed() != 0, halo_server_mode() != 0))
+	if (setting && !chat_names_equal(setting, "off"))
 	{
 		flags |= (byte)FLAG(_chat_config_allowed_bit);
 		if (chat_names_equal(setting, "links"))
@@ -1033,42 +1013,54 @@ static byte chat_host_config_flags(
 	return flags;
 }
 
-/* (a client) whether its game is a public one it joined from the server
-browser (p2p.c): no chat, whatever its host says, unless a master server
-lists it as a dedicated server's (chat_listing_allows) */
-static boolean chat_joined_listed(
-	void)
-{
-	return !chat_host() && p2p_joined_listed_host();
-}
-
-/* the host's chat settings: the host's own, or as it sent them (none, and
-no chat, till it does; none in a public game a player hosts, joined from
-the browser) */
-static byte chat_config_flags(
+/* the host's flags, or NONE until a client receives them; zero means off */
+static short chat_config_flags(
 	void)
 {
 	if (chat_host())
 		return chat_host_config_flags();
-	return chat_config.known && chat_listing_allows(chat_joined_listed(), p2p_joined_listed_dedicated() != 0) ?
-		chat_config.flags : 0;
+	return chat_config.known ? chat_config.flags : NONE;
 }
 
 static void chat_send_to_clients(void *message, byte type, word size);
 
-/* (the host, in a game) its chat settings sent to every client as they
-change, and each CHAT_CONFIG_MILLISECONDS */
+static void chat_send_config(
+	long machine_index,
+	byte flags,
+	short host_machine)
+{
+	struct
+	{
+		struct distributed_message_header header;
+		struct distributed_chat_config config;
+	} message;
+
+	csmemset(&message, 0, sizeof(message));
+	message.config.flags = flags;
+	if (host_machine != NONE)
+	{
+		message.config.flags |= (byte)FLAG(_chat_config_host_machine_bit);
+		message.config.pad[0] = (byte)host_machine;
+	}
+	if (machine_index == NONE)
+		chat_send_to_clients(&message, _distributed_message_chat_config, (word)sizeof(message));
+	else
+		distributed_send_to_machine_reliably(machine_index, &message, _distributed_message_chat_config, 1,
+			(word)sizeof(message));
+}
+
+void network_chat_send_config(
+	long machine_index)
+{
+	chat_send_config(machine_index, chat_host_config_flags(), network_game_client_get_local_machine_index());
+}
+
 static void chat_host_update_config(
 	void)
 {
 	byte flags = chat_host_config_flags();
 	unsigned long now = system_milliseconds();
 	short host_machine = network_game_client_get_local_machine_index();
-	struct
-	{
-		struct distributed_message_header header;
-		struct distributed_chat_config config;
-	} message;
 
 	if (chat_config.known && flags == chat_config.flags &&
 		chat_config.host_named == (host_machine != NONE) &&
@@ -1080,14 +1072,7 @@ static void chat_host_update_config(
 	chat_config.host_named = host_machine != NONE;
 	chat_config.host_machine = host_machine;
 	chat_config.sent = now;
-	csmemset(&message, 0, sizeof(message));
-	message.config.flags = flags;
-	if (host_machine != NONE)
-	{
-		message.config.flags |= (byte)FLAG(_chat_config_host_machine_bit);
-		message.config.pad[0] = (byte)host_machine;
-	}
-	chat_send_to_clients(&message, _distributed_message_chat_config, (word)sizeof(message));
+	chat_send_config(NONE, flags, host_machine);
 }
 
 void network_chat_handle_config(
@@ -1099,6 +1084,8 @@ void network_chat_handle_config(
 	if (game_connection() != _game_connection_network_client || !from_stream)
 		return;
 	csmemcpy(&config, entries, sizeof(config));
+	if (!chat_config.known)
+		chat_off_noticed = FALSE;
 	chat_config.known = TRUE;
 	chat_config.host_named = TEST_FLAG(config.flags, _chat_config_host_machine_bit) != 0;
 	chat_config.host_machine = chat_config.host_named ? (short)config.pad[0] : 0;
@@ -1111,12 +1098,13 @@ word network_chat_config_entry_size(
 	return sizeof(struct distributed_chat_config);
 }
 
-/* what is wrong with a line the host's settings refuse: the chat off, or a
-link where links are not allowed; NULL for none */
+/* why a line cannot be sent; an empty line checks permission to open chat */
 static char const *chat_refused(
-	byte flags,
+	short flags,
 	char const *text)
 {
+	if (flags == NONE)
+		return "Waiting for host chat settings";
 	if (!TEST_FLAG(flags, _chat_config_allowed_bit))
 		return "Text chat is off in this game";
 	if (!TEST_FLAG(flags, _chat_config_links_bit) && chat_text_has_link(text))
@@ -1768,11 +1756,7 @@ void network_chat_handle_down(
 	struct distributed_chat_line line;
 	char text[CHAT_TEXT_SIZE];
 
-	/* (none in a public game a player hosts, joined from the server
-	browser, the host's notices too: its chat is off, whatever the host
-	says; a master's dedicated server's are taken) */
-	if (game_connection() != _game_connection_network_client || !from_stream ||
-		!chat_listing_allows(chat_joined_listed(), p2p_joined_listed_dedicated() != 0))
+	if (game_connection() != _game_connection_network_client || !from_stream)
 		return;
 	csmemcpy(&line, entries, sizeof(line));
 	if (!chat_text_clean(text, line.text, CHAT_TEXT_SIZE))
@@ -1947,6 +1931,9 @@ static void chat_input_end(
 		host_settings_value(CHAT_IOS_KEYBOARD_INDEX, text, CHAT_IOS_LINE_ENDED);
 	}
 #endif
+	if (chat_input.system_keyboard)
+		halo_chat_system_keyboard(FALSE);
+	chat_input.system_keyboard = FALSE;
 	chat_input.active = FALSE;
 	chat_keyboard.open = FALSE;
 	chat_keyboard.opening_buttons = 0;
@@ -2071,14 +2058,51 @@ static void chat_keyboard_update(
 	}
 }
 
+/* a line begun with D-pad Up, a controller's (physical) or the touch
+controls': typed on Android's keyboard where it comes up for the touch
+controls, else on the chat's own */
+static void chat_keyboard_begin(
+	boolean physical)
+{
+	chat_keyboard.opening_buttons = physical ? halo_chat_pad_buttons_for_port(chat_input.controller) :
+		halo_chat_pad_buttons();
+	chat_keyboard.held = 0;
+	if (!physical && halo_chat_system_keyboard(TRUE))
+	{
+		chat_input.system_keyboard = TRUE;
+		error(_error_log, "chat: the system's keyboard opened");
+		return;
+	}
+	chat_keyboard.open = TRUE;
+	error(_error_log, "chat: the on-screen keyboard opened");
+	chat_keyboard.row = 1;
+	chat_keyboard.column = 0;
+	chat_keyboard.shift = FALSE;
+	chat_keyboard.symbols = FALSE;
+	chat_keyboard.repeat_at = 0;
+}
+
+/* the system's keyboard's line: its keys come as a keyboard's
+(network_chat_update), its Enter sends it; closed with back, or a tap
+elsewhere, lets it go (the touch controls, B among them, hide meanwhile:
+touch_input.c) */
+static void chat_system_keyboard_update(
+	void)
+{
+	float x;
+	float y;
+
+	if (halo_chat_system_keyboard_lost() || halo_chat_taps(&x, &y))
+		chat_input_end();
+}
+
 unsigned char network_chat_keyboard_open(
 	void)
 {
 #ifdef HALO_IOS_GUEST
-	/* (the phone's keyboard is up for as long as a line is open) */
 	return chat_input.active;
 #else
-	return chat_input.active && chat_keyboard.open;
+	return chat_input.active && (chat_keyboard.open || chat_input.system_keyboard);
 #endif
 }
 
@@ -2213,15 +2237,15 @@ void network_chat_update(
 		the on-screen keyboard) */
 		if ((pressed || requested_port != NONE || TEST_FLAG(pad_pressed, HALO_CHAT_PAD_UP)) && !console_is_active())
 		{
-			/* (no typing where the host has the chat off: it says so, once a
-			while) */
-			if (!TEST_FLAG(chat_config_flags(), _chat_config_allowed_bit))
+			char const *refused = chat_refused(chat_config_flags(), "");
+
+			if (refused)
 			{
 				if (!chat_off_noticed || now - chat_off_noticed_at >= CHAT_LINE_MILLISECONDS + CHAT_FADE_MILLISECONDS)
 				{
 					chat_off_noticed = TRUE;
 					chat_off_noticed_at = now;
-					chat_add_notice("Text chat is off in this game");
+					chat_add_notice(refused);
 				}
 			}
 			else if (pressed)
@@ -2231,19 +2255,9 @@ void network_chat_update(
 				chat_input_begin(requested_channel, requested_port, requested_port != NONE);
 				if (!chat_input.active) return;
 #ifdef HALO_IOS_GUEST
-				/* The phone's own keyboard opens with the chat line. */
 				error(_error_log, "chat: the phone's keyboard opened");
 #else
-				chat_keyboard.opening_buttons = requested_port != NONE ?
-					halo_chat_pad_buttons_for_port(chat_input.controller) : halo_chat_pad_buttons();
-				chat_keyboard.held = 0;
-				chat_keyboard.open = TRUE;
-				error(_error_log, "chat: the on-screen keyboard opened");
-				chat_keyboard.row = 1;
-				chat_keyboard.column = 0;
-				chat_keyboard.shift = FALSE;
-				chat_keyboard.symbols = FALSE;
-				chat_keyboard.repeat_at = 0;
+				chat_keyboard_begin(requested_port != NONE);
 #endif
 			}
 		}
@@ -2278,6 +2292,8 @@ void network_chat_update(
 #endif
 	if (chat_keyboard.open)
 		chat_keyboard_update(pad_pressed, pad);
+	else if (chat_input.system_keyboard)
+		chat_system_keyboard_update();
 	while (chat_input.active && input_get_key(&key))
 	{
 		switch (key.key_code)
@@ -2335,7 +2351,7 @@ void network_chat_update(
 
 short network_chat_controller(void)
 {
-	return chat_input.active && chat_keyboard.open ? chat_input.controller : NONE;
+	return chat_input.active && (chat_keyboard.open || chat_input.system_keyboard) ? chat_input.controller : NONE;
 }
 
 boolean network_chat_typing(
