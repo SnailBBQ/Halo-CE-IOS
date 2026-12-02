@@ -240,6 +240,15 @@ int32_t halo_net_socket(int32_t family, int32_t type, int32_t protocol)
 
 /* The internet tunnel's IPv6 calls use compact addresses rather than the
    game's Winsock sockaddr. Resolve each guest pointer before BSD sees it. */
+static void ipv6_address_init(struct sockaddr_in6 *address)
+{
+    memset(address, 0, sizeof(*address));
+#ifdef __APPLE__
+    address->sin6_len = sizeof(*address);
+#endif
+    address->sin6_family = AF_INET6;
+}
+
 int32_t halo_net_socket_udp6(uint32_t address, uint16_t port, uint32_t bound_port)
 {
     const uint8_t *bind_address = address ? resolve(address, 16) : NULL;
@@ -255,9 +264,7 @@ int32_t halo_net_socket_udp6(uint32_t address, uint16_t port, uint32_t bound_por
     if (descriptor < 0)
         return fail();
     quiet_socket(descriptor);
-    memset(&local, 0, sizeof(local));
-    local.sin6_len = sizeof(local);
-    local.sin6_family = AF_INET6;
+    ipv6_address_init(&local);
     local.sin6_port = port;
     if (bind_address)
         memcpy(&local.sin6_addr, bind_address, 16);
@@ -284,9 +291,7 @@ int32_t halo_net_socket_sendto6(int32_t descriptor, uint32_t buffer, int32_t len
 
     if (!data || !target || length < 0)
         return bad_pointer();
-    memset(&to, 0, sizeof(to));
-    to.sin6_len = sizeof(to);
-    to.sin6_family = AF_INET6;
+    ipv6_address_init(&to);
     to.sin6_port = port;
     memcpy(&to.sin6_addr, target, 16);
     return succeed((int)sendto(descriptor, data, (size_t)length, 0, (struct sockaddr *)&to, sizeof(to)));
@@ -331,9 +336,7 @@ int32_t halo_net_local_ipv6_address(uint32_t address)
     probe = socket(AF_INET6, SOCK_DGRAM, 0);
     if (probe < 0)
         return 0;
-    memset(&route, 0, sizeof(route));
-    route.sin6_len = sizeof(route);
-    route.sin6_family = AF_INET6;
+    ipv6_address_init(&route);
     route.sin6_port = htons(9);
     memcpy(&route.sin6_addr, destination, 16);
     if (connect(probe, (struct sockaddr *)&route, sizeof(route)) == 0 &&
@@ -358,9 +361,7 @@ int32_t halo_net_ipv6_address_present(uint32_t address)
     probe = socket(AF_INET6, SOCK_DGRAM, 0);
     if (probe < 0)
         return 0;
-    memset(&local, 0, sizeof(local));
-    local.sin6_len = sizeof(local);
-    local.sin6_family = AF_INET6;
+    ipv6_address_init(&local);
     memcpy(&local.sin6_addr, candidate, 16);
     present = bind(probe, (struct sockaddr *)&local, sizeof(local)) == 0;
     close(probe);
