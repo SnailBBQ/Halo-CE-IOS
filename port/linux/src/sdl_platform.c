@@ -13,6 +13,8 @@ and the debug keyboard that the game's console reads.
 #include "sdl_platform.h"
 #include "gl.h"
 #include "port_config.h"
+#include "keyboard_prompts.h"
+#include "driver_threading.h"
 #include "p2p.h"
 #include "port_mods.h"
 #include "server_mode.h"
@@ -20,7 +22,9 @@ and the debug keyboard that the game's console reads.
 #include "player_link.h"
 #include "xiso.h"
 #include "touch_input.h"
+#include "dualsense.h"
 #include "../game/text_filter.h"
+#include "halo_keyboard.h"
 
 #include <SDL3/SDL.h>
 #include <stdio.h>
@@ -30,6 +34,7 @@ and the debug keyboard that the game's console reads.
 #ifdef HALO_WINDOWS
 /* port/windows/src/win32_window.c, compiled with the Windows SDK */
 void win32_window_borderless_apply(SDL_Window *window);
+int win32_display_color_bits(SDL_DisplayID display);
 #endif
 #if !defined(_WIN32) && !defined(HALO_ANDROID)
 #include <signal.h>
@@ -64,6 +69,9 @@ static unsigned char mouse_buttons_pressed[PLATFORM_MOUSE_BUTTON_COUNT];
 /* the menus' pointer (platform_ui_pointer_set_active), under input_lock */
 static struct platform_ui_pointer ui_pointer;
 static float ui_pointer_wheel;
+#ifndef HALO_WEB
+static int menu_has_direct_touch;
+#endif
 #endif
 static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
 /* rebinding (platform_binding_capture_begin), under input_lock: waiting for
@@ -112,6 +120,18 @@ static BOOL scoreboard_pointer_active;
 #define KEYSTROKE_QUEUE_SIZE 64
 static struct platform_keystroke keystroke_queue[KEYSTROKE_QUEUE_SIZE];
 static unsigned long keystroke_head, keystroke_count;
+
+#ifdef HALO_WINDOWS
+/* used on the window's thread, like the game's chat editor */
+static BOOL chat_ime_active;
+static char chat_ime_composition[64];
+static struct
+{
+	enum halo_chat_ime_action action;
+	char text[64];
+} chat_ime_queue[KEYSTROKE_QUEUE_SIZE];
+static unsigned int chat_ime_head, chat_ime_count;
+#endif
 
 /* the system's on-screen keyboard shown or hidden as wanted (Steam's, or
 Android's) */
@@ -233,7 +253,22 @@ BOOL platform_sdl_initialize(void)
 	one already running, and goes */
 	if (p2p_hand_off_invite())
 		exit(EXIT_SUCCESS);
+#if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+	if (!driver_threading_start())
+	{
+		const char *message = "Another copy of OpenCE is still setting up its graphics driver. Try again shortly.";
+
+		platform_log("%s", message);
+		if (!config_boolean("debug.hidden_window"))
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "OpenCE", message, NULL);
+		exit(EXIT_FAILURE);
+	}
+#endif
 	SDL_SetHint(SDL_HINT_APP_NAME, "Halo");
+#ifdef HALO_WINDOWS
+	/* the chat draws the composition; Windows still draws the candidates */
+	SDL_SetHint(SDL_HINT_IME_IMPLEMENTED_UI, "composition");
+#endif
 #if defined(__linux__) && !defined(HALO_ARM64_GUEST) && !defined(HALO_ANDROID)
 	platform_choose_video_driver();
 #endif
@@ -285,6 +320,7 @@ BOOL platform_sdl_initialize(void)
 			snprintf(last_failure, sizeof(last_failure), "%s", error);
 			platform_log("SDL_Init failed: %s", error);
 		}
+		driver_threading_context(NULL);
 		return FALSE;
 	}
 	platform_sdl_started = TRUE;
@@ -531,11 +567,15 @@ BOOL platform_offer_game_data(const char *destination)
 	BOOL image_found;
 
 	/* not for runs nobody is watching */
-	if (config_boolean("debug.hidden_window") || config_real("debug.exit_after") > 0.0 ||
-		!SDL_Init(SDL_INIT_VIDEO))
-	{
+	if (config_boolean("debug.hidden_window") || config_real("debug.exit_after") > 0.0)
 		return FALSE;
-	}
+#ifndef _WIN32
+	/* On Linux even the file picker can load EGL. Windows' file
+	picker needs no OpenGL profile while the player imports data. */
+	driver_threading_start();
+#endif
+	if (!SDL_Init(SDL_INIT_VIDEO))
+		return FALSE;
 	image_found = data_find_image(destination, found, sizeof(found));
 	if (image_found)
 	{
@@ -695,8 +735,10 @@ display taken at display.resolution's mode (the one nearest it), else at its
 desktop one. F11 switches to the kind set. */
 static void platform_fullscreen_kind_apply(void)
 {
+	static SDL_WindowID applied_window;
 	static int applied = -1;
 	static long applied_width, applied_height;
+	SDL_WindowID window;
 	int exclusive = platform_display_mode() == _display_mode_fullscreen ? 1 : 0;
 	long width = 0, height = 0;
 	SDL_DisplayID display;
@@ -707,8 +749,11 @@ static void platform_fullscreen_kind_apply(void)
 		return;
 	if (exclusive)
 		platform_resolution_setting(&width, &height);
-	if (exclusive == applied && width == applied_width && height == applied_height)
+	/* (a replacement window after a failed GL context has no fullscreen mode yet) */
+	window = SDL_GetWindowID(platform_window);
+	if (applied_window == window && exclusive == applied && width == applied_width && height == applied_height)
 		return;
+	applied_window = window;
 	applied = exclusive;
 	applied_width = width;
 	applied_height = height;
@@ -932,6 +977,11 @@ int platform_window_sizes(long *widths, long *heights, int maximum)
 	return 0;
 }
 
+int platform_ten_bit_color_offered(void)
+{
+	return FALSE;
+}
+
 #endif
 
 /* ---------- audio devices (Settings > Audio: audio.output_device,
@@ -1007,32 +1057,117 @@ static long platform_window_width = -1, platform_window_height = -1;
 /* the last configured mode; F11 can change the window independently */
 static int platform_window_mode = _display_mode_windowed;
 
-/* display.hdr_output: the window's pixels are half floats (scRGB), -1 until
-the window is first made; FALSE once the driver has none */
-static int platform_float_window = -1;
-
-/* the attributes of a window with (or without) floating-point pixels */
-static void platform_float_window_attributes(BOOL floating)
+/* the window's pixels: half floats (scRGB) with display.hdr_output, 10 bits a
+channel with display.color_depth, else 8; NONE until the window is first
+made, and 8 bits once the driver has not got the others */
+enum
 {
-	int size = floating ? 16 : 8;
+	_window_color_none = -1,
+	_window_color_8_bit,
+	_window_color_10_bit,
+	_window_color_float
+};
+static int platform_window_color = _window_color_none;
 
-	SDL_GL_SetAttribute(SDL_GL_FLOATBUFFERS, floating ? 1 : 0);
+/* the bits a channel of the display's output, or 0 when unknown */
+static int platform_display_color_bits(SDL_DisplayID display)
+{
+#ifdef HALO_WEB
+	(void)display;
+	return 8;
+#elif defined(HALO_WINDOWS)
+	return win32_display_color_bits(display);
+#else
+	const SDL_DisplayMode *mode = display ? SDL_GetDesktopDisplayMode(display) : NULL;
+	const char *driver = SDL_GetCurrentVideoDriver();
+
+	if (mode && SDL_ISPIXELFORMAT_10BIT(mode->format))
+		return 10;
+	/* (an X11 screen's depth is every window's; SDL gives a Wayland
+	display's as 8 bits whatever it has) */
+	return mode && driver && !strcmp(driver, "x11") ? 8 : 0;
+#endif
+}
+
+int platform_ten_bit_color_offered(void)
+{
+#ifdef HALO_WEB
+	return FALSE;
+#else
+	/* (hidden for now: a 10-bit window showed black blocks for a moment on
+	an NVIDIA card. Shown while it is set, so that it can be turned off) */
+	return config_integer("display.color_depth") >= 10;
+#endif
+}
+
+/* the window's pixels, as the settings and the display have them */
+static int platform_window_color_setting(void)
+{
+#ifdef HALO_WEB
+	return _window_color_8_bit;
+#else
+	if (config_boolean("display.hdr") && config_boolean("display.hdr_output"))
+		return _window_color_float;
+	return config_integer("display.color_depth") >= 10 ? _window_color_10_bit : _window_color_8_bit;
+#endif
+}
+
+#ifndef HALO_WEB
+/* SDL chooses the launch display. Only move the hidden window if that
+display cannot show 10 bits and the one under the pointer can. */
+static BOOL platform_ten_bit_window_place(void)
+{
+	SDL_DisplayID display = SDL_GetDisplayForWindow(platform_window);
+	int bits = platform_display_color_bits(display);
+	SDL_Point point;
+	float x = 0, y = 0;
+	SDL_DisplayID pointer;
+
+	if (!bits || bits >= 10)
+		return TRUE;
+	SDL_GetGlobalMouseState(&x, &y);
+	point.x = (int)x;
+	point.y = (int)y;
+	pointer = SDL_GetDisplayForPoint(&point);
+	if (pointer && pointer != display && platform_display_color_bits(pointer) >= 10)
+	{
+		int position = SDL_WINDOWPOS_CENTERED_DISPLAY(pointer);
+
+		if (SDL_SetWindowPosition(platform_window, position, position) && SDL_SyncWindow(platform_window) &&
+			SDL_GetDisplayForWindow(platform_window) == pointer)
+			return TRUE;
+	}
+	SDL_SetError("the display takes %d bits a channel", bits);
+	return FALSE;
+}
+#endif
+
+/* the attributes of a window with these pixels */
+static void platform_window_color_attributes(int color)
+{
+	int size = color == _window_color_float ? 16 : color == _window_color_10_bit ? 10 : 8;
+
+	SDL_GL_SetAttribute(SDL_GL_FLOATBUFFERS, color == _window_color_float ? 1 : 0);
 	SDL_GL_SetAttribute(SDL_GL_RED_SIZE, size);
 	SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, size);
 	SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, size);
-	SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, size);
+	/* (10 bits leave alpha 2 at most, and the window's is not used) */
+	SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, color == _window_color_10_bit ? 0 : size);
 }
 
-/* a window with floating-point pixels that cannot be made, or have a
-context made for it: one without them (on Windows a window's pixel format
-is set once, so a new window) */
-static BOOL platform_float_window_refused(void)
+/* a window of more than 8 bits a channel that cannot be made, or have a
+context made for it: one of 8 (on Windows a window's pixel format is set
+once, so a new window) */
+static BOOL platform_window_color_refused(void)
 {
-	if (platform_float_window != TRUE)
+	if (platform_window_color <= _window_color_8_bit)
 		return FALSE;
-	platform_log("HDR output: no floating-point window (%s); the window is SDR", SDL_GetError());
-	platform_float_window = FALSE;
-	platform_float_window_attributes(FALSE);
+	if (platform_window_color == _window_color_float)
+		platform_log("HDR output: no floating-point window (%s); the window is SDR", SDL_GetError());
+	else
+		platform_log("display.color_depth: no 10-bit window (%s); the window has 8 bits a channel", SDL_GetError());
+	platform_window_color = _window_color_8_bit;
+	platform_window_color_attributes(_window_color_8_bit);
 	if (platform_window)
 		SDL_DestroyWindow(platform_window);
 	platform_window = NULL;
@@ -1263,15 +1398,10 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	if (!platform_sdl_initialize())
 		return FALSE;
 #ifndef HALO_ANDROID
-#ifdef HALO_WEB
-	/* (a browser's canvas has 8 bits a channel) */
-	platform_float_window = FALSE;
-#else
-	if (platform_float_window < 0)
-		platform_float_window = config_boolean("display.hdr") && config_boolean("display.hdr_output");
-#endif
-	if (platform_float_window)
-		platform_float_window_attributes(TRUE);
+	if (platform_window_color == _window_color_none)
+		platform_window_color = platform_window_color_setting();
+	if (platform_window_color != _window_color_8_bit)
+		platform_window_color_attributes(platform_window_color);
 #endif
 
 #ifdef HALO_GLES
@@ -1321,22 +1451,29 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	platform_window_size_setting(&platform_window_width, &platform_window_height);
 	platform_window = SDL_CreateWindow("Halo", (int)platform_window_width, (int)platform_window_height,
 		SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
-		(config_boolean("debug.hidden_window") ? SDL_WINDOW_HIDDEN : 0) |
+		(config_boolean("debug.hidden_window") || platform_window_color == _window_color_10_bit ? SDL_WINDOW_HIDDEN : 0) |
 		(platform_fullscreen_setting() ? SDL_WINDOW_FULLSCREEN : 0));
 #endif
 	if (!platform_window)
 	{
 #ifndef HALO_ANDROID
-		if (platform_float_window_refused())
+		if (platform_window_color_refused())
 			return platform_video_initialize(width, height);
 #endif
 		platform_log("SDL_CreateWindow failed: %s", SDL_GetError());
+		driver_threading_context(NULL);
 		return FALSE;
 	}
 #ifndef HALO_ANDROID
 #ifndef HALO_GLES
+	if (platform_window_color == _window_color_10_bit &&
+		(!platform_ten_bit_window_place() || (!config_boolean("debug.hidden_window") && !SDL_ShowWindow(platform_window))))
+	{
+		platform_window_color_refused();
+		return platform_video_initialize(width, height);
+	}
 	/* the game's icon, which the desktop shows for the window (on Windows
-	also halo.exe's own, port/windows/halo.rc; a web page has its own) */
+	also OpenCE.exe's own, port/windows/halo.rc; a web page has its own) */
 	if (platform_window_icon_size)
 	{
 		SDL_Surface *icon = SDL_LoadPNG_IO(SDL_IOFromConstMem(platform_window_icon, platform_window_icon_size), true);
@@ -1374,19 +1511,34 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	}
 #endif
 #ifndef HALO_ANDROID
-	if (!platform_gl_context && platform_float_window_refused())
+	if (!platform_gl_context && platform_window_color_refused())
 		return platform_video_initialize(width, height);
 #endif
 	if (!platform_gl_context)
 	{
 		platform_log("cannot create an OpenGL context: %s", SDL_GetError());
+		driver_threading_context(NULL);
 		return FALSE;
 	}
 	SDL_GL_MakeCurrent(platform_window, platform_gl_context);
 	if (!gl_functions_load())
+	{
+		driver_threading_context(NULL);
 		return FALSE;
+	}
+	driver_threading_context((const char *)glGetString(GL_VENDOR));
 	platform_swap_interval(config_boolean("display.vsync") ? 1 : 0);
 	platform_event_thread = SDL_GetCurrentThreadID();
+#ifdef HALO_WINDOWS
+	/* SDL caches the modes on first use. Asking Windows for them while
+	building the pause menu can stop a direct map load for half a second. */
+	if (!SDL_strcasecmp(config_string("display.menus"), "pc"))
+	{
+		SDL_DisplayID display = SDL_GetDisplayForWindow(platform_window);
+		if (display)
+			SDL_free(SDL_GetFullscreenDisplayModes(display, NULL));
+	}
+#endif
 	platform_log("OpenGL %s on %s", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
 #if defined(__linux__) && !defined(HALO_ANDROID)
 	{
@@ -1402,12 +1554,18 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	{
 		float sdr_white, headroom;
 		BOOL hdr = platform_video_hdr(&sdr_white, &headroom);
+		int bits = 0;
 
-		platform_log("display: HDR %s (SDR white %.2f, headroom %.2f), %s window", hdr ? "on" : "off", sdr_white,
-			headroom, platform_float_window ? "floating-point" : "8-bit");
+		/* (the driver's, which may not be what was asked for) */
+		if (!SDL_GL_GetAttribute(SDL_GL_RED_SIZE, &bits))
+			bits = 8;
+		platform_log("display: HDR %s (SDR white %.2f, headroom %.2f), %d bits a channel; %s%d-bit window",
+			hdr ? "on" : "off", sdr_white, headroom, platform_display_color_bits(SDL_GetDisplayForWindow(platform_window)),
+			platform_window_color == _window_color_float ? "floating-point " : "", bits);
 	}
-	platform_mouse_capture(TRUE);
 #endif
+	/* (init.txt can start a map without ever opening a menu) */
+	platform_mouse_capture(TRUE);
 	return TRUE;
 }
 
@@ -1941,6 +2099,84 @@ static BOOL platform_text_has_invite_link(const char *text)
 	return FALSE;
 }
 
+#ifdef HALO_WINDOWS
+int platform_chat_ime_set(int show)
+{
+	if (!platform_window || SDL_GetCurrentThreadID() != platform_event_thread)
+		return FALSE;
+	if (show)
+	{
+		if (!chat_ime_active)
+			chat_ime_active = SDL_StartTextInput(platform_window);
+		return chat_ime_active;
+	}
+	if (chat_ime_active)
+	{
+		chat_ime_active = FALSE;
+		SDL_StopTextInput(platform_window);
+		SDL_FlushEvent(SDL_EVENT_TEXT_INPUT);
+		SDL_FlushEvent(SDL_EVENT_TEXT_EDITING);
+		chat_ime_count = 0;
+		chat_ime_composition[0] = 0;
+	}
+	return FALSE;
+}
+
+static void chat_ime_queue_event(enum halo_chat_ime_action action, char const *text)
+{
+	unsigned int tail;
+
+	if (chat_ime_count == KEYSTROKE_QUEUE_SIZE)
+		return;
+	tail = (chat_ime_head + chat_ime_count) % KEYSTROKE_QUEUE_SIZE;
+	chat_ime_queue[tail].action = action;
+	SDL_strlcpy(chat_ime_queue[tail].text, text ? text : "", sizeof(chat_ime_queue[tail].text));
+	chat_ime_count++;
+}
+
+int platform_chat_ime_next(enum halo_chat_ime_action *action, char *text, int size)
+{
+	if (!chat_ime_count)
+		return FALSE;
+	*action = chat_ime_queue[chat_ime_head].action;
+	SDL_strlcpy(text, chat_ime_queue[chat_ime_head].text, (size_t)size);
+	chat_ime_head = (chat_ime_head + 1) % KEYSTROKE_QUEUE_SIZE;
+	chat_ime_count--;
+	return TRUE;
+}
+
+void platform_chat_ime_preview(char *text, int size)
+{
+	SDL_strlcpy(text, chat_ime_composition, (size_t)size);
+}
+
+static BOOL chat_ime_key(SDL_KeyboardEvent const *key, BOOL composing)
+{
+	enum halo_chat_ime_action action;
+
+	switch (key->scancode)
+	{
+	case SDL_SCANCODE_RETURN:
+	case SDL_SCANCODE_KP_ENTER: action = _chat_ime_submit; break;
+	case SDL_SCANCODE_ESCAPE: action = _chat_ime_cancel; break;
+	case SDL_SCANCODE_TAB: action = _chat_ime_channel; break;
+	case SDL_SCANCODE_BACKSPACE: action = _chat_ime_delete; break;
+	case SDL_SCANCODE_PAGEUP: action = _chat_ime_older; break;
+	case SDL_SCANCODE_PAGEDOWN: action = _chat_ime_newer; break;
+	case SDL_SCANCODE_V:
+		if (!(key->mod & SDL_KMOD_CTRL) || (key->mod & SDL_KMOD_ALT))
+			return FALSE;
+		action = _chat_ime_paste;
+		break;
+	default:
+		return composing && key->scancode == SDL_SCANCODE_GRAVE;
+	}
+	if (!composing && !(key->repeat && (action == _chat_ime_submit || action == _chat_ime_cancel)))
+		chat_ime_queue_event(action, NULL);
+	return TRUE;
+}
+#endif
+
 /* the clipboard's text (the menus' text fields' Ctrl+V), and text put on it
 (the server settings' invite link); 0 if there is none. The main thread's */
 int platform_clipboard_get(char *text, int size)
@@ -2169,7 +2405,9 @@ void platform_request_quit(void)
 
 #ifndef HALO_ANDROID
 /* (under input_lock, on the event thread) the scoreboard's pointer on: the
-mouse freed, at the window's middle, and nothing held for the triggers */
+mouse freed, at the middle of the window's bottom edge (below the players'
+names, where a click picks no one), and nothing held for the triggers */
+#define SCOREBOARD_POINTER_START_HEIGHT 0.97f
 static void scoreboard_pointer_start(void)
 {
 	int width, height;
@@ -2181,9 +2419,9 @@ static void scoreboard_pointer_start(void)
 	input_state.mouse_dx = input_state.mouse_dy = 0.0f;
 	platform_mouse_capture(FALSE);
 	SDL_GetWindowSize(platform_window, &width, &height);
-	SDL_WarpMouseInWindow(platform_window, width * 0.5f, height * 0.5f);
+	SDL_WarpMouseInWindow(platform_window, width * 0.5f, height * SCOREBOARD_POINTER_START_HEIGHT);
 	scoreboard_pointer.x = width * 0.5f;
-	scoreboard_pointer.y = height * 0.5f;
+	scoreboard_pointer.y = height * SCOREBOARD_POINTER_START_HEIGHT;
 }
 
 /* ... off: the mouse the aim's again (unless freed: F12, or the menus) */
@@ -2319,6 +2557,10 @@ static void platform_pump_events_headless(void)
 void platform_pump_events(void)
 {
 	SDL_Event event;
+#ifdef HALO_WINDOWS
+	/* the commit can clear the composition before its key is delivered */
+	BOOL chat_was_composing = chat_ime_composition[0] != 0;
+#endif
 	static BOOL looked_at_clipboard;
 	BOOL look_at_clipboard = !looked_at_clipboard;
 #if !defined(HALO_ANDROID) && !defined(HALO_WEB)
@@ -2340,6 +2582,7 @@ void platform_pump_events(void)
 	platform_show_pending_message();
 #if !defined(HALO_ANDROID) && !defined(HALO_GLES)
 	menu_cursor_fit();
+	keyboard_prompt_keyboard(SDL_HasKeyboard());
 #endif
 #ifndef HALO_ANDROID
 	updater_poll(platform_window);
@@ -2360,6 +2603,19 @@ void platform_pump_events(void)
 	{
 		switch (event.type)
 		{
+#ifdef HALO_WINDOWS
+		case SDL_EVENT_TEXT_EDITING:
+			if (chat_ime_active && event.edit.windowID == SDL_GetWindowID(platform_window))
+			{
+				SDL_strlcpy(chat_ime_composition, event.edit.text ? event.edit.text : "", sizeof(chat_ime_composition));
+				chat_was_composing |= chat_ime_composition[0] != 0;
+			}
+			break;
+		case SDL_EVENT_TEXT_INPUT:
+			if (chat_ime_active && event.text.windowID == SDL_GetWindowID(platform_window))
+				chat_ime_queue_event(_chat_ime_text, event.text.text);
+			break;
+#endif
 		case SDL_EVENT_QUIT:
 			pthread_mutex_unlock(&input_lock);
 			platform_log("window closed");
@@ -2382,6 +2638,10 @@ void platform_pump_events(void)
 				binding_captured_input = event.key.scancode;
 				break;
 			}
+#ifdef HALO_WINDOWS
+			if (chat_ime_active && event.key.down && chat_ime_key(&event.key, chat_was_composing))
+				break;
+#endif
 			queue_keystroke(&event.key);
 			if (SDL_GetTicks() < scoreboard_open_until_ms && event.key.down &&
 				(event.key.scancode == SDL_SCANCODE_PAGEUP || event.key.scancode == SDL_SCANCODE_PAGEDOWN))
@@ -2554,6 +2814,10 @@ void platform_pump_events(void)
 			input_state.mouse_wheel += event.wheel.y;
 			break;
 		case SDL_EVENT_WINDOW_FOCUS_LOST:
+#ifdef HALO_WINDOWS
+			chat_ime_count = 0;
+			chat_ime_composition[0] = 0;
+#endif
 			memset(input_state.keys, 0, sizeof(input_state.keys));
 			memset(input_state.mouse_buttons, 0, sizeof(input_state.mouse_buttons));
 			memset(mouse_buttons_pressed, 0, sizeof(mouse_buttons_pressed));
@@ -2632,6 +2896,8 @@ void platform_pump_events(void)
 			{
 				SDL_Gamepad *gamepad = SDL_GetGamepadFromID(event.gdevice.which);
 
+				/* (a DualSense's triggers let go first) */
+				dualsense_removed(gamepad);
 				if (gamepad)
 					SDL_CloseGamepad(gamepad);
 			}
@@ -2656,6 +2922,9 @@ void platform_pump_events(void)
 	}
 #endif
 	pthread_mutex_unlock(&input_lock);
+	/* a DualSense's adaptive triggers, lightbar and player lights: what
+	changed since the last frame (dualsense.c) */
+	dualsense_frame();
 	looked_at_clipboard = TRUE;
 	platform_invite_clipboard(look_at_clipboard);
 }
@@ -2699,6 +2968,21 @@ int platform_binding_capture_poll(int *input)
 	return result;
 }
 
+/* A touch-only player needs the return action even after the controller
+hint has faded. Android and the browser report hardware to the guest. */
+int platform_menu_has_touchscreen(void)
+{
+#ifdef HALO_ANDROID
+	extern int host_touch_devices(void);
+	return host_touch_devices() & 1;
+#elif defined(HALO_WEB)
+	extern int web_has_touchscreen(void);
+	return web_has_touchscreen();
+#else
+	return menu_has_direct_touch;
+#endif
+}
+
 #ifndef HALO_ANDROID
 /* ---------- the menus' pointer */
 
@@ -2728,6 +3012,21 @@ void platform_ui_pointer_set_active(BOOL active)
 	{
 		int width, height;
 
+#ifndef HALO_WEB
+		int count = 0, index;
+		SDL_TouchID *devices = SDL_GetTouchDevices(&count);
+
+		menu_has_direct_touch = FALSE;
+		for (index = 0; devices && index < count; index++)
+		{
+			if (devices[index] != SDL_MOUSE_TOUCHID && SDL_GetTouchDeviceType(devices[index]) == SDL_TOUCH_DEVICE_DIRECT)
+			{
+				menu_has_direct_touch = TRUE;
+				break;
+			}
+		}
+		SDL_free(devices);
+#endif
 		SDL_GetWindowSize(platform_window, &width, &height);
 		SDL_WarpMouseInWindow(platform_window, width * 0.5f, height * 0.5f);
 		pthread_mutex_lock(&input_lock);
@@ -2796,6 +3095,10 @@ static void screen_keyboard_update(void)
 	int requests = SDL_GetAtomicInt(&screen_keyboard_requests);
 	int wanted = SDL_GetAtomicInt(&screen_keyboard_wanted);
 
+#ifdef HALO_WINDOWS
+	if (chat_ime_active)
+		return;
+#endif
 	if (!wanted)
 	{
 		open_time = 0;
@@ -2839,16 +3142,22 @@ static void screen_keyboard_update(void)
 /* ---------- the menus' pointer (the touchscreen)
 
 While a menu is up, taps and drags go to the menus (touch_input.c,
-halo_ui_pointer_update in d3d8_gl.c). */
+halo_ui_pointer_update in d3d8_gl.c). SDL restores relative mouse mode
+on focus. A release by F12 must survive a trip through the menus. */
 void platform_ui_pointer_set_active(BOOL active)
 {
+	BOOL changed;
+
 	pthread_mutex_lock(&input_lock);
-	if ((active != FALSE) != (input_state.ui_pointer != FALSE))
+	changed = (active != FALSE) != (input_state.ui_pointer != FALSE);
+	if (changed)
 	{
 		input_state.ui_pointer = active;
 		touch_input_menu_set_active(active != FALSE);
 	}
 	pthread_mutex_unlock(&input_lock);
+	if (changed)
+		platform_mouse_capture(!active && !input_state.mouse_released);
 }
 
 BOOL platform_ui_pointer_read(struct platform_ui_pointer *pointer)

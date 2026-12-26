@@ -934,6 +934,8 @@ symbols in this file:
 #include "halo_menus.h" /* port: PC_MENU_FUNCTION_BASE */
 #include "mcc_ui.h" /* port: port/linux/game/mcc_ui.c */
 
+boolean pc_menu_tag(long tag_index); /* port: port/linux/game/menu_tags.c */
+
 /* ---------- constants */
 
 /* ---------- macros */
@@ -2541,7 +2543,9 @@ static boolean netgame_unjoin_player(
 
 					if (machine_player_count == 1)
 					{
-						if (global_network_game_server_get() && network_game_should_accept_remote_connections() == TRUE)
+						/* port: the PC lobby goes back to Server Setup, even in split screen. */
+						if (global_network_game_server_get() && (network_game_should_accept_remote_connections() == TRUE ||
+							pc_menu_tag(widget->definition_tag_index)))
 						{
 							void *server = global_network_game_server_get();
 							if (server)
@@ -3419,7 +3423,6 @@ static boolean ui_widget_function_denied(
 	struct widget_instance *widget,
 	word function_index)
 {
-	extern boolean pc_menu_tag(long tag_index);
 	static short const main_menu_functions[] =
 	{
 		41, /* mp profile change name */
@@ -5821,6 +5824,7 @@ if (custom_edition_menu_widget(widget) && definition->child_count != 1)
 			return FALSE;
 		}
 	}
+	forge_sidecar_clear_selection(); /* port: this menu also replaces the local map selection */
 	main_set_multiplayer_map_name(map_name);
 	game_engine_override_map_name(map_name);
 	{
@@ -6088,6 +6092,8 @@ boolean ui_widget_port_multiplayer_map_choose(
 			return FALSE;
 		}
 	}
+	/* port: a new selection replaces the previous Forge variant, even on the same base */
+	forge_sidecar_clear_selection();
 	main_set_multiplayer_map_name(map_name);
 	game_engine_override_map_name(map_name);
 	if (server)
@@ -6188,10 +6194,20 @@ and the lobby had nobody in it */
 boolean ui_widget_port_host(
 	struct widget_instance *widget,
 	struct event_record *event,
-	boolean *widget_deleted)
+	boolean *widget_deleted,
+	boolean split_screen)
 {
 	dispose_global_network_game_client();
 	dispose_global_network_game_server();
+	/* port: the PC menus choose a map and gametype before the lobby lets the countdown run. */
+	if (split_screen)
+	{
+		player_ui_clear_multiplayer_variant();
+		if (!split_screen_game_initialize(widget, event, widget_deleted))
+			return FALSE;
+		network_game_server_pause_countdown(global_network_game_server_get(), TRUE);
+		return TRUE;
+	}
 	return network_game_start_new_server(widget, event, widget_deleted);
 }
 
@@ -6210,6 +6226,7 @@ boolean ui_widget_port_join(
 	struct widget_instance *widget,
 	void *advertised_game,
 	char const *lobby_name,
+	unsigned long direct_address, /* port: the IP entered in the LAN browser, or zero */
 	boolean *widget_deleted)
 {
 	byte *server = advertised_game;
@@ -6231,6 +6248,9 @@ boolean ui_widget_port_join(
 		return FALSE;
 	}
 	transport_client_start(server + 0x18, server + 8, server, 0x141E, &address);
+	/* port: the host may advertise an address that is not on the VPN */
+	if (direct_address)
+		address.address.long_words[0] = direct_address;
 	if (!address.address.long_words[0] || !address.port)
 	{
 		error(2, "attempted to join a network game with a bogus address");

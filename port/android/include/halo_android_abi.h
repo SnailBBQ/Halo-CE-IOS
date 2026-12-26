@@ -7,16 +7,16 @@ port/android/README.md):
 - the guest: the game, the platform layer shared with the Linux port and a
   small C runtime, compiled as ILP32 AArch64 code (32-bit pointers) and
   linked into a static image that runs in the low 4 GB of the process;
-- the host: an ordinary 64-bit Android library (libmain.so) that loads the
+- the host: an ordinary 64-bit Android library (libopence.so) that loads the
   image, owns the process (SDL3, OpenGL ES, bionic) and serves the guest's
   requests.
 
 The guest calls the host through import stubs that jump through a table of
 64-bit function pointers the host fills in at load time. Only types whose
 layout and register treatment agree between the two ABIs cross this
-boundary: 32-bit integers, 64-bit integers, floats, and pointers (which
-arm64_32 always passes zero-extended). Structures shared here are made of
-fixed-width members only.
+boundary: 32-bit integers, 64-bit integers, floats, and pointers passed
+in registers. The guest and host pack stack arguments differently. Shared
+structures use fixed-width members only.
 
 This header is included by both halves.
 */
@@ -37,7 +37,7 @@ keeps its heaps low in the address space and fills it upwards */
 #define HALO_GUEST_WINDOW_SIZE 0x08000000u
 
 #define HALO_GUEST_MAGIC 0x4f4c4148u /* 'HALO' */
-#define HALO_GUEST_ABI_VERSION 2
+#define HALO_GUEST_ABI_VERSION 3
 
 /* at HALO_GUEST_IMAGE_BASE */
 struct halo_guest_header

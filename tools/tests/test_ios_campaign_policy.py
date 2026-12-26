@@ -6,7 +6,7 @@ import argparse, os, shutil, subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[2]
 source = (ROOT / "source/game/cheats.c").read_text(encoding="utf-8")
 start = source.index("extern unsigned int host_cheat_flags(void);")
-end = source.index("\n#endif\n\nvoid cheats_update", start)
+end = source.index("\n#endif\n", start)  # the iOS block holds no nested conditionals
 body = source[start:end]
 harness = r"""
 #include <stdio.h>

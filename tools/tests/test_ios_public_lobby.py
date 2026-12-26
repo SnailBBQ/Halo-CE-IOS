@@ -6,8 +6,10 @@ source = (ROOT / 'port/linux/src/p2p.c').read_text(encoding='utf-8')
 function = source.split('void p2p_new_invite_if_listed(void)\n', 1)[1].split('\n/* the hosted game', 1)[0]
 assert 'host_active_invite(p2p.invite)' in function
 build = (ROOT / 'tools/android_build.py').read_text(encoding='utf-8')
-assert '"monocypher.c", "monocypher-ed25519.c"' in build
-assert 'f"-I{MONOCYPHER_DIR}"' in build
+linux_build = (ROOT / 'tools/linux_build.py').read_text(encoding='utf-8')
+assert 'MONOCYPHER_SOURCES = ("monocypher.c", "monocypher-ed25519.c")' in linux_build
+assert 'for name in MONOCYPHER_SOURCES:' in build
+assert 'f"-I{MONOCYPHER_DIR}"' in linux_build and 'THIRD_PARTY_INCLUDES' in build
 assert 'sorted((LINUX_DIR / "src").glob("*.c"))' in build
 code = r'''
 #include <assert.h>

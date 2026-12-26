@@ -27,10 +27,17 @@ where its offset falls in their combined offset space.
 #include "tag_files/tag_files.h"
 #include "cache/cache_files.h"
 #include "scenario/scenario_definitions.h"
+#include "effects/particle_system_definitions.h"
+#include "game/game.h"
 #include "cache_file_formats.h"
 #include "custom_edition_cache.h"
+#include "custom_edition_maps.h"
+#include "map_loading.h"
+#include "custom_edition_errors.h"
+#include "modern_shadows.h"
 #include "tag_schema.h"
 #include "map_share.h"
+#include "../src/steam_workshop.h"
 
 #include <stdlib.h>
 #include <xtl.h>
@@ -70,8 +77,15 @@ struct custom_edition_file
 	struct cache_file_source source;
 };
 
+struct custom_edition_jet
+{
+	struct custom_edition_jet *next;
+	struct particle_system_physics_constant constants[NUMBER_OF_JET_TYPE_DEFINITION_PHYSICS_CONSTANTS];
+};
+
 struct custom_edition_cache_globals
 {
+	struct custom_edition_jet *jets;
 	boolean tags_loaded;
 	/* the loaded map's file (custom_edition_cache_loaded_path), while it
 	is open */
@@ -127,13 +141,25 @@ static int custom_edition_file_read(
 	return fseek(stream, (long)offset, SEEK_SET) == 0 && fread(buffer, 1, size, stream) == size;
 }
 
-static boolean custom_edition_file_open(
+/* Only the initial checksum reads run on the thread drawing the screen.
+The file's usual reader is also used by asynchronous resource requests. */
+static int custom_edition_loading_read(
+	void *context,
+	uint32_t offset,
+	uint32_t size,
+	void *buffer)
+{
+	map_loading_pulse();
+	return custom_edition_file_read(context, offset, size, buffer);
+}
+
+static boolean custom_edition_file_from_stream(
 	struct custom_edition_file *file,
-	char const *path)
+	FILE *stream)
 {
 	long size;
 
-	file->stream = fopen(path, "rb");
+	file->stream = stream;
 	if (!file->stream)
 	{
 		return FALSE;
@@ -149,6 +175,13 @@ static boolean custom_edition_file_open(
 	file->source.size = (uint32_t)size;
 
 	return TRUE;
+}
+
+static boolean custom_edition_file_open(
+	struct custom_edition_file *file,
+	char const *path)
+{
+	return custom_edition_file_from_stream(file, fopen(path, "rb"));
 }
 
 static void custom_edition_file_close(
@@ -171,7 +204,7 @@ static boolean file_path_exists(
 	return file_exists(file_reference_create_from_path(&reference, path, FALSE));
 }
 
-/* whether a Halo Custom Edition install is set (paths.custom_edition), the
+/* whether a Halo Custom Edition install was configured or found, the
 platform's h:\ (port/linux/src/xbox_files.c) */
 boolean custom_edition_install_present(
 	void)
@@ -209,52 +242,123 @@ static boolean maps_folder_has(
 	return file_path_exists(path);
 }
 
-/* The custom_maps folder's one map named <name>_<hash>.map, for a name
-without the hash its file has: its file name (without the extension) in
-`hashed` (MAP_PATH_SIZE characters). A download beside another version of
-its name is named so (map_share.c), and a build of before named every map so
-(map_share_map_found gives the names back); FALSE if there are more. */
-static boolean maps_folder_hashed_name(
-	char const *name,
-	char *hashed)
+static struct custom_edition_folders map_folders;
+static boolean map_folders_read;
+
+const struct custom_edition_folders *custom_edition_map_folders(void)
 {
+	extern void platform_translate_path(const char *path, char *host_path, unsigned long size);
+
+	if (!map_folders_read)
+	{
+		char root[1024];
+
+		platform_translate_path(CUSTOM_EDITION_MAP_DIRECTORY, root, sizeof(root));
+		custom_edition_folders_read(&map_folders, root);
+		map_folders_read = TRUE;
+	}
+	return &map_folders;
+}
+
+static boolean map_version_matches(char const *path, unsigned long version)
+{
+	unsigned long found;
+
+	return !version || (map_share_map_version(path, &found) && found == version);
+}
+
+/* Folder names come only from the local listing. A host names a level and
+a version, so a client can keep its copy in a different folder. */
+static boolean map_in_subfolder(char const *name, unsigned long version, char *path)
+{
+	const struct custom_edition_folders *folders = custom_edition_map_folders();
+	int index = custom_edition_folder_find(folders, name);
+
+	for (; index >= 0 && index < folders->count; index++)
+	{
+		const struct custom_edition_folder_map *map = &folders->maps[index];
+
+		if (csstrcasecmp(map->name, name))
+			break;
+		sprintf(path, "%s%s\\%s.map", CUSTOM_EDITION_MAP_DIRECTORY, map->folder, map->name);
+		if (file_path_exists(path) && map_version_matches(path, version))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean map_by_name(char const *name, unsigned long version, char *path)
+{
+	return (maps_folder_has(maps_folder(0), name, MAP_FILE_EXTENSION, path) && map_version_matches(path, version)) ||
+		map_in_subfolder(name, version, path) ||
+		(maps_folder_has(maps_folder(1), name, MAP_FILE_EXTENSION, path) && map_version_matches(path, version));
+}
+
+/* A download beside another version keeps its hash suffix. Without a
+version, accept only an unambiguous name. With one, check the file itself
+(the digits are only a hint, and 00000000 also denotes version 1). */
+static boolean hashed_map_matches(char const *file, char const *name, unsigned long version)
+{
+	size_t length = strlen(name);
+	char digits[MAP_SHARE_NAME_DIGITS + 1];
+
+	if (!map_share_name_hashed(file) || (size_t)map_share_name_base_length(file) != length ||
+		_strnicmp(file, name, length))
+		return FALSE;
+	if (version <= 1)
+		return TRUE;
+	sprintf(digits, "%08lx", version);
+	return !strcmp(file + length + 1, digits);
+}
+
+static boolean map_by_hash(char const *name, unsigned long version, char *path)
+{
+	const struct custom_edition_folders *folders = custom_edition_map_folders();
 	char pattern[MAP_PATH_SIZE];
 	WIN32_FIND_DATAA data;
 	HANDLE find;
-	short count = 0;
+	int index, count = 0;
 
 	if (map_share_name_hashed(name) ||
 		strlen(CUSTOM_EDITION_MAP_DIRECTORY) + strlen(name) + 1 + MAP_SHARE_NAME_DIGITS + 4 >= MAP_PATH_SIZE)
-	{
 		return FALSE;
-	}
 	sprintf(pattern, "%s%s_*%s", CUSTOM_EDITION_MAP_DIRECTORY, name, MAP_FILE_EXTENSION);
 	find = FindFirstFileA(pattern, &data);
-	if (find == INVALID_HANDLE_VALUE)
-		return FALSE;
-	do
+	if (find != INVALID_HANDLE_VALUE)
 	{
-		char found[sizeof(data.cFileName) + 1];
-		size_t length;
-
-		memcpy(found, data.cFileName, sizeof(data.cFileName));
-		found[sizeof(data.cFileName)] = 0;
-		length = strlen(found);
-		if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || length <= strlen(MAP_FILE_EXTENSION))
-			continue;
-		found[length - strlen(MAP_FILE_EXTENSION)] = 0;
-		/* (the name and a hash: not a longer name that starts the same) */
-		if (!map_share_name_hashed(found) || (size_t)map_share_name_base_length(found) != strlen(name) ||
-			_strnicmp(found, name, strlen(name)))
+		do
 		{
-			continue;
-		}
-		if (count++)
-			break;
-		strcpy(hashed, found);
-	} while (FindNextFileA(find, &data));
-	CloseHandle(find);
+			char file[sizeof(data.cFileName) + 1];
+			size_t length;
 
+			memcpy(file, data.cFileName, sizeof(data.cFileName));
+			file[sizeof(data.cFileName)] = 0;
+			length = strlen(file);
+			if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || length <= 4)
+				continue;
+			file[length - 4] = 0;
+			if (!hashed_map_matches(file, name, version))
+				continue;
+			sprintf(path, "%s%s.map", CUSTOM_EDITION_MAP_DIRECTORY, file);
+			if (map_version_matches(path, version))
+				count++;
+		} while (count < (version ? 1 : 2) && FindNextFileA(find, &data));
+		CloseHandle(find);
+	}
+	for (index = 0; index < folders->count && count < (version ? 1 : 2); index++)
+	{
+		const struct custom_edition_folder_map *map = &folders->maps[index];
+		char candidate[MAP_PATH_SIZE];
+
+		if (!hashed_map_matches(map->name, name, version))
+			continue;
+		sprintf(candidate, "%s%s\\%s.map", CUSTOM_EDITION_MAP_DIRECTORY, map->folder, map->name);
+		if (file_path_exists(candidate) && map_version_matches(candidate, version))
+		{
+			strcpy(path, candidate);
+			count++;
+		}
+	}
 	return count == 1;
 }
 
@@ -265,20 +369,9 @@ static boolean custom_edition_map_named(
 	char *path)
 {
 	char const *name = tag_name_strip_path(map_name);
-	char hashed[MAP_PATH_SIZE];
-	short folder;
 
-	for (folder = 0; folder < NUMBER_OF_MAPS_FOLDERS; folder++)
-	{
-		if (maps_folder_has(maps_folder(folder), name, MAP_FILE_EXTENSION, path))
-		{
-			return TRUE;
-		}
-	}
-	if (maps_folder_hashed_name(name, hashed) && maps_folder_has(maps_folder(0), hashed, MAP_FILE_EXTENSION, path))
-	{
+	if (map_by_name(name, 0, path) || map_by_hash(name, 0, path))
 		return TRUE;
-	}
 	/* (a level name of a build of before, the map named for its hash: the
 	map given its name back, if the hash is still its) */
 	if (map_share_name_hashed(name) && strlen(name) < MAP_PATH_SIZE)
@@ -290,7 +383,8 @@ static boolean custom_edition_map_named(
 
 		memcpy(base, name, (size_t)length);
 		base[length] = 0;
-		if (maps_folder_has(maps_folder(0), base, MAP_FILE_EXTENSION, path) && map_share_map_hash(path, hash))
+		if ((maps_folder_has(maps_folder(0), base, MAP_FILE_EXTENSION, path) || map_in_subfolder(base, 0, path)) &&
+			map_share_map_hash(path, hash))
 		{
 			map_share_hash_digits(hash, digits);
 			if (!strcmp(name + length + 1, digits))
@@ -317,6 +411,8 @@ void custom_edition_map_paths_forget(
 	void)
 {
 	custom_edition_version_lookup.looked_at = 0;
+	custom_edition_folders_free(&map_folders);
+	map_folders_read = FALSE;
 }
 
 /* the file that holds the map `map_name` names (a level name or a file
@@ -354,25 +450,27 @@ static boolean custom_edition_map_path(
 	return custom_edition_map_named(map_name, path);
 }
 
-/* A cache's resource map of `type`, bitmaps.map and so on, in the first maps
-folder that has it; the game's when none does, for the message. */
-static boolean custom_edition_resource_map_path(
-	enum resource_map_type type,
-	char *path)
+/* A joiner, the loader and map sharing all use the same resource order. */
+static boolean custom_edition_resource_map_open(
+	short type,
+	struct custom_edition_file *file,
+	char *description)
 {
-	char const *name = resource_map_type_describe(type);
-	short folder;
+	char const *name = resource_map_type_describe((enum resource_map_type)type);
+	FILE *stream = NULL;
 
-	for (folder = 0; folder < NUMBER_OF_MAPS_FOLDERS; folder++)
+	if (!custom_edition_resource_map_file_path(type, description))
 	{
-		if (maps_folder_has(maps_folder(folder), name, MAP_FILE_EXTENSION, path))
-		{
-			return TRUE;
-		}
+		sprintf(description, "%s%s", name, MAP_FILE_EXTENSION);
+		return FALSE;
 	}
-	sprintf(path, "%s%s%s", maps_folder(0), name, MAP_FILE_EXTENSION);
-
-	return TRUE;
+	if (description[0])
+		return custom_edition_file_open(file, description);
+	sprintf(description, "MCC halo1/maps/custom_edition/%s.map", name);
+	if (!steam_workshop_custom_edition_resource(name, &stream))
+		return FALSE;
+	error(_error_silent, "custom edition: using '%s'", description);
+	return custom_edition_file_from_stream(file, stream);
 }
 
 /* the locale resource map custom_edition_locale_open opened */
@@ -395,17 +493,9 @@ boolean custom_edition_locale_open(
 	void)
 {
 	char path[MAP_PATH_SIZE];
-	short folder;
 
 	custom_edition_locale_close();
-	for (folder = 0; folder < NUMBER_OF_MAPS_FOLDERS; folder++)
-	{
-		if (maps_folder_has(maps_folder(folder), resource_map_type_describe(_resource_map_locale), MAP_FILE_EXTENSION, path))
-		{
-			break;
-		}
-	}
-	if (folder == NUMBER_OF_MAPS_FOLDERS || !custom_edition_file_open(&custom_edition_locale.file, path))
+	if (!custom_edition_resource_map_open(_resource_map_locale, &custom_edition_locale.file, path))
 	{
 		return FALSE;
 	}
@@ -555,10 +645,12 @@ static boolean custom_edition_cache_models_convert(
 
 	if (!model_data)
 	{
+		custom_edition_cache_error(_cache_file_status_out_of_memory, _resource_map_none);
 		error(_error_silent, "custom edition: out of memory for 0x%lX bytes of model data", (unsigned long)report->model_data_bytes);
 	}
 	else if (!map->source.read(map->source.context, report->model_data_offset, report->model_data_bytes, model_data))
 	{
+		custom_edition_cache_error(_cache_file_status_read_failed, _resource_map_none);
 		error(_error_silent, "custom edition: cannot read the model data");
 	}
 	else
@@ -647,6 +739,7 @@ static boolean custom_edition_cache_tags_validate(
 		report->tag_cache_bytes,
 		ranges,
 		range_count,
+		game_connection() == _game_connection_local,
 		report->identity.name))
 	{
 		return FALSE;
@@ -657,6 +750,90 @@ static boolean custom_edition_cache_tags_validate(
 			tag_validate_corrections());
 	}
 
+	return TRUE;
+}
+
+static void custom_edition_sound_progress(long done, long total)
+{
+	map_loading_conversion(.15f + .4f * ((float)done / total));
+}
+
+static void custom_edition_tag_progress(int32_t done, int32_t total)
+{
+	map_loading_conversion(.55f + .2f * ((float)done / total));
+}
+
+/* Both creation functions read the type's constants, even when a state
+selects the function. The jet's third constant is an optional switch.
+After validation, keep the extended block with the loaded map. */
+static boolean custom_edition_particle_constants(
+	struct particle_system_type *type)
+{
+	struct particle_system_type_state *states = type->type_states.address;
+	struct tag_block *constants = &type->physics_constants;
+	boolean jet = type->initial_particle_creation_physics == _particle_system_type_create_jet;
+	boolean explosion = type->initial_particle_creation_physics == _particle_system_type_create_explosion;
+	long i;
+
+	/* (the particle update skips types disabled by the author or the sprite check) */
+	if (TEST_FLAG(type->flags, _particle_system_type_disabled_bit))
+		return TRUE;
+	for (i = 0; i < type->type_states.count; i++)
+	{
+		if (states[i].particle_creation_physics == _particle_system_type_create_jet)
+			jet = TRUE;
+		if (states[i].particle_creation_physics == _particle_system_type_create_explosion)
+			explosion = TRUE;
+	}
+	if (explosion && constants->count < NUMBER_OF_EXPLOSION_TYPE_DEFINITION_PHYSICS_CONSTANTS)
+		return FALSE;
+	if (jet && constants->count < NUMBER_OF_JET_TYPE_DEFINITION_PHYSICS_CONSTANTS)
+	{
+		struct custom_edition_jet *copy;
+
+		if (constants->count != _jet_type_definition_physics_constant_rotates_up)
+			return FALSE;
+		copy = malloc(sizeof(*copy));
+		if (!copy)
+			return custom_edition_cache_error(_cache_file_status_out_of_memory, _resource_map_none);
+		memcpy(copy->constants, constants->address, constants->count * sizeof(*copy->constants));
+		copy->constants[_jet_type_definition_physics_constant_rotates_up].k = 0.0f;
+		copy->next = custom_edition_cache_globals.jets;
+		custom_edition_cache_globals.jets = copy;
+		constants->address = copy->constants;
+		constants->count = NUMBER_OF_JET_TYPE_DEFINITION_PHYSICS_CONSTANTS;
+	}
+	return TRUE;
+}
+
+static boolean custom_edition_particles_convert(
+	byte *tag_cache,
+	unsigned long loaded_bytes)
+{
+	struct particle_system_definition *system;
+	int32_t tag_index = NONE;
+
+	while ((system = custom_edition_cache_tag_next(tag_cache, loaded_bytes, PARTICLE_SYSTEM_DEFINITION_TAG,
+		sizeof(*system), &tag_index)) != NULL)
+	{
+		struct particle_system_type *types = system->types.address;
+		long i;
+
+		for (i = 0; i < system->types.count; i++)
+		{
+			long count = types[i].physics_constants.count;
+
+			if (!custom_edition_particle_constants(&types[i]))
+			{
+				error(_error_silent, "custom edition: particle system tag %ld type %ld cannot use %ld constants",
+					(long)tag_index, i, count);
+				return custom_edition_load_refuse("Its particle effects are incomplete. Check for an updated map.");
+			}
+			if (types[i].physics_constants.count != count)
+				error(_error_silent, "custom edition: particle system tag %ld type %ld jet defaults rotates-up to false",
+					(long)tag_index, i);
+		}
+	}
 	return TRUE;
 }
 
@@ -695,9 +872,14 @@ static boolean custom_edition_cache_tags_convert(
 		COMBINED_BITMAPS_OFFSET,
 		COMBINED_SOUNDS_OFFSET);
 	/* (before the conversion, which silences sounds this build cannot play) */
-	custom_edition_sounds_decode(tag_cache, loaded_bytes, (long)COMBINED_DECODED_OFFSET,
-		COMBINED_BITMAPS_OFFSET - COMBINED_DECODED_OFFSET);
-	status = custom_edition_cache_convert(tag_cache, loaded_bytes, report->identity.name, &conversion);
+	if (!custom_edition_sounds_decode(tag_cache, loaded_bytes, report->tag_count, (long)COMBINED_DECODED_OFFSET,
+		COMBINED_BITMAPS_OFFSET - COMBINED_DECODED_OFFSET, custom_edition_sound_progress))
+		return custom_edition_load_refuse("Its sounds could not be read. Check for an updated map.");
+	map_loading_conversion(.55f);
+	/* A node's parent affects poses. Keep the same tree as older peers
+	   in network games and their recordings. */
+	status = custom_edition_cache_convert(tag_cache, loaded_bytes, report->identity.name,
+		game_connection() == _game_connection_local, &conversion, custom_edition_tag_progress);
 	if (status != _cache_file_status_ok)
 	{
 		error(
@@ -705,8 +887,11 @@ static boolean custom_edition_cache_tags_convert(
 			"custom edition: cannot convert '%s': %s",
 			custom_edition_cache_tag_name(tag_cache, loaded_bytes, conversion.problem_tag_index),
 			cache_file_status_describe(status));
-		return FALSE;
+		return custom_edition_cache_error(status, _resource_map_none);
 	}
+	if (conversion.animation_graphs_restored)
+		error(_error_silent, "custom edition: %ld animation graphs restored from matching models",
+			(long)conversion.animation_graphs_restored);
 	error(
 		_error_silent,
 		"custom edition: %ld shaders renumbered, %ld transparent chicago extended shaders made transparent chicago shaders, %ld bitmaps prepared",
@@ -751,16 +936,41 @@ static boolean custom_edition_cache_tags_convert(
 			"custom edition: %ld HUD elements drawn from Halo PC's double resolution bitmaps were given half their scale",
 			(long)conversion.hud_placements_rescaled);
 	}
+	if (conversion.effects_made_deterministic)
+	{
+		error(_error_silent, "custom edition: %ld effects Halo PC marks deterministic were marked so for this build",
+			(long)conversion.effects_made_deterministic);
+	}
 	if (conversion.score_hint_converted)
 	{
 		error(_error_silent, "custom edition: the multiplayer score hint names the BACK button where Halo PC names a key");
 	}
 
-	return custom_edition_cache_tags_validate(tag_cache, report) &&
-		custom_edition_bitmaps_verify(tag_cache, loaded_bytes) &&
-		custom_edition_reordered_bitmaps_find(tag_cache, loaded_bytes, custom_edition_cache_globals.behaviours) &&
-		custom_edition_scripts_convert(tag_cache, loaded_bytes) &&
-		custom_edition_cache_models_convert(tag_cache, report);
+	map_loading_conversion(.75f);
+	if (!custom_edition_cache_tags_validate(tag_cache, report))
+	{
+		switch (tag_validate_refused_group())
+		{
+		case 'coll': return custom_edition_load_refuse("Its collision data is unsupported. Check for an updated map.");
+		case 'antr': return custom_edition_load_refuse("Its animations are unsupported. Check for an updated map.");
+		case 'bitm': return custom_edition_load_refuse("Its textures are unsupported. Check for an updated map.");
+		case 'snd!': return custom_edition_load_refuse("Its sounds are unsupported. Check for an updated map.");
+		case 'mod2': return custom_edition_load_refuse("Its models are unsupported. Check for an updated map.");
+		default: return custom_edition_load_refuse("Its map data could not be verified. Check for an updated map.");
+		}
+	}
+	if (!custom_edition_particles_convert(tag_cache, loaded_bytes))
+		return FALSE;
+	map_loading_conversion(.85f);
+	if (!custom_edition_bitmaps_verify(tag_cache, loaded_bytes) ||
+		!custom_edition_reordered_bitmaps_find(tag_cache, loaded_bytes, custom_edition_cache_globals.behaviours))
+		return custom_edition_load_refuse("Its textures could not be loaded. Check for an updated map.");
+	if (!custom_edition_scripts_convert(tag_cache, loaded_bytes))
+		return custom_edition_load_refuse("Its scripts are unsupported. Check for an updated map.");
+	map_loading_conversion(.92f);
+	if (!custom_edition_cache_models_convert(tag_cache, report))
+		return custom_edition_cache_error(_cache_file_status_bad_model_part, _resource_map_none);
+	return TRUE;
 }
 
 /* Whether Custom Edition maps may run (game.custom_edition) and the map
@@ -788,6 +998,46 @@ static boolean custom_edition_cache_identify(
 	custom_edition_file_close(&file);
 
 	return identified;
+}
+
+/* A new loose or sorted copy could hide another folder's map, the
+installed game's copy or a Forge variant with the same level name. */
+boolean custom_edition_download_available(
+	char const *filename)
+{
+	char name[64], path[MAP_PATH_SIZE];
+	size_t length = strlen(filename);
+
+	if (length < 5 || length >= sizeof(name) || csstrcasecmp(filename + length - 4, ".map"))
+		return FALSE;
+	strcpy(name, filename);
+	name[length - 4] = 0;
+	if (!map_share_name_safe(name) || !custom_edition_maps_download_name(name))
+		return FALSE;
+	custom_edition_map_paths_forget();
+	return !custom_edition_map_file_named(name, path) && !maps_folder_has(maps_folder(0), name, ".txt", path);
+}
+
+boolean custom_edition_download_valid(
+	char const *path,
+	unsigned long bytes,
+	unsigned long checksum,
+	boolean *campaign)
+{
+	struct custom_edition_file file;
+	struct cache_file_identity identity;
+	boolean valid;
+
+	if (!halo_custom_edition_tag_cache() || !custom_edition_file_open(&file, path))
+		return FALSE;
+	valid = cache_file_identify(&file.source, &identity) == _cache_file_status_ok &&
+		identity.format == _cache_file_format_custom_edition_cache &&
+		(identity.scenario_type == _scenario_type_solo || identity.scenario_type == _scenario_type_multiplayer) &&
+		identity.file_size == bytes && bytes <= COMBINED_DECODED_OFFSET && identity.checksum == checksum;
+	if (valid)
+		*campaign = identity.scenario_type == _scenario_type_solo;
+	custom_edition_file_close(&file);
+	return valid;
 }
 
 static void custom_edition_cache_report_log(
@@ -882,54 +1132,8 @@ boolean custom_edition_map_find_version(
 	char *path)
 {
 	char const *name = tag_name_strip_path(level_name);
-	char pattern[MAP_PATH_SIZE];
-	char digits[MAP_SHARE_NAME_DIGITS + 1];
-	WIN32_FIND_DATAA data;
-	HANDLE find;
-	unsigned long found_version;
-	boolean found = FALSE;
-	short folder;
 
-	for (folder = 0; folder < NUMBER_OF_MAPS_FOLDERS; folder++)
-	{
-		if (maps_folder_has(maps_folder(folder), name, MAP_FILE_EXTENSION, path) &&
-			map_share_map_version(path, &found_version) && found_version == version)
-		{
-			return TRUE;
-		}
-	}
-	/* (custom_maps' other versions of the name: the one whose name ends in
-	the version's digits, if its hash is that) */
-	if (strlen(maps_folder(0)) + strlen(name) + 1 + MAP_SHARE_NAME_DIGITS + strlen(MAP_FILE_EXTENSION) >= MAP_PATH_SIZE)
-		return FALSE;
-	sprintf(digits, "%08lx", version);
-	sprintf(pattern, "%s%s_*%s", maps_folder(0), name, MAP_FILE_EXTENSION);
-	find = FindFirstFileA(pattern, &data);
-	if (find == INVALID_HANDLE_VALUE)
-		return FALSE;
-	do
-	{
-		char file_name[sizeof(data.cFileName) + 1];
-		size_t length;
-
-		memcpy(file_name, data.cFileName, sizeof(data.cFileName));
-		file_name[sizeof(data.cFileName)] = 0;
-		length = strlen(file_name);
-		if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || length <= strlen(MAP_FILE_EXTENSION))
-			continue;
-		file_name[length - strlen(MAP_FILE_EXTENSION)] = 0;
-		/* (version 1 is also a hash's of digits 00000000: map_share_hash_version) */
-		if (!map_share_name_hashed(file_name) || (size_t)map_share_name_base_length(file_name) != strlen(name) ||
-			_strnicmp(file_name, name, strlen(name)) || (version != 1 && strcmp(file_name + strlen(name) + 1, digits)))
-		{
-			continue;
-		}
-		sprintf(path, "%s%s%s", maps_folder(0), file_name, MAP_FILE_EXTENSION);
-		found = map_share_map_version(path, &found_version) && found_version == version;
-	} while (!found && FindNextFileA(find, &data));
-	CloseHandle(find);
-
-	return found;
+	return map_by_name(name, version, path) || map_by_hash(name, version, path);
 }
 
 boolean custom_edition_resource_map_file_path(
@@ -948,7 +1152,11 @@ boolean custom_edition_resource_map_file_path(
 			return TRUE;
 		}
 	}
-	return FALSE;
+	/* (there is no Xbox path to an installed MCC resource. Open it by
+	type so the installation never becomes a map or download folder) */
+	path[0] = 0;
+	return !custom_edition_install_present() &&
+		steam_workshop_custom_edition_resource(resource_map_type_describe((enum resource_map_type)type), NULL);
 }
 
 unsigned long custom_edition_map_resource_maps_needed(
@@ -995,6 +1203,18 @@ unsigned long custom_edition_map_version(
 	return version;
 }
 
+/* The join dialog fits four lines above Continue. Leave one for the
+host's reply and keep long file names from running into the border. */
+static void join_map_message(char *message, long size, char const *name, char const *problem, char const *action)
+{
+	long length = (long)strlen(name);
+
+	if (length > 16)
+		snprintf(message, size, "%s\r%.7s...%s.map\r%s", problem, name, name + length - 6, action);
+	else
+		snprintf(message, size, "%s\r%s.map\r%s", problem, name, action);
+}
+
 boolean custom_edition_cache_present(
 	char const *level_name,
 	unsigned long version,
@@ -1007,7 +1227,6 @@ boolean custom_edition_cache_present(
 	struct cache_file_identity identity;
 	enum cache_file_status status = _cache_file_status_read_failed;
 	uint32_t needed = 0;
-	short folder;
 	short type;
 
 	/* (another version's tags are not the host's: the objects the host sends
@@ -1019,20 +1238,17 @@ boolean custom_edition_cache_present(
 		{
 			error(_error_silent, "custom edition: '%s' is another version of the host's map (the host's %08lx)", path,
 				version);
-			snprintf(message, message_size,
-				"Your %.64s.map is a different version from the host's. Copy the host's into custom_maps.", name);
+			join_map_message(message, message_size, name, "Different map version", "Get the host's version.");
 			return FALSE;
 		}
-		snprintf(message, message_size, "You don't have the map %.*s.map. If you have it, copy it into custom_maps.",
-			(int)MIN(64, map_share_name_base_length(name)), name);
+		join_map_message(message, message_size, name, "Missing map", "Copy to custom_maps.");
 		return FALSE;
 	}
 	if (!halo_custom_edition_tag_cache())
 	{
 		error(_error_silent, "custom edition: the map '%s' cannot be played: %s", level_name,
 			custom_edition_unavailable_reason());
-		snprintf(message, message_size, "The map %.64s can't be played: Custom Edition maps can't run (see debug.txt).",
-			name);
+		join_map_message(message, message_size, name, "Custom Edition unavailable", "See debug.txt for details.");
 		return FALSE;
 	}
 	if (custom_edition_file_open(&file, path))
@@ -1052,27 +1268,18 @@ boolean custom_edition_cache_present(
 		error(_error_silent, "custom edition: '%s' cannot be played: %s", path,
 			status != _cache_file_status_ok ? cache_file_status_describe(status) :
 			"it is not a Halo Custom Edition cache");
-		snprintf(message, message_size, "Your %.64s.map can't be played (debug.txt says why).", name);
+		join_map_message(message, message_size, name, "Can't load this map", "See debug.txt for details.");
 		return FALSE;
 	}
 	for (type = _resource_map_bitmaps; type < NUMBER_OF_RESOURCE_MAP_TYPES; type++)
 	{
 		char const *resource_name = resource_map_type_describe((enum resource_map_type)type);
-		char resource_path[MAP_PATH_SIZE];
 
-		if (!(needed & (1u << type)))
-			continue;
-		for (folder = 0; folder < NUMBER_OF_MAPS_FOLDERS; folder++)
-		{
-			if (maps_folder_has(maps_folder(folder), resource_name, MAP_FILE_EXTENSION, resource_path))
-				break;
-		}
-		if (folder == NUMBER_OF_MAPS_FOLDERS)
+		if ((needed & (1u << type)) && !custom_edition_resource_map_file_path(type, path))
 		{
 			error(_error_silent, "custom edition: the map '%s' needs %s.map, which no maps folder has", level_name,
 				resource_name);
-			snprintf(message, message_size,
-				"The map %.64s needs Custom Edition's %s.map in custom_maps.", name, resource_name);
+			join_map_message(message, message_size, resource_name, "Missing resource map", "Copy to custom_maps.");
 			return FALSE;
 		}
 	}
@@ -1088,22 +1295,21 @@ boolean custom_edition_cache_playable(
 	return custom_edition_level_name(level_name) && custom_edition_cache_identify(level_name, &identity);
 }
 
-boolean custom_edition_cache_campaign(
-	char const *map_name)
+boolean custom_edition_cache_map_info(
+	char const *map_name,
+	boolean *campaign,
+	unsigned long *file_size,
+	unsigned long *checksum)
 {
 	struct cache_file_identity identity;
 
-	return custom_edition_cache_identify(map_name, &identity) &&
-		identity.scenario_type == _scenario_type_solo;
-}
-
-boolean custom_edition_cache_multiplayer(
-	char const *map_name)
-{
-	struct cache_file_identity identity;
-
-	return custom_edition_cache_identify(map_name, &identity) &&
-		identity.scenario_type == _scenario_type_multiplayer;
+	if (!custom_edition_cache_identify(map_name, &identity) ||
+		(identity.scenario_type != _scenario_type_solo && identity.scenario_type != _scenario_type_multiplayer))
+		return FALSE;
+	*campaign = identity.scenario_type == _scenario_type_solo;
+	*file_size = identity.file_size;
+	*checksum = identity.checksum;
+	return TRUE;
 }
 
 struct cache_file_tag_header *custom_edition_cache_tags_load(
@@ -1113,31 +1319,44 @@ struct cache_file_tag_header *custom_edition_cache_tags_load(
 	struct custom_edition_cache_globals *globals = &custom_edition_cache_globals;
 	uint8_t *tag_cache = halo_custom_edition_tag_cache();
 	struct custom_edition_load_report report;
+	struct cache_file_source source;
 	struct cache_file_identity identity;
 	char path[MAP_PATH_SIZE];
 	enum cache_file_status status;
+	enum cache_file_status resource_status[NUMBER_OF_RESOURCE_MAP_TYPES] = { _cache_file_status_ok };
 	short type;
 
 	assert(!globals->tags_loaded);
+	custom_edition_load_begin();
+	map_loading_begin(FALSE, modern_shadows_requested_mode());
 	if (!tag_cache)
 	{
 		error(_error_silent, "custom edition: cannot load the map '%s': %s", map_name,
 			custom_edition_unavailable_reason());
+		custom_edition_load_refuse("Custom Edition is unavailable. Check game.custom_edition and debug.txt.");
 		return NULL;
 	}
 	if (!custom_edition_map_path(map_name, path) || !custom_edition_file_open(&globals->map, path))
 	{
 		error(_error_silent, "custom edition: cannot open the map '%s' (it is looked for in the custom_maps folder)",
 			map_name);
+		custom_edition_load_refuse("Could not open this file. Check that it is in custom_maps.");
 		return NULL;
 	}
 	strcpy(globals->map_path, path);
 	status = cache_file_identify(&globals->map.source, &identity);
-	if (status != _cache_file_status_ok ||
-		identity.format != _cache_file_format_custom_edition_cache ||
-		identity.file_size > COMBINED_DECODED_OFFSET ||
-		!globals->map.source.read(globals->map.source.context, 0, CACHE_FILE_HEADER_BYTES, header))
+	if (status == _cache_file_status_ok)
 	{
+		if (identity.format != _cache_file_format_custom_edition_cache)
+			status = _cache_file_status_unsupported_version;
+		else if (identity.file_size > COMBINED_DECODED_OFFSET)
+			status = _cache_file_status_file_too_large;
+		else if (!globals->map.source.read(globals->map.source.context, 0, CACHE_FILE_HEADER_BYTES, header))
+			status = _cache_file_status_read_failed;
+	}
+	if (status != _cache_file_status_ok)
+	{
+		custom_edition_cache_error(status, _resource_map_none);
 		error(_error_silent, "custom edition: '%s' is not a loadable cache (%s)", path, cache_file_status_describe(status));
 		custom_edition_cache_files_close();
 		return NULL;
@@ -1154,8 +1373,7 @@ struct cache_file_tag_header *custom_edition_cache_tags_load(
 	{
 		char resource_path[MAP_PATH_SIZE];
 
-		if (!custom_edition_resource_map_path((enum resource_map_type)type, resource_path) ||
-			!custom_edition_file_open(&globals->resource_files[type], resource_path))
+		if (!custom_edition_resource_map_open(type, &globals->resource_files[type], resource_path))
 		{
 			error(_error_silent, "custom edition: no resource map '%s'", resource_path);
 			continue;
@@ -1166,6 +1384,8 @@ struct cache_file_tag_header *custom_edition_cache_tags_load(
 			&globals->resource_map_storage[type]);
 		if (status != _cache_file_status_ok)
 		{
+			/* (the map may never need this resource) */
+			resource_status[type] = status;
 			error(_error_silent, "custom edition: resource map '%s': %s", resource_path, cache_file_status_describe(status));
 			continue;
 		}
@@ -1179,19 +1399,25 @@ struct cache_file_tag_header *custom_edition_cache_tags_load(
 		(globals->resource_files[_resource_map_sounds].stream &&
 		globals->resource_files[_resource_map_sounds].source.size > COMBINED_OFFSET_LIMIT - COMBINED_SOUNDS_OFFSET))
 	{
+		custom_edition_load_refuse("A resource map exceeds the supported size. See debug.txt.");
 		error(_error_silent, "custom edition: a resource map is too large for this loader");
 		custom_edition_cache_files_close();
 		return NULL;
 	}
 
+	source = globals->map.source;
+	source.read = custom_edition_loading_read;
 	status = custom_edition_cache_load(
-		&globals->map.source,
+		&source,
 		globals->resource_maps,
 		tag_cache,
 		CUSTOM_EDITION_TAG_CACHE_BYTES,
 		&report);
 	if (status != _cache_file_status_ok)
 	{
+		if (status == _cache_file_status_missing_resource_map &&
+			resource_status[report.problem_resource] != _cache_file_status_ok)
+			status = resource_status[report.problem_resource];
 		error(
 			_error_silent,
 			"custom edition: cannot load '%s': %s (tag %ld, 0x%08lX)",
@@ -1199,17 +1425,16 @@ struct cache_file_tag_header *custom_edition_cache_tags_load(
 			cache_file_status_describe(status),
 			(long)report.problem_tag_index,
 			(unsigned long)report.problem_location);
+		custom_edition_cache_error(status, report.problem_resource);
 		custom_edition_cache_files_close();
 		return NULL;
 	}
 	custom_edition_cache_report_log(&report);
+	map_loading_conversion(.15f);
 	if (!custom_edition_cache_tags_convert(tag_cache, &report))
 	{
 		error(_error_silent, "custom edition: cannot run '%s'", path);
-		custom_edition_sounds_dispose();
-		custom_edition_models_dispose();
-		custom_edition_bitmaps_dispose();
-		custom_edition_cache_files_close();
+		custom_edition_cache_tags_unload();
 		return NULL;
 	}
 	globals->tag_cache = tag_cache;
@@ -1281,6 +1506,13 @@ void custom_edition_cache_tags_unload(
 	custom_edition_models_dispose();
 	custom_edition_bitmaps_dispose();
 	custom_edition_cache_files_close();
+	while (custom_edition_cache_globals.jets)
+	{
+		struct custom_edition_jet *jet = custom_edition_cache_globals.jets;
+
+		custom_edition_cache_globals.jets = jet->next;
+		free(jet);
+	}
 	custom_edition_cache_globals.tags_loaded = FALSE;
 	custom_edition_cache_globals.behaviours = 0;
 	custom_edition_cache_globals.tag_cache = NULL;

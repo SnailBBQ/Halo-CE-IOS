@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "upstream": "OpenCommunityEdition/OpenCE",
-  "tag": "build-435",
-  "commit": "c6855d9cd7b70a6b339a19c911f7bce649a323d8",
-  "integrated_in": "M2.6.125"
+  "tag": "build-695",
+  "commit": "782de2ec65e393d5fcdf0ff855ef57c92af48e56",
+  "integrated_in": "M2.6.126"
 }

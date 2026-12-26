@@ -115,6 +115,7 @@ symbols in this file:
 /* ---------- headers */
 
 #include "mcc_hud_draw.h" /* port: port/linux/game/mcc_hud_draw.c */
+#include "custom_edition_hud_scale.h" /* port: port/linux/game/custom_edition_hud_scale.c */
 #include "mcc_cache.h" /* port: preserve MCC-authored gameplay icons */
 #include "cseries/cseries.h"
 
@@ -504,6 +505,8 @@ static char button_mappings[_icon_custom_1 - _icon_action] =
 long time_code_time = NONE;
 long time_code_stop_time = NONE;
 static long split_screen_hud_message_offset = 17;
+/* port: only the current view's messages can displace its text chat */
+static rectangle2d hud_messaging_bounds;
 
 /* ---------- public code */
 
@@ -539,6 +542,8 @@ static void render_state_bitmap(
 	struct bitmap_data const *bitmap = NULL;
 	real_rectangle2d const *clip = NULL;
 	real scale;
+	/* port: the icon's bitmap's own scale (custom_edition_hud_scale.c) */
+	real bitmap_scale;
 	point2d point;
 
 	/* port: keep gameplay prompts on the high-resolution HUD path, which
@@ -566,6 +571,9 @@ static void render_state_bitmap(
 			return;
 		bitmap = hud_hires_sprite_bitmap(bitmap, icon->sequence_index);
 		scale = local_player_count() > 1 ? 0.75f : 1.0f;
+		/* port: a Custom Edition map's Halo PC high resolution icons drawn
+		at their flags' scale, their offsets as they are */
+		bitmap_scale = scale*custom_edition_hud_bitmap_scale(bitmap_group_index);
 		point.x = (short)(icon->offset.x * scale + cursor_bounds->x0);
 		point.y = (short)(cursor_bounds->y1 - icon->offset.y * scale);
 		hud_draw_bitmap_direct(
@@ -573,7 +581,7 @@ static void render_state_bitmap(
 			_hud_corner_bottom_left,
 			&point,
 			clip,
-			scale,
+			bitmap_scale,
 			0.0f,
 			TEST_FLAG(icon->flags, _hud_icon_use_color_bit) ? icon->color : color,
 			FALSE);
@@ -582,12 +590,12 @@ static void render_state_bitmap(
 		else if (clip)
 		{
 			cursor_bounds->x0 = (short)(
-				((clip->x1 - clip->x0) * bitmap->width + icon->width_offset) * scale + point.x);
+				(clip->x1 - clip->x0) * bitmap->width * bitmap_scale + icon->width_offset * scale + point.x);
 		}
 		else
 		{
 			cursor_bounds->x0 = (short)(
-				(bitmap->width + icon->width_offset) * scale + point.x);
+				bitmap->width * bitmap_scale + icon->width_offset * scale + point.x);
 		}
 	}
 
@@ -1270,6 +1278,21 @@ void hud_print_message(
 	return;
 }
 
+/* port: a bystander's kill feed must not displace a pickup or the
+player's own messages. Ordinary messages still replace the oldest. */
+void hud_print_kill_feed_message(
+	short local_player_index,
+	wchar_t const *message_text)
+{
+	if (local_player_index != NONE)
+	{
+		struct hud_messaging_datum_definition *datum = &hud_messaging_globals->message_data[local_player_index];
+
+		if (!find_free_hud_message(datum, NONE, 0)->valid)
+			hud_print_message(local_player_index, message_text);
+	}
+}
+
 void hud_add_item_message(
 	short local_player_index,
 	long item_definition_index,
@@ -1383,9 +1406,18 @@ static long compare_messages(
 	return difference;
 }
 
+/* port: the chat and the HUD share a corner on touchscreens (network_chat.c) */
+rectangle2d const *hud_messaging_port_bounds(
+	void)
+{
+	return hud_messaging_bounds.y1 > hud_messaging_bounds.y0 ? &hud_messaging_bounds : NULL;
+}
+
 void hud_messaging_update(
 	short local_player_index)
 {
+	/* port: nothing drawn yet in this view */
+	hud_messaging_bounds.y0 = hud_messaging_bounds.y1 = 0;
 	if (!cinematic_in_progress() &&
 		local_player_index != NONE &&
 		game_engine_hud_draw_messages(local_player_get_player_index(local_player_index)))
@@ -1831,6 +1863,10 @@ void hud_messaging_update(
 
 			draw_string_set_indents(0, 0);
 			line_height = first_line_height;
+			/* port: the cursor is on the last row of a wrapped message */
+			hud_messaging_bounds = line_bounds;
+			hud_messaging_bounds.y0 = line_top;
+			hud_messaging_bounds.y1 = (short)(line_cursor.y0 + line_height);
 			line_top = line_cursor.y1;
 		}
 
@@ -1889,6 +1925,14 @@ void hud_messaging_update(
 				render.camera.viewport_bounds.x0;
 			message_bounds.y0 = line_top;
 			message_bounds.y1 = line_top + line_height;
+			/* port: pickups and kills can follow a state message or stand alone */
+			if (!hud_messaging_port_bounds())
+				hud_messaging_bounds = message_bounds;
+			else
+			{
+				hud_messaging_bounds.y0 = MIN(hud_messaging_bounds.y0, message_bounds.y0);
+				hud_messaging_bounds.y1 = MAX(hud_messaging_bounds.y1, message_bounds.y1);
+			}
 			line_top = (short)(hud_msg_def->spacing * line_height + line_top);
 			draw_string_set_draw_mode(
 				font_index,

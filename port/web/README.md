@@ -3,8 +3,8 @@
 The web build runs the game in a web browser, as WebAssembly. It is the
 same game and platform layer as the Linux build, with the OpenGL ES renderer
 of the Android build drawing through WebGL 2. Play it at
-<https://halocombatevolved.com/>: every build of `main` that passes on all
-platforms is published there (and as `halo-web-release.zip` in the release,
+<https://halocombatevolved.com/>: each [release](../../README.md#publishing-a-release)
+is published there (and as `halo-web-release.zip` in the release,
 for your own server).
 
 The site serves no game data. The page copies the `maps/` folder out of your
@@ -86,13 +86,24 @@ package directory atomically. See the
 [browser import and storage walkthrough](../../docs/reading/browser_imports.md)
 for ownership, recovery, quota and download details.
 
-Mods (`docs/mods.md`): under **Mods**, **Add a mod folder…** copies a mod's
-`mod.toml` and `tags` folder into the browser's storage (`mods/`, which the
-game reads as a native build reads the data root's), replacing a mod of the
-same folder's name, and **Remove** deletes one. The folder's paths are
-checked as it is copied (`mods-worker.js`). Every mod is on; the game's main
-menu, Mods, orders them and turns them off. The game asks in a dialog of the
-page when mods say they cannot be played together (`web_js_ask`).
+In the game, open [**Mods > Community Maps**](../../docs/mods.md#community-maps)
+to browse installed Custom Edition maps and refresh all sources by default.
+Choose **Filters > Catalogue > Offline** and **OK** to use cached listings.
+The web build downloads direct copies from FractumSeraph. A version
+available only as a HaloNet ZIP requires a native build.
+
+Downloads go into `custom_maps/Community Maps` by default. The launcher
+counts loose maps and maps one folder deep when you return to the page.
+**Manage > Remove** in the game removes one verified browser download.
+Keep your own `bitmaps.map`, `sounds.map` and `loc.map` in `custom_maps`.
+
+On the launcher, **Mods > Add a mod folder…** copies a [mod's](../../docs/mods.md)
+`mod.toml`, optional PNG, JPEG or BMP previews and `tags` folder into
+`mods/` in browser storage. Adding a folder with the same name replaces that mod.
+**Remove** deletes the selected mod. The folder's paths are
+checked as it is copied (`mods-worker.js`). New mods start enabled. In
+the game, use **Mods > Installed Mods** to change their order or turn
+them off. The page asks how to handle conflicts at startup (`web_js_ask`).
 
 The page asks the browser to keep the site's data. A browser that is short
 of space may delete it otherwise; **Settings and data** says which. The
@@ -285,7 +296,7 @@ data channel opens as signalling would have it; the browser sends it
 messages of every size, which come back, then again with a tenth of the
 datagrams lost each way. The internet play test needs the maps (`ui.map`
 and the multiplayer maps, which each browser imports) and the Linux build
-(`build/linux/halo`), and plays three games through a local broker: two
+(`build/linux/opence`), and plays three games through a local broker: two
 browsers by invite, the native build hosting with a browser joining from the
 server browser, and the reverse (`debug.network_test` `browse`,
 `debug.network_test_public`).

@@ -4,13 +4,13 @@ The Android port (port/android/README.md) runs the game as ILP32 AArch64
 code - 32-bit pointers, as the game's data formats require - inside an
 ordinary 64-bit Android app. This graph builds
 
-- the guest image, build/android/halo_guest.elf: the game sources, the
+- the guest image, build/android/opence_guest.elf: the game sources, the
   platform layer shared with the Linux port (port/linux/src) and the guest
   runtime (port/android/guest) with a subset of musl as its C library, all
   compiled by clang for arm64_32-apple-watchos, converted to ELF assembly
   (tools/android_asm_convert.py), assembled for AArch64 and linked at a fixed
   address below 4 GB;
-- the host library, build/android/jniLibs/arm64-v8a/libmain.so, with the
+- the host library, build/android/opence/jniLibs/arm64-v8a/libopence.so, with the
   Android NDK: the loader and the services the guest calls, over SDL3;
 - SDL3 itself, with the NDK's CMake toolchain file;
 
@@ -23,42 +23,35 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .linux_build import (LINUX_PROFILE, MINIUPNPC_DEFINES, MINIUPNPC_DIR, MUSL_MATH_DIR, XDK_INCLUDE,
+from .linux_build import (EXPAT_DIR, EXPAT_SOURCES, GAME_FLAGS, KCP_DIR, LINUX_PROFILE, MBEDTLS_DIR, MINIUPNPC_DEFINES,
+                          MINIUPNPC_DIR, MONOCYPHER_DIR, MONOCYPHER_SOURCES, MUSL_MATH_DIR, NO_BUILTIN_WCS_FLAGS,
+                          THIRD_PARTY_INCLUDES, TOML_DIR, XDK_INCLUDE, ZLIB_DEFINES, ZLIB_DIR, ZLIB_SOURCES,
                           compile_launcher, configuration_defines, game_defines_and_includes, game_sources,
-                          miniupnpc_sources, musl_math_sources, opus_cflags, opus_sources, pgo_mode, pgo_profile,
-                          profile_use_flags, updater_defines, xdk_headers)
+                          mbedtls_sources, miniupnpc_sources, musl_math_sources, opus_cflags, opus_sources, pgo_mode,
+                          pgo_profile, profile_use_flags, updater_defines, xdk_headers)
 from .embed_assets import hud_assets_build, hud_configure_inputs
 from .ninja_syntax import Writer
+from . import talking_timer_pack
 
 PORT_DIR = Path("port/android")
 LINUX_DIR = Path("port/linux")
 BUILD = Path("build/android")
 THIRD_PARTY = BUILD / "third_party"
-# the TOML parser config.toml is read with (port/linux/src/port_config.c)
-TOML_DIR = Path("port/third_party/tomlc17")
-EXPAT_DIR = Path("port/third_party/expat")
-EXPAT_SOURCES = ("xmlparse.c", "xmlrole.c", "xmltok.c")
-KCP_DIR = Path("port/third_party/kcp")
-# internet play's DTLS with browsers (port/linux/src/posix_dtls.c, in the host)
-MBEDTLS_DIR = Path("port/third_party/mbedtls")
-MONOCYPHER_DIR = Path("port/third_party/monocypher")
-# the port's zlib (port/third_party/zlib/zlib_prefixed.h): what inflates the
-# maps, the menus' and the HUD's PNGs and the updates, data from anywhere,
-# instead of the game's own 1.1.3 (its inflate only, its names prefixed z_)
-ZLIB_DIR = Path("port/third_party/zlib")
-ZLIB_SOURCES = ("adler32.c", "crc32.c", "inffast.c", "inflate.c", "inftrees.c", "uncompr.c", "zutil.c")
-# (its names prefixed, and the one Z_PREFIX leaves, its error messages, which
-# the game's zlib names the same)
-ZLIB_DEFINES = ("-DZ_PREFIX", "-Dz_errmsg=z_port_errmsg")
 MUSL_VERSION = "1.2.5"
 MUSL_DIR = THIRD_PARTY / f"musl-{MUSL_VERSION}"
-MUSL_URL = f"https://musl.libc.org/releases/musl-{MUSL_VERSION}.tar.gz"
-# (as tools/windows_build.py's and tools/linux_sysroot.py's SDL_VERSION)
-# (the download's SHA-256, and the tag's commit, when they were pinned)
+MUSL_ARCHIVE = THIRD_PARTY / f"musl-{MUSL_VERSION}.tar.gz"
+MUSL_URLS = (
+    f"https://musl.libc.org/releases/{MUSL_ARCHIVE.name}",
+    f"https://sources.buildroot.net/musl/{MUSL_ARCHIVE.name}",
+    f"https://distfiles.alpinelinux.org/distfiles/v3.21/{MUSL_ARCHIVE.name}",
+    f"https://distfiles.macports.org/musl/{MUSL_ARCHIVE.name}",
+)
 MUSL_SHA256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
+# (as tools/windows_build.py's and tools/linux_sysroot.py's SDL_VERSION)
 SDL_TAG = "release-3.4.16"
 SDL_COMMIT = "fa2c02bb6e21974a89ea9824bc53c9932abe5f9c"
 SDL_DIR = THIRD_PARTY / "SDL3"
@@ -66,6 +59,17 @@ SDL_URL = "https://github.com/libsdl-org/SDL.git"
 SDL_ANDROID_MOUSE_PATCH = Path("port/android/patches/sdl-relative-mouse.patch")
 SDL_ANDROID_MOUSE_LISTENER = "android-project/app/src/main/java/org/libsdl/app/SDLControllerManager.java"
 ANDROID_API = 28
+
+# Android keeps stock lighting until the optional renderer is validated on
+# devices. Its existing engine hooks link to dynamic_lighting_disabled.c;
+# none of the added light pools, traces, textures or shader emitters are built.
+DYNAMIC_LIGHTING_GAME_SOURCES = {
+    "plasma_lighting.c", "plasma_falloff.c", "plasma_occlusion.c", "plasma_collision.c", "plasma_collision_scene.c", "plasma_collision_models.c",
+    "projectile_lighting.c", "muzzle_lighting.c",
+    "object_emitter_lighting.c", "held_weapon_lighting.c", "ammo_counter_falloff.c",
+    "authored_emitter_lighting.c", "shield_glow.c", "lighting_config.c",
+}
+DYNAMIC_LIGHTING_PLATFORM_SOURCES = {"plasma_model_shader.c", "plasma_occlusion_gl.c"}
 
 # The guest ABI: AArch64 code with 32-bit pointers (clang's only such target
 # is Apple's arm64_32, whose Mach-O output is converted afterwards). The
@@ -109,11 +113,7 @@ GUEST_CODE_FLAGS = [
     "-fwrapv",
     "-fno-delete-null-pointer-checks",
     "-fno-omit-frame-pointer",
-    *(f"-fno-builtin-{name}" for name in (
-        "wcslen", "wcsnlen", "wcschr", "wcsrchr", "wcscmp", "wcsncmp", "wcscpy",
-        "wcsncpy", "wcscat", "wcsncat", "wmemchr", "wmemcmp", "wmemcpy",
-        "wmemmove", "wmemset",
-    )),
+    *NO_BUILTIN_WCS_FLAGS,
 ]
 
 MUSL_DIRECTORIES = [
@@ -161,11 +161,6 @@ VARIADIC_PROTOTYPE_FILES = {
 HOST_LIBRARIES = ["SDL3", "GLESv3", "EGL", "log", "android", "m", "dl"]
 
 
-def _quote(path: Any) -> str:
-    text = str(path).replace(os.sep, "/")
-    return f'"{text}"' if " " in text else text
-
-
 def _find_ndk() -> Optional[Path]:
     for variable in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK"):
         if os.environ.get(variable) and Path(os.environ[variable]).is_dir():
@@ -193,19 +188,42 @@ def check_sdl_commit(directory: Path) -> None:
         raise SystemExit(f"SDL3 {SDL_TAG} is {commit}, not the pinned {SDL_COMMIT}")
 
 
+def fetch_musl_archive() -> None:
+    """Check the same pin for the CI cache, upstream and each mirror."""
+    THIRD_PARTY.mkdir(parents=True, exist_ok=True)
+    if MUSL_ARCHIVE.is_file():
+        if hashlib.sha256(MUSL_ARCHIVE.read_bytes()).hexdigest() == MUSL_SHA256:
+            return
+        print(f"{MUSL_ARCHIVE}: cached SHA-256 mismatch, downloading again", file=sys.stderr)
+        MUSL_ARCHIVE.unlink()
+
+    for url in MUSL_URLS:
+        print(f"Downloading {url}", flush=True)
+        with tempfile.TemporaryDirectory(dir=THIRD_PARTY) as directory:
+            download = Path(directory) / MUSL_ARCHIVE.name
+            try:
+                subprocess.run(["curl", "-sSfL", "--proto", "=https", "--connect-timeout", "10",
+                                "--max-time", "60", "-o", str(download), url], check=True)
+            except subprocess.CalledProcessError as error:
+                print(f"{url}: curl exited with {error.returncode}", file=sys.stderr)
+                continue
+            digest = hashlib.sha256(download.read_bytes()).hexdigest()
+            if digest != MUSL_SHA256:
+                print(f"{url}: SHA-256 {digest}, expected {MUSL_SHA256}", file=sys.stderr)
+                continue
+            download.replace(MUSL_ARCHIVE)
+            return
+    raise OSError(f"could not obtain a verified {MUSL_ARCHIVE.name} from any source")
+
+
 def fetch_third_party() -> None:
     """Download musl and SDL3 (configure time, once)."""
-    THIRD_PARTY.mkdir(parents=True, exist_ok=True)
     if not MUSL_DIR.is_dir():
-        print(f"Downloading {MUSL_URL}")
-        archive = THIRD_PARTY / f"musl-{MUSL_VERSION}.tar.gz"
-        subprocess.run(["curl", "-sSfL", "-o", str(archive), MUSL_URL], check=True)
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        if digest != MUSL_SHA256:
-            archive.unlink()
-            raise SystemExit(f"{MUSL_URL}: SHA-256 {digest}, not the pinned {MUSL_SHA256}")
-        subprocess.run(["tar", "xzf", archive.name], cwd=THIRD_PARTY, check=True)
-        archive.unlink()
+        fetch_musl_archive()
+        # A partial extraction must not look like an installed source tree.
+        with tempfile.TemporaryDirectory(dir=THIRD_PARTY) as directory:
+            subprocess.run(["tar", "xzf", str(MUSL_ARCHIVE), "-C", directory], check=True)
+            (Path(directory) / MUSL_DIR.name).rename(MUSL_DIR)
     if not SDL_DIR.is_dir():
         print(f"Cloning SDL3 {SDL_TAG}")
         subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", SDL_TAG, SDL_URL, str(SDL_DIR)],
@@ -249,17 +267,25 @@ def android_configure_inputs() -> List[Path]:
             LINUX_DIR / "src", *hud_configure_inputs()]
 
 
-def generate_android_build(n: Writer, sln: Any) -> None:
+def generate_android_build(n: Writer, sln: Any, required: bool = False) -> None:
+    def unavailable(reason: str) -> None:
+        if required:
+            raise SystemExit(f"Android build failed: {reason}")
+        n.comment(f"Android build disabled: {reason}")
+
     config_path = LINUX_DIR / "port.json"
     if not config_path.is_file() or not (PORT_DIR / "host").is_dir():
+        unavailable("missing port configuration or Android host sources")
         return
     ndk = Path(sln.android_ndk) if getattr(sln, "android_ndk", None) else _find_ndk()
     if not ndk or not ndk.is_dir():
-        n.comment("Android build: no NDK found (set ANDROID_NDK_HOME or pass --android-ndk)")
+        unavailable("no NDK found (set ANDROID_NDK_HOME or pass --android-ndk)")
         return
     try:
         fetch_third_party()
     except (subprocess.CalledProcessError, OSError) as error:
+        if required:
+            raise SystemExit(f"Android dependency setup failed: {error}") from error
         print(f"Android build disabled: cannot fetch musl/SDL3 ({error})", file=sys.stderr)
         return
     import json
@@ -278,7 +304,7 @@ def generate_android_build(n: Writer, sln: Any) -> None:
         # an NDK that names its host folder differently: take the one there is
         _tags = sorted(entry.name for entry in prebuilt.iterdir() if entry.is_dir()) if prebuilt.is_dir() else []
         if not _tags:
-            n.comment("Android build: the NDK has no LLVM toolchain")
+            unavailable("the NDK has no LLVM toolchain")
             return
         _host_tag = _tags[0]
     toolchain = prebuilt / _host_tag
@@ -297,12 +323,12 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     semantics_header = Path("build/linux/halo_msvc_semantics.h")
     platform_semantics_header = Path("build/linux/platform_msvc_semantics.h")
     prefix_header = LINUX_DIR / "include" / "halo_linux_prefix.h"
-    image = BUILD / "halo_guest.elf"
+    image = BUILD / "opence_guest.elf"
     sdl_build = BUILD / "sdl3-build"
     libsdl = sdl_build / "libSDL3.so"
-    jni_dir = BUILD / "jniLibs" / "arm64-v8a"
-    libmain = jni_dir / "libmain.so"
-    assets_dir = BUILD / "assets"
+    jni_dir = BUILD / "opence" / "jniLibs" / "arm64-v8a"
+    libopence = jni_dir / "libopence.so"
+    assets_dir = BUILD / "opence" / "assets"
     python = "$python"
 
     n.comment("Android build (ninja android); see port/android/README.md")
@@ -442,17 +468,8 @@ def generate_android_build(n: Writer, sln: Any) -> None:
 
     # the game
     objects: List[Path] = []
-    game_flags = [
-        "-std=gnu89", "-D__STRICT_ANSI__", "-w",
-        "-Wno-error=incompatible-pointer-types",
-        "-Wno-error=incompatible-function-pointer-types",
-        "-Wno-error=int-conversion",
-        "-Wno-error=implicit-function-declaration",
-        "-Wno-error=implicit-int",
-        "-Wno-error=return-type",
-    ]
     game_cflags = " ".join([
-        guest_abi, guest_code, " ".join(game_flags), profile_flags,
+        guest_abi, guest_code, " ".join(GAME_FLAGS), profile_flags,
         f"-include {prefix_header}", f"-include {semantics_header}",
         f"-I{LINUX_DIR}/include",
         # the headers of the port's own game units (port/linux/game), for the
@@ -468,20 +485,23 @@ def generate_android_build(n: Writer, sln: Any) -> None:
             cflags += f" -include {PORT_DIR}/include/halo_android_variadic_prototypes.h"
         objects.append(guest_object(source, cflags))
     for source in sorted(Path(config["game_sources"]).glob("*.c")):
+        if source.name in DYNAMIC_LIGHTING_GAME_SOURCES:
+            continue
         objects.append(guest_object(source, game_cflags))
+    objects.append(guest_object(PORT_DIR / "guest/dynamic_lighting_disabled.c", game_cflags))
 
     # the platform layer shared with Linux, and the guest runtime
     platform_cflags = " ".join([
         guest_abi, guest_code, "-std=gnu11", "-D_GNU_SOURCE", "-DHALO_LINUX_PLATFORM_LAYER", "-w", profile_flags,
         f"-include {prefix_header}", f"-include {platform_semantics_header}",
         f"-I{LINUX_DIR}/src", f"-I{LINUX_DIR}/include", f"-I{PORT_DIR}/guest/runtime",
-        f"-I{PORT_DIR}/include", f"-I{TOML_DIR}", f"-I{EXPAT_DIR}", f"-I{KCP_DIR}", f"-I{MONOCYPHER_DIR}",
-        f"-I{ZLIB_DIR}", "-Isource -Isource/cseries",
+        f"-I{PORT_DIR}/include", *THIRD_PARTY_INCLUDES, "-Isource -Isource/cseries",
         f"-I{SDL_DIR}/include", f"-I{gl_include}", *libc_includes, f"-idirafter {XDK_INCLUDE}",
     ])
-    guest_host_only = {"memory_watch.c"}  # replaced by guest_memory_watch.c
+    # memory_watch.c is replaced by guest_memory_watch.c.
+    guest_excluded = {"memory_watch.c"} | DYNAMIC_LIGHTING_PLATFORM_SOURCES
     for source in sorted((LINUX_DIR / "src").glob("*.c")):
-        if source.name.startswith("posix_") or source.name in guest_host_only:
+        if source.name.startswith("posix_") or source.name in guest_excluded:
             continue
         objects.append(guest_object(source, platform_cflags))
     # the high-res HUD's textures (port/assets/hud; port/linux/src/hud_hires.c)
@@ -500,7 +520,7 @@ def generate_android_build(n: Writer, sln: Any) -> None:
         objects.append(guest_object(source, " ".join([opus_cflags(guest_abi), *libc_includes])))
     # internet play's signatures, for public games' listings
     # (port/third_party/monocypher; p2p_crypto.c)
-    for name in ("monocypher.c", "monocypher-ed25519.c"):
+    for name in MONOCYPHER_SOURCES:
         objects.append(guest_object(MONOCYPHER_DIR / name, platform_cflags))
     # the port's zlib
     for name in ZLIB_SOURCES:
@@ -626,7 +646,7 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     # (and the server browser's requests to the master servers: posix_update.c's,
     # host_https.c)
     for source in [LINUX_DIR / "src" / "posix_dtls.c", LINUX_DIR / "src" / "posix_update.c",
-                   *sorted((MBEDTLS_DIR / "library").glob("*.c"))]:
+                   *mbedtls_sources()]:
         obj = host_obj_dir / ("mbedtls_" + source.name + ".o" if source.parent.parent == MBEDTLS_DIR
                               else source.name + ".o")
         n.build(outputs=obj, rule="android_host_cc", inputs=source,
@@ -649,12 +669,12 @@ def generate_android_build(n: Writer, sln: Any) -> None:
                  + " -Wl,-z,max-page-size=16384 -Wl,--no-undefined"),
         description="ANDROID HOST LINK $out",
     )
-    n.build(outputs=libmain, rule="android_host_link", inputs=host_objects, implicit=[libsdl])
+    n.build(outputs=libopence, rule="android_host_link", inputs=host_objects, implicit=[libsdl])
 
     # ---------- staging for Gradle
 
     staged_sdl = jni_dir / "libSDL3.so"
-    staged_image = assets_dir / "halo_guest.elf"
+    staged_image = assets_dir / "opence_guest.elf"
     n.rule(name="android_copy", command="cp $in $out", description="ANDROID STAGE $out")
     n.build(outputs=staged_sdl, rule="android_copy", inputs=libsdl)
     n.build(outputs=staged_image, rule="android_copy", inputs=image)
@@ -665,7 +685,11 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     # Include MCC's decoder notice in the APK as well as the release archive.
     staged_bcdec_license = assets_dir / "bcdec-LICENSE.txt"
     n.build(outputs=staged_bcdec_license, rule="android_copy", inputs=Path("port/third_party/bcdec/LICENSE"))
-    n.build(outputs="android", rule="phony", inputs=[libmain, staged_sdl, staged_image, staged_brokers, staged_bcdec_license])
+    timer = talking_timer_pack.build(n, "android", assets_dir)
+    timer_notice = assets_dir / "talking-timer-voice-LICENSE.txt"
+    n.build(outputs=timer_notice, rule="android_copy", inputs=talking_timer_pack.NOTICE)
+    staged = [libopence, staged_sdl, staged_image, staged_brokers, staged_bcdec_license, timer, timer_notice]
+    n.build(outputs="android", rule="phony", inputs=staged)
 
     apk = PORT_DIR / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
     sdl_android_mouse_listener = SDL_DIR / SDL_ANDROID_MOUSE_LISTENER
@@ -677,7 +701,7 @@ def generate_android_build(n: Writer, sln: Any) -> None:
         description="ANDROID GRADLE $out",
         pool="console",
     )
-    n.build(outputs=apk, rule="android_gradle", inputs=[libmain, staged_sdl, staged_image, staged_brokers],
+    n.build(outputs=apk, rule="android_gradle", inputs=staged,
             implicit=[sdl_android_mouse_listener])
     n.build(outputs="android_apk", rule="phony", inputs=apk)
     n.newline()

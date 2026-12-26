@@ -12,9 +12,11 @@ devices, for example the Pixel 9 Pro XL.
 
 The Android build uses the platform layer of the Linux build
 (`port/linux/src`). Refer to [port/linux/README.md](../linux/README.md).
-Physical mice use the same control bindings. During play, F12 toggles mouse
-capture; captured mode hides Android's pointer and uses relative movement for
-continuous aiming, while releasing capture restores normal pointer behavior.
+Physical mice use the same control bindings. While playing, the mouse is
+captured: Android's pointer hides and its relative movement aims without
+stopping at the edge of the screen. In the menus and the scores after a game
+the capture is released, so the pointer shows again. F12 releases or
+captures it by hand.
 
 ## Importing MCC packages
 
@@ -82,8 +84,13 @@ ninja) and these items:
   The option `--android-ndk` selects a different NDK.
 - CMake, and a JDK 17 or later for Gradle.
 - A network connection for the first build. `configure.py` downloads musl
-  1.2.5 and SDL 3.4.16 to `build/android/third_party`. Gradle downloads the
-  Android Gradle Plugin.
+  1.2.5 and SDL 3.4.16 to `build/android/third_party`. If the official
+  musl download fails, the build tries Buildroot, Alpine and MacPorts in
+  order. It checks the pinned SHA-256 before extracting a downloaded or
+  cached archive. Gradle downloads the Android Gradle Plugin.
+
+By default, `configure.py` looks for an Android NDK. Use `--android=on`
+to require Android setup to succeed or `--android=off` to skip it.
 
 On Windows, build in WSL2 (Ubuntu 24.04). The Android build does not run
 on Windows itself. Enter
@@ -96,6 +103,10 @@ endings (a Windows checkout has CRLF line endings, which the build's text
 tools do not accept), builds there, and puts the APK in
 `dist/android/app-debug.apk`. Only the changed files are copied, so the
 next build is incremental. Install the APK with the adb of Windows.
+
+The release archive contains `OpenCE.apk`. Android still identifies the
+app as `com.halo.decomp`, so a newer build signed with the same key
+updates the installed app and keeps its data.
 
 A build that you make yourself has a different signature from the builds
 of GitHub Actions. Android installs it only after you remove the app, and
@@ -162,9 +173,17 @@ To install the data from a computer:
 | Item | Location in `/sdcard/Android/data/com.halo.decomp/files` |
 | --- | --- |
 | Saved games (`z:\` and `u:\`) | `save` |
-| Mods (`docs/mods.md`) | `mods`: `adb push <mod folder> /sdcard/Android/data/com.halo.decomp/files/mods/`; the main menu's Mods orders them and turns them off |
+| [Mods](../../docs/mods.md) | `mods` (use `adb push <mod folder> /sdcard/Android/data/com.halo.decomp/files/mods/`) |
+| Custom Edition maps | `custom_maps`, with `bitmaps.map`, `sounds.map` and `loc.map` at the top level |
+| [Community Maps downloads](../../docs/mods.md#downloading-a-map) | `custom_maps/Community Maps` by default |
 | Log | `debug.txt` |
 | Settings | `config.toml` |
+
+In the PC menus, tap **Mods > Installed Mods** to change the load
+order or turn off a mod. Switch to **Community Maps** to browse your
+maps and refresh all sources by default. Choose **Filters > Catalogue >
+Offline** and **OK** to use only installed maps and cached listings. Check the file name and destination before confirming a download.
+**Manage > Remove** removes only the selected verified download.
 
 To make a copy of the saved games, enter
 `adb pull /sdcard/Android/data/com.halo.decomp/files/save/u` (the profiles).
@@ -232,7 +251,7 @@ Bluetooth or USB keyboard types into the names in the same way, with or
 without Android's keyboard (`port/linux/src/sdl_platform.c`, "the system's
 on-screen keyboard").
 
-In a network game, the touch controls' D-pad Up brings up Android's keyboard
+In a network game, the touch controls' Chat button brings up Android's keyboard
 to type a text chat line to all the players: Enter sends the line, and back
 (or a tap on the game above the keyboard) cancels it. The touch controls
 hide while it is up. As for a name, the line is typed as a visible password
@@ -244,7 +263,10 @@ on-screen keyboard instead, which the controller drives
 After a multiplayer game, the carnage report shows buttons in place of its
 prompt at the bottom: the host's CONTINUE goes on to the next game (PICK
 GAME), as A does, and LEAVE leaves the game, as B does (the host's LEAVE
-ends it for everyone). A client has LEAVE only. The buttons follow the touch
+ends it for everyone). A client has LEAVE only. In a network game whose
+text chat shows, CHAT, left of them, brings up Android's keyboard for a
+chat line to all the players (a tap above the keyboard or back cancels
+it, and no button is pressed while you type). The buttons follow the touch
 controls (`input.touch_controls`): while a controller is connected, or with
 `off`, the report shows the prompt as on the Xbox, and A and B act as before
 (`port/linux/game/touch_postgame.c`).
@@ -264,7 +286,8 @@ controller for player 1. With the default buttons of the profile:
 | Crouch, Zoom | left and right stick clicks |
 | Light, Gren. type | white, black |
 | Pause, Back | start, back |
-| Up, Down, Left, Right | D-pad (in a network game, Up brings up Android's keyboard for a text chat line) |
+| Chat | D-pad Up: in a network game, brings up Android's keyboard for a text chat line |
+| Down, Left, Right | shown for assigned actions (e.g. Left switches grenades with Fishsticks). "D-pad buttons" in General shows all three |
 
 The names on the buttons follow the profile's "Button layout" (Settings >
 Gamepads): with "Swap triggers", the right trigger's button says "Grenade".
@@ -304,7 +327,9 @@ The buttons at the top of the screen:
     (off by default), a floating move stick (off by default: the stick goes
     where your thumb lands in the lower left of the screen), the opacity of
     the controls (5% to 100%), "Held buttons don't aim" (off by default: a finger
-    that swipes from a button only holds it),
+    that swipes from a button only holds it), "D-pad buttons" (off by default,
+    unused directions stay hidden unless you moved, resized or copied one
+    in an older layout),
     "Hide or add buttons" (hide a button, add a copy of a
     button) and "Edit buttons size".
   - "Edit buttons layout": drag the controls, and the "Options" button
@@ -336,14 +361,14 @@ the paths. Refer to [port/linux/README.md](../linux/README.md#settings).
 Some video settings also apply on Android, with these notes; the first three
 have rows of their own in Video Setup:
 
-- `display.resolution_scaling` (`RESOLUTION` in the menus) is `"original"`
+- `display.resolution_scaling` (`RESOLUTION SCALING` in Display) is `"original"`
   (the default) for the Xbox's 640x480 scaled up, or `"native"` for the
   display's own resolution: sharper, but more work for the GPU, and the
   display must fit in the GPU's largest render target.
-- `display.max_fps` (`FRAME RATE LIMIT`) limits the frame rate while
+- `display.max_fps` (`FRAME RATE LIMIT` in Display) limits the frame rate while
   `display.vsync` is off: `0` (the default) is twice the display's refresh
   rate, `-1` no limit, or the most frames each second.
-- `display.show_fps` (`SHOW FRAMES`) draws the frame rate at the bottom right
+- `display.show_fps` (`SHOW FRAMES` in Graphics) draws the frame rate at the bottom right
   of a game, which is the quickest way to see what a device manages; the
   same setting on the other ports (`port/linux/README.md`).
 
@@ -355,7 +380,7 @@ These settings are only for Android:
 | `input.touch_controls` | `"auto"` (the default): show the overlay when using touch and hide it when using a controller. `"on"`: keep gameplay touch buttons visible with a controller, unless hidden with **Hide**. `"off"`: disable the gameplay overlay and its device gyro and vibration. The menus take taps in all modes. With `"auto"` and a controller connected, or with `"off"`, cinematics and the carnage report use their controller prompts. |
 | `display.screen_width` | The number of columns of the 480-line picture. `0` (the default): the shape of the display (1068 on a 20:9 phone). `640`: the 4:3 shape of the Xbox. |
 | `display.stats_log` | `false` (the default): `true` writes a line a second to the log with the frame rate, the mode, the map, the renderer and the size of the 3D view, for a bug report or to compare two builds. |
-| `display.resolution_scaling` | Also Linux's, with another default on Android. `"original"` (the default): the game draws the 480 lines of the Xbox, which the display scales up. `"native"`: the game draws at the display's resolution (1080 lines on a 1080p phone). `"75%"`, `"50%"` or `"25%"`: that part of the display's resolution each way, scaled up: less for the GPU to draw, for more frames a second and less heat. Video Setup's Resolution Scaling sets it, from the next frame. |
+| `display.resolution_scaling` | Also Linux's, with another default on Android. `"original"` (the default): the game draws the 480 lines of the Xbox, which the display scales up. `"native"`: the game draws at the display's resolution (1080 lines on a 1080p phone). `"75%"`, `"50%"` or `"25%"`: that part of the display's resolution each way, scaled up: less for the GPU to draw, for more frames a second and less heat. Video Setup > Display > Resolution Scaling sets it, from the next frame. |
 | `debug.sample_seconds` | Refer to "Find problems". |
 | `debug.memory_watch` | `true` (the default): the app notices the game's writes to cached textures by page protection. `false`: it compares page contents once a frame instead, which is slower. Geometry uses the streaming path in either mode. Refer to "Limits". |
 
@@ -442,7 +467,7 @@ The guest is the game, the platform layer and a small runtime:
    (`tools/test_android_asm_convert.py`).
 3. The AArch64 assembler makes the objects.
 4. `ld.lld` links the objects with `guest/guest.ld` to a static image,
-   `build/android/halo_guest.elf`, at a fixed address above the Xbox memory
+   `build/android/opence_guest.elf`, at a fixed address above the Xbox memory
    (`include/halo_android_abi.h`).
 
 The APK contains the image as an asset.
@@ -455,7 +480,7 @@ and supplies the thread pointer and TLS.
 
 ### The host library
 
-`libmain.so` is an arm64 NDK library. The activity of SDL3 starts it
+`libopence.so` is an arm64 NDK library. The activity of SDL3 starts it
 (`app/.../HaloActivity.java`). The host library:
 
 - Reserves the address space of the guest below 4 GB: the Xbox memory at
@@ -493,7 +518,7 @@ Thus:
 1. The game operates in a process of its own (`:game`), with a fresh Java
    heap. The launcher, the import of a disc image and an earlier game do
    not leave objects there.
-2. At the start of that process, `HaloApplication` loads `libmain.so`. Its
+2. At the start of that process, `HaloApplication` loads `libopence.so`. Its
    `JNI_OnLoad` reserves the fixed addresses before the Java side
    allocates large objects.
 3. If ART's large object space is in the way, the host takes back only the
@@ -666,7 +691,7 @@ and reload, address reuse and allocation failure.
   the game. `files/debug.txt` is the log of the game.
 - If the guest code stops, the log shows the registers and the frame chain.
   To find the functions, enter
-  `llvm-symbolizer --obj=build/android/halo_guest.elf <address>`.
+  `llvm-symbolizer --obj=build/android/opence_guest.elf <address>`.
 - Set `sample_seconds = <seconds>` in `[debug]` of `config.toml`. The log
   then shows the program counter and the frame chain of each guest thread
   at this interval. This finds hangs on devices without root access.

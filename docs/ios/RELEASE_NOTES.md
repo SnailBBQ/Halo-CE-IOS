@@ -1,6 +1,6 @@
 # Release notes
 
-The current update is **M2.6.125**. Each update has its own notes in [`port/ios`](../../port/ios), with what changed, the limits that remain and a **device checklist**. Local checks and CI
+The current update is **M2.6.126**. Each update has its own notes in [`port/ios`](../../port/ios), with what changed, the limits that remain and a **device checklist**. Local checks and CI
 cannot prove how the app looks or feels on a device, so every note says what still needs a device test.
 
 ## Publication status
@@ -9,7 +9,9 @@ The latest published GitHub pre-release is v0.2.118-beta. A source milestone is 
 
 **Device result, 2026-10-08:** the M2.6.101 Non-Jailbreak build is confirmed playable on an iPhone 14 Plus (iOS 16.2, Sideloadly): a10 played, second map loaded, about 60 FPS, no crashes, no pointer faults. Documentation only; no code change after M2.6.101.
 
-**Latest:** [M2.6.125](../../port/ios/UPDATE_M2725.md) integrates OpenCE build 435 (network 44). CI, a manual Mac build and device validation remain pending.
+**Latest:** [M2.6.126](../../port/ios/UPDATE_M2726.md) integrates OpenCE build 695 (network 46, guest ABI 3). CI, a manual Mac build and device validation remain pending.
+
+**Previous:** [M2.6.125](../../port/ios/UPDATE_M2725.md) integrated OpenCE build 435 (network 44). CI, a manual Mac build and device validation remain pending.
 
 **Prior:** [M2.6.124](../../port/ios/UPDATE_M2724.md) integrated build 387.
 

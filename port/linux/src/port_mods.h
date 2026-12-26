@@ -25,6 +25,8 @@ long port_mods_played(void);
 any case, either slash) of the mods played on the map `map_name` (its
 file's name: "a10"), the one loaded last; -1 if none has it */
 long port_mods_file_find(const char *tag_file, const char *map_name);
+/* A replacement extension on the same tag in the supplying mod only. */
+long port_mods_file_sibling(long file, const char *extension);
 /* a file's size and modification time now; 0 if it has gone */
 int port_mods_file_stamp(long file, unsigned long *size, unsigned long stamp[2]);
 /* reads size bytes of a file at offset into buffer (the Xbox's memory too);
@@ -39,6 +41,7 @@ const char *port_mods_file_path(long file);
 /* whether the mod of a file says its bitmaps' multipurpose maps and HUD
 meters keep their channels where the Xbox does (mod.toml's channel_order) */
 int port_mods_file_xbox_channels(long file);
+int port_mods_file_flag_team_permutations(long file);
 
 /* the mods found, played or not, the folder of each (in the folders' order),
 and a line about each for the console */
@@ -65,14 +68,22 @@ enum
 
 /* the mod at a place in the load order (0 loads first), or -1 */
 long port_mods_at(long position);
-/* a mod's name (its mod.toml's, else its folder's), and whether it is on */
-const char *port_mods_name(long index);
 int port_mods_on(long index);
+
+/* Borrowed until the next scan. A missing map list means every map. */
+struct port_mod_info
+{
+	const char *name, *authors, *version, *description, *folder;
+	const char *const *maps;
+	long map_count;
+};
+
+int port_mods_info(long index, struct port_mod_info *info);
+int port_mods_changed(void);
+/* RGBA pixels owned by the caller, or NULL if no preview could be read. */
+unsigned char *port_mods_preview(long index, unsigned long *width, unsigned long *height);
 /* what is wrong with a mod, and a line saying so into text (else empty) */
 int port_mods_status(long index, char *text, unsigned long size);
-/* what its mod.toml says of a mod, a line each (its version, authors,
-folder and maps), then its description; 0 if there is no such mod */
-int port_mods_details(long index, char *text, unsigned long size);
 /* moves the mod at `position` by `places` (later: positive): its place now */
 long port_mods_move(long position, long places);
 /* turns a mod on or off */

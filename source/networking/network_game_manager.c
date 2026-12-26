@@ -330,6 +330,10 @@ void network_game_end_and_load_ui(
 {
 	if (game->local_data.game_objects_loaded)
 		main_load_ui_scenario(TRUE);
+	/* port: the lobby loaded as a client has no server queues for
+	the first local tick after disconnecting. */
+	else if (game_time_menu_scene())
+		main_menu_ensure_player_queues_exist();
 
 	csmemset(&game->local_data, 0, sizeof(game->local_data));
 
@@ -610,7 +614,10 @@ void network_game_reset_for_next_round(
 		csmemset(&game->local_data, 0, sizeof(game->local_data));
 	}
 
-	game_time_end();
+	/* port: main_load_ui_scenario started the lobby's local scene.
+	Stopping that clock leaves a black screen behind the menus. */
+	if (halo_server_mode() || !game_time_menu_scene())
+		game_time_end();
 	return;
 }
 
@@ -701,8 +708,15 @@ boolean network_game_remove_player(
 					error(2, "tried to remove a player from a game of %d players", game->player_count);
 					break;
 				}
-				network_game_invalidate_player(&game->players[player_index]);
-				game->player_count--;
+				/* port: the removed roster entry has the host's name for this
+				player, even if the request gave a different one */
+				{
+					struct network_player leaving = game->players[player_index];
+
+					network_game_invalidate_player(&game->players[player_index]);
+					game->player_count--;
+					network_game_server_player_presence(game, &leaving, FALSE);
+				}
 				result = TRUE;
 				break;
 			}
@@ -838,8 +852,9 @@ boolean network_game_create_game_objects(
 	}
 	else
 	{
-		/* port: MCC refusals unwind through the network session lifecycle. */
-		if (mcc_main_network_load_failed(options.map_name))
+		/* port: leave the session after this receive callback returns */
+		if (mcc_main_network_load_failed(options.map_name) ||
+			custom_edition_load_failed(options.map_name, TRUE))
 		{
 			game->local_data.game_objects_loaded = FALSE;
 			return FALSE;

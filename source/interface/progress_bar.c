@@ -173,6 +173,7 @@ symbols in this file:
 
 #include "interface/progress_bar.h"
 #include "loading_widescreen.h" /* port: port/linux/src/loading_widescreen.c */
+#include "map_loading.h" /* port: port/linux/game/map_loading.c */
 #include "cache/cache_files.h"
 #ifdef HALO_IOS_GUEST
 #include "cseries/errors.h"
@@ -1611,6 +1612,9 @@ void progress_bar_begin(
 
 	/* port: drawing and feedback capture use the same framing this load. */
 	loading_widescreen_begin();
+	/* port: a second load may reuse the textures of a completed load */
+	progress_bar_globals.initial_progress= 0.f;
+	last_t= 0.f;
 	for (sound_index= 0; sound_index<NUMBER_OF_PROGRESS_BAR_SOUNDS; sound_index++)
 	{
 		if (progress_bar_globals.sounds[sound_index])
@@ -1831,7 +1835,8 @@ void progress_bar_eachframe(
 		progress_bar_mode.state= 1;
 	}
 
-	if (time - progress_bar_globals.start_time>1000)
+	/* port: keep the feedback textures and chant across initial load phases */
+	if (!progress_bar_mode.active && time - progress_bar_globals.start_time>1000)
 	{
 		last_t= 0;
 		if (progress_bar_mode.texture0)
@@ -1874,7 +1879,8 @@ void progress_bar_display(
 		if (!progress_bar_mode.texture0)
 		{
 			progress_bar_make_stuff_ready();
-			progress_bar_globals.initial_progress= progress;
+			/* port: a single completed copy frame has no remaining range */
+			progress_bar_globals.initial_progress= progress < 1.f ? progress : 0.f;
 		}
 
 		if (progress_bar_rendering_enabled)
@@ -1885,6 +1891,46 @@ void progress_bar_display(
 	}
 
 	return;
+}
+
+/* port: map loading may present the stock effect without a gameplay frame, widgets,
+   or a depth attachment inherited from the previous scene. */
+int progress_bar_present_standalone(real progress)
+{
+    D3DVIEWPORT8 viewport;
+    IDirect3DSurface8 *surface;
+    D3DSURFACE_DESC description;
+    if (!global_d3d_device) return 0;
+    surface = NULL;
+    if (IDirect3DDevice8_GetBackBuffer(global_d3d_device, 0, 0, &surface) < 0 || !surface) {
+        return 0;
+    }
+    if (IDirect3DSurface8_GetDesc(surface, &description) < 0) {
+        IDirect3DSurface8_Release(surface);
+        return 0;
+    }
+    /* A standalone draw can inherit a prior scene's offscreen/depth targets.
+     * The effect needs only the backbuffer; its capture must not pair that
+     * buffer with an unrelated depth surface. The next game window installs
+     * its own color/depth targets through the ordinary rasterizer setup. */
+    IDirect3DDevice8_SetRenderTarget(global_d3d_device, surface, NULL);
+    IDirect3DSurface8_Release(surface);
+    memset(&viewport, 0, sizeof(viewport));
+    viewport.Width = description.Width;
+    viewport.Height = description.Height;
+    viewport.MaxZ = 1.f;
+    IDirect3DDevice8_SetViewport(global_d3d_device, &viewport);
+    /* port: cutout materials discard the dim pixels of the loading sweep.
+       Each standalone frame can follow a different material. */
+    IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ALPHATESTENABLE, FALSE);
+    IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);
+    IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_FOGENABLE, FALSE);
+    IDirect3DDevice8_BeginScene(global_d3d_device);
+    progress_bar_display(progress);
+    IDirect3DDevice8_EndScene(global_d3d_device);
+    IDirect3DDevice8_Present(global_d3d_device, NULL, NULL, NULL, NULL);
+    return 1;
 }
 
 /* ---------- private code */
@@ -2050,8 +2096,12 @@ static void progress_bar_render(
 	long sound_index;
 	long stage;
 
-	wobble_phase+= 0.01f;
-	progress= (real)((sin(wobble_phase)*0.05 + progress - last_t)*0.2 + last_t);
+	/* port: the initial map's sweep follows elapsed time and completed work */
+	if (!map_loading_advance_sweep(&progress))
+	{
+		wobble_phase+= 0.01f;
+		progress= (real)((sin(wobble_phase)*0.05 + progress - last_t)*0.2 + last_t);
+	}
 	if (progress>1.0)
 		progress= 1.f;
 	last_t= progress;
