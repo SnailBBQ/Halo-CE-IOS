@@ -32,7 +32,7 @@ assert "else if (cache_file_globals.tags_loaded && cache_file_globals.tag_header
 assert "cache_file_globals.tag_header = NULL;" in unload
 assert "snapshot budget 48 MiB" in runner
 assert "snapshot budget 8 MiB" not in runner
-assert info["CFBundleShortVersionString"] == "0.2.126"
-assert info["CFBundleVersion"] == "2726"
-assert info["HaloSourceMilestone"] == "M2.6.126"
-print("PASS: rejected map loads clean up and return to menu; tag-header cleanup is guarded; diagnostics and identity match M2.6.126")
+assert info["CFBundleShortVersionString"] == "0.2.127"
+assert info["CFBundleVersion"] == "2727"
+assert info["HaloSourceMilestone"] == "M2.6.127"
+print("PASS: rejected map loads clean up and return to menu; tag-header cleanup is guarded; diagnostics and identity match M2.6.127")
