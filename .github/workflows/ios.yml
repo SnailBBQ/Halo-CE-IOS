@@ -252,7 +252,8 @@ jobs:
       - name: Build recovered Halo guest ELF
         run: |
           set -euxo pipefail
-          ninja build/android/halo_guest.elf
+          ninja build/android/opence_guest.elf
+          cp build/android/opence_guest.elf build/android/halo_guest.elf
           test -s build/android/halo_guest.elf
           file build/android/halo_guest.elf
           ls -lh build/android/halo_guest.elf
