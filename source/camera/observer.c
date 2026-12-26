@@ -102,6 +102,7 @@ symbols in this file:
 
 #include "cseries/cseries.h"
 #include "observer.h"
+#include "director.h" /* port: director_unattended_scripted_camera */
 
 #include "game/players.h"
 #include "networking/network_connection.h"
@@ -392,6 +393,16 @@ void observer_dispose_from_old_map(
 	return;
 }
 
+/* port: where the camera looks from before its offset and distance: the
+head in first person, the vehicle a chase camera circles. The camera's
+velocity was this point's (observer_postcheck). For the sounds' Doppler
+effect (sound_manager.c). */
+real_point3d const *observer_get_focus_position(
+	short local_player_index)
+{
+	return &observer_get(local_player_index)->focus_position;
+}
+
 struct observer_result const *observer_get_camera(
 	short local_player_index)
 {
@@ -445,7 +456,10 @@ void observer_reconnect_to_structure_bsp(
 		local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS;
 		local_player_index++)
 	{
-		if (local_player_get_player_index(local_player_index) != NONE)
+		/* port: and a host's with no player of its own, filming the scripts'
+		camera (director.c) */
+		if (local_player_get_player_index(local_player_index) != NONE ||
+			director_unattended_scripted_camera(local_player_index))
 		{
 			struct observer *observer = observer_get(local_player_index);
 
@@ -838,18 +852,26 @@ static void observer_update_polynomial(
 	return;
 }
 
+/* port: a turn however small is made. normalize3d calls a vector of less
+than 0.0001 none, and the observer, which the port moves every frame drawn
+(main.c), not 30 times a second, made none of a slow turn's steps: at
+thousands of frames a second the main menu's camera moved but did not turn */
 static void observer_apply_rotational_displacement(
 	real_vector3d const *rotational_displacement,
 	real_vector3d *forward,
 	real_vector3d *up)
 {
 	real_vector3d axis = *rotational_displacement;
-	real angle = normalize3d(&axis);
+	real angle = magnitude3d(&axis);
 
-	if (angle != 0.f)
+	if (angle > 0.f)
 	{
 		real sine_value = (real)sin(angle);
 		real cosine_value = (real)cos(angle);
+
+		axis.i /= angle;
+		axis.j /= angle;
+		axis.k /= angle;
 
 		rotate_vector_about_axis(forward, &axis, sine_value, cosine_value);
 		rotate_vector_about_axis(up, &axis, sine_value, cosine_value);
@@ -975,6 +997,46 @@ static void observer_update_positions(
 	return;
 }
 
+/* port: the turn from one orientation to another as a vector, its length
+the angle, as vector_from_matrices4x3 has it, however small: that calls a
+turn of less than 0.0002 none (quaternion_to_angle_and_vector's
+normalize3d), and the turn left to make was taken for none until it grew
+past that, at a high frame rate for frames on end */
+static void observer_rotation_vector_from_matrices(
+	real_matrix4x3 const *a,
+	real_matrix4x3 const *b,
+	real_vector3d *rotation)
+{
+	real_matrix4x3 inverse_b;
+	real_matrix4x3 relative;
+	real_quaternion quaternion;
+	real length;
+
+	matrix4x3_inverse(b, &inverse_b);
+	matrix4x3_multiply(a, &inverse_b, &relative);
+	matrix4x3_rotation_to_quaternion(&relative, &quaternion);
+	length = magnitude3d(&quaternion.v);
+	if (length > 0.f)
+	{
+		real angle = 2.f*arctangent(length, quaternion.w);
+		real scale;
+
+		/* (the shorter way round) */
+		if (angle > _pi)
+			angle -= 2.f*_pi;
+		scale = angle/length;
+		rotation->i = quaternion.v.i*scale;
+		rotation->j = quaternion.v.j*scale;
+		rotation->k = quaternion.v.k*scale;
+	}
+	else
+	{
+		*rotation = *global_zero_vector3d;
+	}
+
+	return;
+}
+
 static void observer_rotational_displacement(
 	real_vector3d const *forward0,
 	real_vector3d const *up0,
@@ -998,7 +1060,8 @@ static void observer_rotational_displacement(
 
 	matrix4x3_rotation_from_vectors(&matrix0, forward0, up0);
 	matrix4x3_rotation_from_vectors(&matrix1, forward1, up1);
-	vector_from_matrices4x3(&matrix0, &matrix1, rotation);
+	/* port: (observer_rotation_vector_from_matrices) */
+	observer_rotation_vector_from_matrices(&matrix0, &matrix1, rotation);
 
 	return;
 }
@@ -1311,7 +1374,10 @@ void observer_update(
 		local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS;
 		local_player_index++)
 	{
-		if (local_player_get_player_index(local_player_index) != NONE)
+		/* port: and a host's with no player of its own, filming the scripts'
+		camera (director.c) */
+		if (local_player_get_player_index(local_player_index) != NONE ||
+			director_unattended_scripted_camera(local_player_index))
 		{
 			struct observer *observer = observer_get(local_player_index);
 

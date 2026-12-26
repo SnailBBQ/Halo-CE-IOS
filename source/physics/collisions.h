@@ -54,6 +54,8 @@ enum
 	/* port: no players' bipeds (a player's own movement in a co-op game
 	without player collisions: network_coop_player_collisions) */
 	_collision_test_skip_player_bipeds_bit,
+	/* port: allow Forge Monitor raycasts to hit Phased objects */
+	_collision_test_forge_phased_objects_bit,
 
 	NUMBER_OF_COLLISION_TEST_FLAGS,
 
@@ -138,6 +140,15 @@ boolean collision_test_pill_new(
 	real radius,
 	long ignore_object_index,
 	struct collision_result *collision);
+/* port: whether anything is in the vector's way, from a test that ends at
+its first hit (collisions.c) */
+boolean collision_port_test_vector_blocked(
+	unsigned long flags,
+	real_point3d const *point,
+	real_vector3d const *vector,
+	long ignore_object_index,
+	struct collision_result *collision);
+
 boolean collision_test_vector(
 	unsigned long flags,
 	real_point3d const *point,
@@ -163,6 +174,9 @@ short collision_move_pill(
 	real_vector3d *clipped_velocity,
 	short maximum_collision_count,
 	struct collision_plane *collisions);
+/* port: (vehicle_riding.c) */
+void collision_move_pill_carry(unsigned long flags, real_point3d const *position, real_vector3d const *displacement,
+	real height, real radius, long biped_index, long vehicle_index, real_point3d *carried_position);
 short collision_move_sphere(
 	unsigned long flags,
 	real_point3d const *position,

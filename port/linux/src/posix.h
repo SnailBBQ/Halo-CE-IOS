@@ -67,6 +67,18 @@ int posix_disk_space(const char *path,
 /* permissions and directories */
 int posix_set_read_only(const char *path, int read_only);
 int posix_make_directory(const char *path);
+/* A directory (directory != 0) or regular file, excluding links and junctions. */
+int posix_plain_entry(const char *path, int directory);
+/* Publish a completed file in the same directory without replacing an existing one. */
+int posix_publish_file(const char *from, const char *to, const char *expected);
+/* A single regular file, including the file system's identity and write time. */
+#define POSIX_DOWNLOAD_STAMP 128
+int posix_download_lock(const char *path);
+void posix_download_unlock(int descriptor);
+int posix_download_identity(int descriptor, const char *path, char *identity);
+int posix_download_restore(const char *path, const char *expected);
+int posix_download_stamp(const char *path, char *stamp);
+int posix_remove_download(const char *path, const char *expected);
 
 /* directory enumeration; the handle is opaque */
 void *posix_directory_open(const char *path);
@@ -78,6 +90,32 @@ void posix_directory_close(void *directory);
 copies the on-disk spelling into result and returns nonzero if found */
 int posix_find_entry_case_insensitive(const char *directory, const char *name,
 	char *result, posix_ulong result_size);
+#ifdef _WIN32
+int win32_custom_edition_root(int view, char *path, unsigned long size);
+#endif
+
+/* MCC-owned bounded package reads (posix_mcc_preview.c). Returns bytes read,
+ * or zero; metadata paths cannot escape root or traverse links. */
+int posix_mcc_preview_read(const char *root, const char *relative, void *buffer, posix_ulong capacity);
+/* Managed MCC downloads: native paths only, no links/special files from the
+ * first mcc_maps, mcc_staging or steamapps folder down (the folders above it
+ * are the user's own), and an atomic directory publication that never
+ * replaces an existing destination. */
+int posix_mcc_share_path_safe(const char *path);
+int posix_mcc_share_publish(const char *from, const char *to);
+/* Native path reads return an OS descriptor, never a host FILE across Android's
+ * ABI boundary. The game/guest wraps it with its own fdopen and owns the stream. */
+int posix_mcc_share_open(const char *path);
+void posix_mcc_share_close(int descriptor);
+#if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+/* Set once with the desktop data root, before package reads and downloads. */
+void posix_mcc_share_set_maps(const char *folder);
+int posix_mcc_share_lock(const char *path);
+/* Resolve the open file itself, including any links in the path used to open it. */
+int posix_open_file_path(int descriptor, char *path, posix_ulong size, int single_link);
+#endif
+/* Remove one safe native file (directory=0) or empty directory (directory=1). */
+int posix_mcc_share_remove(const char *path, int directory);
 
 /* ---------- sockets
 
@@ -127,6 +165,27 @@ void posix_random_bytes(void *buffer, posix_ulong size);
 or 0 if it cannot be resolved; may block while a name is looked up */
 posix_ulong posix_resolve_ipv4(const char *host);
 
+/* ---------- IPv6 (internet play's tunnel, p2p.c)
+
+The game's headers (the Xbox's Winsock) have no IPv6, so these take an
+address as its 16 bytes, first byte first, and a port in network byte
+order. */
+
+/* a UDP socket of IPv6 alone (no IPv4-mapped addresses), bound to port
+(0: any) on address (NULL: every address), not blocking; its port through
+bound_port. -1 if the system has no IPv6, or not that address */
+int posix_socket_udp6(const unsigned char *address, unsigned short port, unsigned short *bound_port);
+int posix_socket_sendto6(int socket, const void *buffer, int length, const unsigned char *address,
+	unsigned short port);
+/* the sender's address and port through address (16 bytes) and port */
+int posix_socket_recvfrom6(int socket, void *buffer, int length, unsigned char *address, unsigned short *port);
+/* the IPv6 address this machine's default route leaves from, into address
+(16 bytes), a temporary (privacy) one where the system has one: nonzero if it
+has one */
+int posix_local_ipv6_address(unsigned char *address);
+/* whether address is still one of this machine's (deprecated or not) */
+int posix_ipv6_address_present(const unsigned char *address);
+
 /* ---------- UPnP (internet play, p2p.c; posix_upnp.c, with
 port/third_party/miniupnpc) */
 
@@ -141,6 +200,9 @@ int posix_upnp_forward_udp(unsigned short port, unsigned short preferred_port, p
 /* stops the router forwarding that port (network byte order) of its, which
 posix_upnp_forward_udp set up; blocks */
 void posix_upnp_stop_forwarding_udp(unsigned short external_port);
+/* Process shutdown only: stop starting further router requests. Safe to
+call while forwarding runs; it cannot interrupt a library call in progress. */
+void posix_upnp_cancel(void);
 
 /* ---------- DTLS for WebRTC (internet play with browsers, p2p_webrtc.c;
 posix_dtls.c, with port/third_party/mbedtls) */

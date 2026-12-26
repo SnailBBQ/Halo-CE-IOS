@@ -43,6 +43,7 @@ an AI unit the same way it kills a player's.
 #include "units/unit_control_data.h"
 #include "network_coop.h"
 #include "network_distributed.h"
+#include "vehicle_riding.h"
 
 #include <math.h>
 
@@ -538,7 +539,7 @@ static boolean actor_state_apply(
 
 		if (dx * dx + dy * dy + dz * dz > REMOTE_CORRECTION_TOLERANCE * REMOTE_CORRECTION_TOLERANCE &&
 			network_objects_reconcile(state->unit_index, &state->position, &forward, &up, &velocity, NULL,
-				REMOTE_BLEND_DISTANCE))
+				REMOTE_BLEND_DISTANCE, _network_vehicle_write_state))
 		{
 			distributed_count_correction();
 		}
@@ -724,8 +725,8 @@ Units near the client's players go every tick, others less often. A unit
 with a fresh impulse, action, speech or animation goes to everyone in each
 of the next IMPULSE_REPEAT_TICKS ticks, and one starting a one-tick action
 goes that tick. A unit no actor drove this tick is dropped from the table,
-unless it is fleeing: a unit running blindly moves by itself, without its
-actor's control, and dropped it stood running in place on the clients. */
+unless it is fleeing or seated: fleeing units move without their actor's
+control, and an idle seated actor still needs its seat sent to the clients. */
 void network_actors_host_tick(
 	void)
 {
@@ -745,7 +746,9 @@ void network_actors_host_tick(
 		struct host_actor *actor = &host_actors[index];
 
 		if (!actor_unit_valid(actor->unit_index) ||
-			(!actor->noted && !TEST_FLAG(unit_get(actor->unit_index)->unit.flags, _unit_running_blindly_bit)))
+			(!actor->noted && !TEST_FLAG(unit_get(actor->unit_index)->unit.flags, _unit_running_blindly_bit) &&
+			(!vehicle_riding_enabled() || unit_get(actor->unit_index)->object.parent_object_index == NONE ||
+			unit_get(actor->unit_index)->unit.parent_seat_index == NONE)))
 		{
 			host_actors[index--] = host_actors[--host_actor_count];
 			continue;
@@ -844,6 +847,24 @@ void network_actors_handle_states(
 		actor_state_apply(&states[index], now);
 }
 
+/* Client: the unit no longer driven by the host's control: no longer
+actively controlled, and a vehicle left as a recording leaves it when it ends
+(recorded_animations_update) */
+static void client_actor_release(
+	struct client_actor *actor)
+{
+	if (actor->driven && object_try_and_get_and_verify_type(actor->unit_index, _object_mask_unit))
+	{
+		unit_set_actively_controlled(actor->unit_index, FALSE);
+		if (object_get(actor->unit_index)->object.type == _object_type_vehicle)
+		{
+			unit_set_possessed(actor->unit_index, FALSE);
+			object_set_automatic_deactivation(actor->unit_index, TRUE);
+		}
+	}
+	actor->driven = FALSE;
+}
+
 /* Client: called at the point in the tick where the host runs the AI.
 Drives each AI unit with the last control the host sent. */
 void network_actors_drive(
@@ -855,20 +876,32 @@ void network_actors_drive(
 	for (index = 0; index < client_actor_count; index++)
 	{
 		struct client_actor *actor = &client_actors[index];
+		boolean vehicle;
 
 		if (!actor_unit_valid(actor->unit_index) || now - actor->received_time > CONTROL_HELD_TICKS)
 		{
-			if (actor->driven && object_try_and_get_and_verify_type(actor->unit_index, _object_mask_unit))
-				unit_set_actively_controlled(actor->unit_index, FALSE);
+			client_actor_release(actor);
 			client_actors[index--] = client_actors[--client_actor_count];
 			continue;
 		}
-		/* vehicles follow the host's transform instead (network_objects.c) */
-		if (object_get(actor->unit_index)->object.type == _object_type_vehicle)
+		/* (only a recording gives a vehicle its own control. Possession keeps its
+		driver from replacing that control, and staying active lets its rotors and
+		wheels animate even far from the players. The host still supplies its position.
+		Outside the map there is no host position to follow, so release the control.) */
+		vehicle = object_get(actor->unit_index)->object.type == _object_type_vehicle;
+		if (vehicle && TEST_FLAG(object_get(actor->unit_index)->object.flags, _object_outside_of_map_bit))
+		{
+			client_actor_release(actor);
 			continue;
+		}
 		if (!actor->driven)
 		{
 			unit_set_actively_controlled(actor->unit_index, TRUE);
+			if (vehicle)
+			{
+				unit_set_possessed(actor->unit_index, TRUE);
+				object_set_automatic_deactivation(actor->unit_index, FALSE);
+			}
 			actor->driven = TRUE;
 		}
 		unit_control(actor->unit_index, &actor->control);

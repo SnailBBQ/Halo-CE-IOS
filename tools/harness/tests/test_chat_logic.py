@@ -1,6 +1,6 @@
 """The rules of network_chat.c's text chat: a line's text (another machine's is untrusted), the lines the host takes
-from a machine, who hears a team's line and a vehicle's, how long a line shows, and the host's /mute: what it
-reads from a typed line, the player a name means, and how long a mute lasts."""
+from a machine, who hears a team's line and a vehicle's, how long a line shows, and the host's /mute: what it reads from a typed line, the player a name means, and how long a
+mute lasts."""
 
 import re
 import sys
@@ -11,32 +11,45 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["text-printable", "text-control-characters", "text-pipe", "text-bounds", "text-empty", "append", "rate-burst",
+CASES = ["text-printable", "text-control-characters", "text-pipe", "text-bounds", "text-empty", "append",
+         "text-utf8", "ascii-fallback", "op-utf8", "text-utf8-bounds", "text-utf8-filter", "rate-burst",
          "rate-refill", "rate-wrap", "hears", "hears-vehicle", "flags", "alpha", "command-mute", "command-unmute",
          "command-not", "command-usage", "name-match", "name-bounds", "mute-time", "mute-wrap", "mute-again",
-         "mute-full", "link-found", "link-written-out", "link-spaced", "link-word-domains", "link-not", "refused", "keyboard-character",
-         "keyboard-move", "keyboard-tap"]
-FUNCTIONS = ("chat_text_clean", "chat_text_append", "chat_rate_take", "chat_hears", "chat_channel_from_flags",
+         "mute-full", "link-found", "link-written-out", "link-spaced", "link-word-domains", "link-not", "join-settings", "refused", "filter", "keyboard-character",
+         "keyboard-move", "keyboard-tap", "op-line", "op-line-long", "op-text-claim", "op-name-claim"]
+FUNCTIONS = ("chat_utf8_character", "chat_ascii_line", "chat_text_character_allowed", "chat_text_clean", "chat_text_append",
+             "chat_rate_take", "chat_hears", "chat_channel_from_flags",
              "chat_channel_flags", "chat_line_alpha", "chat_lower", "chat_command_word", "chat_command_parse",
              "chat_name_match", "chat_names_equal", "chat_mute_minutes_left", "chat_mute_find", "chat_mute_set", "chat_minutes_plural",
-             "chat_alphanumeric", "chat_link_domain", "chat_text_has_link", "chat_refused", "chat_keyboard_character",
-             "chat_keyboard_move", "chat_keyboard_key_at")
+             "chat_alphanumeric", "chat_link_domain", "chat_text_has_link", "chat_refused", "chat_config_flags", "network_chat_handle_config",
+             "chat_filter_mode", "chat_filter_level", "chat_filter_star",
+             "chat_keyboard_character",
+             "chat_keyboard_move", "chat_keyboard_key_at", "chat_name_claims_op", "chat_text_claims_op", "chat_op_line")
 
 # a fault in network_chat.c, the function it is in, and the case that must catch it
 NEGATIVE_CONTROLS = {
-    "control-characters-kept": (("if (character < ' ' || character > '~' || character == '|')",
-                                 "if (character < 0 || character == '|')"), "chat_text_clean",
+    "op-tag-dropped": (('"[OP] "', '""'), "chat_op_line", "op-line"),
+    "op-long-line-overruns": (("long room = size - 1 - used;", "long room = size - 1;"), "chat_op_line", "op-line-long"),
+    "op-claim-case": (("chat_lower(name[index + matched]) == claim[matched]", "name[index + matched] == claim[matched]"),
+                      "chat_name_claims_op", "op-name-claim"),
+    "op-claim-at-start-only": (("for (index = 0; name[index]; index++)", "for (index = 0; index < 1 && name[index]; index++)"),
+                               "chat_name_claims_op", "op-name-claim"),
+    "op-text-claim-case": (("chat_lower(text[matched]) == claim[matched]", "text[matched] == claim[matched]"),
+                           "chat_text_claims_op", "op-text-claim"),
+    "op-text-claim-spaces": (("\twhile (*text == ' ')\n\t\ttext++;\n", ""), "chat_text_claims_op", "op-text-claim"),
+    "control-characters-kept": (("return code >= ' ' &&", "return"), "chat_text_character_allowed",
                                 "text-control-characters"),
-    "pipe-kept": (("if (character < ' ' || character > '~' || character == '|')",
-                   "if (character < ' ' || character > '~')"), "chat_text_clean", "text-pipe"),
+    "pipe-kept": (("code != '|' && ", ""), "chat_text_character_allowed", "text-pipe"),
     "read-past-size": (("index < source_size && source[index]", "source[index]"), "chat_text_clean", "text-bounds"),
-    "no-length-limit": (("&& length < CHAT_TEXT_SIZE - 1; index++", "; index++"), "chat_text_clean", "text-bounds"),
+    "split-character": (("if (size > CHAT_TEXT_SIZE - 1 - length)", "if (0)"),
+                        "chat_text_clean", "text-utf8-bounds"),
+    "surrogate-kept": ((" || (value >= 0xD800 && value <= 0xDFFF)", ""), "chat_utf8_character", "text-utf8"),
     "trailing-spaces-kept": (("while (length > 0 && destination[length - 1] == ' ')", "while (0)"),
                              "chat_text_clean", "text-printable"),
-    "append-unchecked": (("if (*typed >= ' ' && *typed <= '~' && *typed != '|')", "if (*typed && *typed != '|')"),
+    "append-unchecked": (("if (size && chat_text_character_allowed(code))", "if (size)"),
                          "chat_text_append", "append"),
-    "pipe-typed": (("if (*typed >= ' ' && *typed <= '~' && *typed != '|')", "if (*typed >= ' ' && *typed <= '~')"),
-                   "chat_text_append", "text-pipe"),
+    "append-split-character": (("if (size > CHAT_TEXT_SIZE - 1 - length)", "if (0)"),
+                               "chat_text_append", "text-utf8-bounds"),
     "no-burst-limit": (("if (rate->tokens <= 0)\n\t\treturn FALSE;", ""), "chat_rate_take", "rate-burst"),
     "refill-unbounded": (("MIN((unsigned long)CHAT_BURST, rate->tokens + gained)", "(rate->tokens + gained)"),
                          "chat_rate_take", "rate-refill"),
@@ -85,8 +98,18 @@ NEGATIVE_CONTROLS = {
                           "if (end - index - 1 < 2)"), "chat_text_has_link", "link-not"),
     "links-always-allowed": (("if (!TEST_FLAG(flags, _chat_config_links_bit) && chat_text_has_link(text))", "if (0)"),
                              "chat_refused", "refused"),
+    "unknown-is-off": (("chat_config.known ? chat_config.flags : NONE", "chat_config.known ? chat_config.flags : 0"),
+                       "chat_config_flags", "join-settings"),
     "chat-always-allowed": (("if (!TEST_FLAG(flags, _chat_config_allowed_bit))", "if (0)"), "chat_refused",
                             "refused"),
+    "filter-blocks-for-censor": (('chat_names_equal(setting, "censor"))\n\t\treturn _chat_filter_censor;',
+                                  'chat_names_equal(setting, "censor"))\n\t\treturn _chat_filter_block;'),
+                                 "chat_filter_mode", "filter"),
+    "filter-level-mild-off": (('chat_names_equal(setting, "mild"))\n\t\treturn _text_filter_mild;',
+                               'chat_names_equal(setting, "mild"))\n\t\treturn _text_filter_off;'),
+                              "chat_filter_level", "filter"),
+    "star-past-marks": (("marked[index++] && text[read] != ' '", "marked[index++] || text[read] != ' '"),
+                        "chat_filter_star", "filter"),
     "shift-not-letters": (("if (shift && character >= 'a' && character <= 'z')", "if (shift)"),
                           "chat_keyboard_character", "keyboard-character"),
     "last-row-read": (("row >= CHAT_KEYBOARD_ROWS - 1 ||", "row >= CHAT_KEYBOARD_ROWS ||"),
@@ -111,11 +134,15 @@ def generated(fault=None, faulty_function=None):
                  "CHAT_KEYBOARD_WIDE_COLUMNS"):
         config += f"#define {name} {constant(source, name)}\n"
     config += f"#define CHAT_NAME_AMBIGUOUS ({re.search(r'CHAT_NAME_AMBIGUOUS = (-?[0-9]+)', source).group(1)})\n"
+    config += structure(source, "distributed_chat_config") + "\n"
+    config += re.search(r"^static struct\n\{[^{}]*\} chat_config;", source, re.M).group(0) + "\n"
     config += structure(source, "chat_rate") + "\n"
     config += structure(source, "chat_mute") + "\n"
     config += enum_with(source, "_chat_line_team_bit,") + "\n"
     config += enum_with(source, "_chat_command_none,") + "\n"
     config += enum_with(source, "_chat_config_allowed_bit,") + "\n"
+    config += enum_with(source, "_chat_filter_off,") + "\n"
+    config += enum_with(read("port/linux/game/text_filter.h"), "_text_filter_off,") + "\n"
     config += enum_with(read("port/linux/game/network_chat.h"), "_chat_channel_everyone,") + "\n"
     text = ""
     for name in FUNCTIONS:

@@ -172,6 +172,8 @@ symbols in this file:
 /* ---------- headers */
 
 #include "interface/progress_bar.h"
+#include "loading_widescreen.h" /* port: port/linux/src/loading_widescreen.c */
+#include "map_loading.h" /* port: port/linux/game/map_loading.c */
 #include "cache/cache_files.h"
 #ifdef HALO_IOS_GUEST
 #include "cseries/errors.h"
@@ -1584,12 +1586,44 @@ void progress_bar_initialize(
 void progress_bar_dispose(
 	void)
 {
+	/* port: shutdown need not render another frame to retire the chant. */
+	long sound_index;
+
+	/* port: retire the loading-only framing choice at shutdown too. */
+	loading_widescreen_end();
+	for (sound_index= 0; sound_index<NUMBER_OF_PROGRESS_BAR_SOUNDS; sound_index++)
+	{
+		if (progress_bar_globals.sounds[sound_index])
+		{
+			IDirectSoundBuffer_Stop(progress_bar_globals.sounds[sound_index]);
+			IDirectSoundBuffer_Release(progress_bar_globals.sounds[sound_index]);
+			progress_bar_globals.sounds[sound_index]= NULL;
+		}
+	}
 	return;
 }
 
 void progress_bar_begin(
 	boolean skip_frame_capture)
 {
+	/* port: a quick second load can reuse textures and voices before the
+	next eachframe cleanup. Restart the voices stopped at the last end. */
+	long sound_index;
+
+	/* port: drawing and feedback capture use the same framing this load. */
+	loading_widescreen_begin();
+	/* port: a second load may reuse the textures of a completed load */
+	progress_bar_globals.initial_progress= 0.f;
+	last_t= 0.f;
+	for (sound_index= 0; sound_index<NUMBER_OF_PROGRESS_BAR_SOUNDS; sound_index++)
+	{
+		if (progress_bar_globals.sounds[sound_index])
+		{
+			IDirectSoundBuffer_SetCurrentPosition(progress_bar_globals.sounds[sound_index], 0);
+			IDirectSoundBuffer_SetVolume(progress_bar_globals.sounds[sound_index], -5000);
+			IDirectSoundBuffer_Play(progress_bar_globals.sounds[sound_index], 0, 0, DSBPLAY_LOOPING);
+		}
+	}
 	progress_bar_mode.capture_frame= !skip_frame_capture;
 	progress_bar_mode.active= TRUE;
 	SetThreadPriority((void *)-2, 2);
@@ -1600,6 +1634,16 @@ void progress_bar_begin(
 void progress_bar_end(
 	void)
 {
+	/* port: stop on success or failure, even if no normal frame follows. */
+	long sound_index;
+
+	/* port: normal rendering keeps its established front-buffer framing. */
+	loading_widescreen_end();
+	for (sound_index= 0; sound_index<NUMBER_OF_PROGRESS_BAR_SOUNDS; sound_index++)
+	{
+		if (progress_bar_globals.sounds[sound_index])
+			IDirectSoundBuffer_Stop(progress_bar_globals.sounds[sound_index]);
+	}
 	progress_bar_mode.active= FALSE;
 	SetThreadPriority((void *)-2, 0);
 
@@ -1791,7 +1835,8 @@ void progress_bar_eachframe(
 		progress_bar_mode.state= 1;
 	}
 
-	if (time - progress_bar_globals.start_time>1000)
+	/* port: keep the feedback textures and chant across initial load phases */
+	if (!progress_bar_mode.active && time - progress_bar_globals.start_time>1000)
 	{
 		last_t= 0;
 		if (progress_bar_mode.texture0)
@@ -1834,7 +1879,8 @@ void progress_bar_display(
 		if (!progress_bar_mode.texture0)
 		{
 			progress_bar_make_stuff_ready();
-			progress_bar_globals.initial_progress= progress;
+			/* port: a single completed copy frame has no remaining range */
+			progress_bar_globals.initial_progress= progress < 1.f ? progress : 0.f;
 		}
 
 		if (progress_bar_rendering_enabled)
@@ -1845,6 +1891,46 @@ void progress_bar_display(
 	}
 
 	return;
+}
+
+/* port: map loading may present the stock effect without a gameplay frame, widgets,
+   or a depth attachment inherited from the previous scene. */
+int progress_bar_present_standalone(real progress)
+{
+    D3DVIEWPORT8 viewport;
+    IDirect3DSurface8 *surface;
+    D3DSURFACE_DESC description;
+    if (!global_d3d_device) return 0;
+    surface = NULL;
+    if (IDirect3DDevice8_GetBackBuffer(global_d3d_device, 0, 0, &surface) < 0 || !surface) {
+        return 0;
+    }
+    if (IDirect3DSurface8_GetDesc(surface, &description) < 0) {
+        IDirect3DSurface8_Release(surface);
+        return 0;
+    }
+    /* A standalone draw can inherit a prior scene's offscreen/depth targets.
+     * The effect needs only the backbuffer; its capture must not pair that
+     * buffer with an unrelated depth surface. The next game window installs
+     * its own color/depth targets through the ordinary rasterizer setup. */
+    IDirect3DDevice8_SetRenderTarget(global_d3d_device, surface, NULL);
+    IDirect3DSurface8_Release(surface);
+    memset(&viewport, 0, sizeof(viewport));
+    viewport.Width = description.Width;
+    viewport.Height = description.Height;
+    viewport.MaxZ = 1.f;
+    IDirect3DDevice8_SetViewport(global_d3d_device, &viewport);
+    /* port: cutout materials discard the dim pixels of the loading sweep.
+       Each standalone frame can follow a different material. */
+    IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ALPHATESTENABLE, FALSE);
+    IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);
+    IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_FOGENABLE, FALSE);
+    IDirect3DDevice8_BeginScene(global_d3d_device);
+    progress_bar_display(progress);
+    IDirect3DDevice8_EndScene(global_d3d_device);
+    IDirect3DDevice8_Present(global_d3d_device, NULL, NULL, NULL, NULL);
+    return 1;
 }
 
 /* ---------- private code */
@@ -2010,8 +2096,12 @@ static void progress_bar_render(
 	long sound_index;
 	long stage;
 
-	wobble_phase+= 0.01f;
-	progress= (real)((sin(wobble_phase)*0.05 + progress - last_t)*0.2 + last_t);
+	/* port: the initial map's sweep follows elapsed time and completed work */
+	if (!map_loading_advance_sweep(&progress))
+	{
+		wobble_phase+= 0.01f;
+		progress= (real)((sin(wobble_phase)*0.05 + progress - last_t)*0.2 + last_t);
+	}
 	if (progress>1.0)
 		progress= 1.f;
 	last_t= progress;
@@ -2037,13 +2127,13 @@ static void progress_bar_render(
 	IDirect3DDevice8_GetTransform(global_d3d_device, D3DTS_PROJECTION, &progress_bar_globals.saved_projection);
 	IDirect3DDevice8_SetTransform(global_d3d_device, D3DTS_WORLD, &progress_bar_globals.world);
 	IDirect3DDevice8_SetTransform(global_d3d_device, D3DTS_VIEW, &progress_bar_globals.view);
-	/* port: on a wide screen, the 640 columns in its middle, as the menus are
-	drawn (the frame before, which the trails are, is those columns:
-	d3d8_gl.c's front buffer) */
+	/* port: widescreen expands the stock effect horizontally; otherwise
+	keep its central 640 columns. The front-buffer capture matches this. */
 	{
 		D3DXMATRIX projection= progress_bar_globals.projection;
 
-		projection._11*= 640.f/(real)halo_screen_width();
+		if (!loading_widescreen_active())
+			projection._11*= 640.f/(real)halo_screen_width();
 		IDirect3DDevice8_SetTransform(global_d3d_device, D3DTS_PROJECTION, &projection);
 	}
 	IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ALPHABLENDENABLE, TRUE);

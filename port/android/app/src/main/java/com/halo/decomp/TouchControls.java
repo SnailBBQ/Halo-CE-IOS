@@ -43,21 +43,28 @@ import java.util.Locale;
  *
  * It shows only in a game, never at the main menu, over a menu (which
  * takes taps itself, port/linux/src/touch_input.c) or during a cinematic,
- * only on a touchscreen, and with input.touch_controls = "auto" only while
- * no controller is connected. While it is not shown it lets every finger
- * through to the game.
+ * only on a touchscreen. With input.touch_controls = "auto", the overlay
+ * hides on controller input and returns on touch. Device gyro and rumble
+ * can operate with the overlay hidden.
  */
 public final class TouchControls extends View implements SensorEventListener, InputManager.InputDeviceListener {
     /** what a finger holds besides a control: the view swipe */
     private static final int LOOK = -5;
     private static final int NOTHING = Integer.MIN_VALUE;
-    /** the toolbar's items (at the top of the screen) */
+    /**
+     * the toolbar's items: Hide at the top, Options at the top right until
+     * it is dragged, and the layout editor's Export, Import and Save in the
+     * middle of the screen
+     */
     private static final int TOOLBAR_TOGGLE = -3;
     private static final int TOOLBAR_OPTIONS = -4;
     private static final int TOOLBAR_EXPORT = -6;
     private static final int TOOLBAR_IMPORT = -7;
+    private static final int TOOLBAR_SAVE = -8;
     private static final float TOOLBAR_RADIUS = 28;
-    private static final float OPTIONS_RADIUS = 34;
+    private static final float OPTIONS_RADIUS = TouchLayout.OPTIONS_RADIUS;
+    /** the editor's items, this far apart */
+    private static final float EDITOR_SPACING = 78;
 
     /** the logical grid the controls are laid out on, scaled to the display's height */
     private static final float GRID_WIDTH = 960;
@@ -68,6 +75,8 @@ public final class TouchControls extends View implements SensorEventListener, In
     private static final float SLOP = 10;
     /** the move stick's dead zone and its touch area beyond its circle */
     private static final float STICK_DEAD_ZONE = 0.12f;
+    /** ignore controller drift when deciding whether to hide the toolbar */
+    private static final float CONTROLLER_TOOLBAR_DEAD_ZONE = 0.20f;
     private static final float STICK_REACH = 1.28f;
     private static final float STICK_KNOB_RADIUS = 24;
     /** a floating stick goes where a thumb lands in this part of the display (from the lower left) */
@@ -128,7 +137,8 @@ public final class TouchControls extends View implements SensorEventListener, In
         new Kind(10, -1, 4, "Black", false),
         new Kind(6, -1, 12, "Start", false),
         new Kind(4, -1, 13, "Back", false),
-        new Kind(11, -1, 8, "Up", false),
+        // (the D-pad's Up, which opens the text chat: network_chat.c)
+        new Kind(11, -1, 8, "Chat", false),
         new Kind(12, -1, 9, "Down", false),
         new Kind(13, -1, 10, "Left", false),
         new Kind(14, -1, 11, "Right", false),
@@ -153,6 +163,7 @@ public final class TouchControls extends View implements SensorEventListener, In
     private static native int nativeRumble();
     private static native int nativeScene();
     private static native int nativeBindings(int[] controls);
+    private static native void nativeDevices(boolean touchscreen, boolean controller);
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final SharedPreferences preferences;
@@ -172,6 +183,8 @@ public final class TouchControls extends View implements SensorEventListener, In
     private float sensitivity = 1f;
     /** the controls removed by the toolbar's Hide, until its Touch */
     private boolean hidden;
+    /** the connected controller takes precedence until the next screen touch */
+    private boolean controllerActive;
     private boolean editing;
     /** the option dialogs open (one opens before the last one's dismissal is told) */
     private int openDialogs;
@@ -206,7 +219,7 @@ public final class TouchControls extends View implements SensorEventListener, In
     private boolean controllerConnected;
     private boolean touchscreen;
     private boolean deviceInputActive;
-    /** the controls are on screen: shown() for SHOW_DELAY_MS */
+    /** touch input, gyro and rumble are available in the current scene */
     private boolean showing;
     private long shownSince = -1;
     private boolean gyroRegistered;
@@ -247,7 +260,7 @@ public final class TouchControls extends View implements SensorEventListener, In
         hidden = preferences.getBoolean(KEY_HIDDEN, false);
         refreshInputDevices();
         setFocusable(false);
-        setContentDescription("Halo touch controller");
+        setContentDescription("OpenCE touch controller");
         setOnApplyWindowInsetsListener((view, insets) -> {
             // (only the toolbar moves: the fingers stay held as the system bars come and go)
             int right = insetRight;
@@ -339,8 +352,19 @@ public final class TouchControls extends View implements SensorEventListener, In
         return Math.max(38, insetTop / scale + 38);
     }
 
+    /** Options: where it was dragged, else at the top right, clear of a cutout */
     private float optionsX() {
+        if (layout.optionsMoved())
+            return layout.optionsX();
         return logicalWidth - Math.max(42, insetRight / scale + 42);
+    }
+
+    private float optionsY() {
+        return layout.optionsMoved() ? layout.optionsY() : toolbarY();
+    }
+
+    private float editorY() {
+        return logicalHeight / 2;
     }
 
     private float toolbarRadius(float radius) {
@@ -349,21 +373,14 @@ public final class TouchControls extends View implements SensorEventListener, In
 
     // ---------- when the controls show
 
-    /**
-     * whether the controls belong on screen: in a game (no menu or
-     * cinematic), never without a touchscreen, and with
-     * input.touch_controls = "auto" only while no controller is connected
-     */
-    private boolean shown() {
-        if ((scene & SCENE_KNOWN) == 0 || (scene & (SCENE_MENUS | SCENE_OFF)) != 0 || !touchscreen)
-            return false;
-        return (scene & SCENE_ON) != 0 || !controllerConnected;
+    private boolean overlayVisible() {
+        return !controllerActive || (scene & SCENE_ON) != 0;
     }
 
-    /** shows the controls once shown() has held for SHOW_DELAY_MS; hides them at once */
+    /** enables touch features once gameplay has held for SHOW_DELAY_MS */
     private void updateShowing() {
         boolean show = false;
-        if (!shown()) {
+        if (!touchscreen || (scene & SCENE_KNOWN) == 0 || (scene & (SCENE_MENUS | SCENE_OFF)) != 0) {
             shownSince = -1;
         } else {
             long now = SystemClock.uptimeMillis();
@@ -401,8 +418,13 @@ public final class TouchControls extends View implements SensorEventListener, In
             if (!device.isVirtual() && touchSource)
                 touch = true;
         }
-        controllerConnected = controller;
+        if (controllerConnected != controller) {
+            controllerConnected = controller;
+            setControllerActive(controller);
+        }
         touchscreen = touch;
+        // The game uses these for its cinematic and postgame prompts.
+        nativeDevices(touch, controller);
         updateShowing();
     }
 
@@ -425,13 +447,50 @@ public final class TouchControls extends View implements SensorEventListener, In
         reset();
         this.hidden = hidden;
         preferences.edit().putBoolean(KEY_HIDDEN, hidden).apply();
-        updateSensors();
+    }
+
+    void controllerUsed() {
+        if (!editing && openDialogs == 0)
+            setControllerActive(true);
+    }
+
+    void controllerMoved(MotionEvent event) {
+        if (controllerActive || editing || openDialogs > 0)
+            return;
+        InputDevice device = event.getDevice();
+        if (device == null)
+            return;
+        for (InputDevice.MotionRange range : device.getMotionRanges()) {
+            if (!event.isFromSource(range.getSource())
+                    || (range.getSource() & InputDevice.SOURCE_CLASS_JOYSTICK) == 0)
+                continue;
+            // Sticks and hats rest at zero; unsigned triggers rest at their minimum.
+            float neutral = Math.max(0f, range.getMin());
+            float travel = Math.max(neutral - range.getMin(), range.getMax() - neutral);
+            float deadZone = Math.max(range.getFlat(), travel * CONTROLLER_TOOLBAR_DEAD_ZONE);
+            if (Math.abs(event.getAxisValue(range.getAxis()) - neutral) > deadZone) {
+                controllerUsed();
+                return;
+            }
+        }
+    }
+
+    private void setControllerActive(boolean active) {
+        if (controllerActive == active)
+            return;
+        controllerActive = active;
+        if (!overlayVisible())
+            releaseTouches();
+        else {
+            toolbarFingers.clear();
+            invalidate();
+        }
     }
 
     // ---------- the controller state the game reads
 
     /** lets go of every finger and sends a released controller */
-    public void reset() {
+    private void releaseTouches() {
         dragPointer = -1;
         dragControl = -1;
         owners.clear();
@@ -439,11 +498,15 @@ public final class TouchControls extends View implements SensorEventListener, In
         toolbarFingers.clear();
         lookPointer = -1;
         stickFloating = false;
-        gyroAim.reset();
-        nativeLookReset();
         Arrays.fill(axes, 0);
         publish();
         invalidate();
+    }
+
+    public void reset() {
+        gyroAim.reset();
+        nativeLookReset();
+        releaseTouches();
     }
 
     private void publish() {
@@ -513,16 +576,30 @@ public final class TouchControls extends View implements SensorEventListener, In
 
     /** what is under a point (logical units): a toolbar item, a control, or NOTHING */
     private int hit(float x, float y) {
-        if (inside(x, y, optionsX(), toolbarY(), toolbarRadius(OPTIONS_RADIUS)))
+        if ((!controllerActive || editing)
+                && inside(x, y, optionsX(), optionsY(), toolbarRadius(OPTIONS_RADIUS)))
             return TOOLBAR_OPTIONS;
-        if (editing && inside(x, y, optionsX() - 156, toolbarY(), toolbarRadius(OPTIONS_RADIUS)))
+        if (!editing) {
+            if (!controllerActive && inside(x, y, logicalWidth / 2, toolbarY(), toolbarRadius(TOOLBAR_RADIUS)))
+                return TOOLBAR_TOGGLE;
+            return hidden ? NOTHING : hitControl(x, y);
+        }
+        // (the controls first: one dropped over Export, Import or Save can still be dragged away)
+        int control = hitControl(x, y);
+        if (control != NOTHING)
+            return control;
+        float middle = logicalWidth / 2;
+        if (inside(x, y, middle - EDITOR_SPACING, editorY(), toolbarRadius(OPTIONS_RADIUS)))
             return TOOLBAR_EXPORT;
-        if (editing && inside(x, y, optionsX() - 78, toolbarY(), toolbarRadius(OPTIONS_RADIUS)))
+        if (inside(x, y, middle, editorY(), toolbarRadius(OPTIONS_RADIUS)))
             return TOOLBAR_IMPORT;
-        if (!editing && inside(x, y, logicalWidth / 2, toolbarY(), toolbarRadius(TOOLBAR_RADIUS)))
-            return TOOLBAR_TOGGLE;
-        if (hidden && !editing)
-            return NOTHING;
+        if (inside(x, y, middle + EDITOR_SPACING, editorY(), toolbarRadius(OPTIONS_RADIUS)))
+            return TOOLBAR_SAVE;
+        return NOTHING;
+    }
+
+    /** the control under a point (logical units), or NOTHING */
+    private int hitControl(float x, float y) {
         for (int i = 0; i < layout.size(); i++) {
             if (layout.shown(i) && layout.type(i) != TouchLayout.LEFT
                     && inside(x, y, layout.x(i), layout.y(i), layout.radius(i)))
@@ -539,13 +616,15 @@ public final class TouchControls extends View implements SensorEventListener, In
     /**
      * whether a finger went down where Android keeps its edge gestures; in
      * sticky full screen the first swipe in from an edge only shows the
-     * system bars, and Android also hands it over as an ordinary finger
+     * system bars, and Android also hands it over as an ordinary finger.
+     * Only fingers on no control are kept out of them: the zones stay their
+     * full size while the bars are hidden (all of the hidden 3-button bar),
+     * and a control drawn there would never press
      */
-    private boolean inGestureZone(float x, float y, boolean sidesOnly) {
+    private boolean inGestureZone(float x, float y) {
         int[] insets = ((HaloActivity) getContext()).getSystemGestureInsetsPixels();
-        if (x < insets[0] || x >= getWidth() - insets[2])
-            return true;
-        return !sidesOnly && (y < insets[1] || y >= getHeight() - insets[3]);
+        return x < insets[0] || x >= getWidth() - insets[2]
+            || y < insets[1] || y >= getHeight() - insets[3];
     }
 
     @Override
@@ -559,6 +638,22 @@ public final class TouchControls extends View implements SensorEventListener, In
                 reset();
             return true;
         }
+        if (controllerActive && !editing
+                && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN)
+                && (event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) || event.isFromSource(InputDevice.SOURCE_STYLUS))) {
+            boolean wasVisible = overlayVisible();
+            setControllerActive(false);
+            // The first touch only reveals an overlay that was fully hidden.
+            if (!wasVisible)
+                return true;
+            int index = event.getActionIndex();
+            int target = hit(logical(event.getX(index)), logical(event.getY(index)));
+            // The touch that reveals an invisible toolbar button does not activate it.
+            if (target == TOOLBAR_OPTIONS || target == TOOLBAR_TOGGLE)
+                return true;
+        }
+        if (!overlayVisible() && !editing)
+            return true;
         if (editing)
             editTouch(event);
         else
@@ -600,14 +695,12 @@ public final class TouchControls extends View implements SensorEventListener, In
 
     /** a finger down in a game, at a point in pixels */
     private void fingerDown(int id, float px, float py) {
-        if (inGestureZone(px, py, true))
-            return;
         float x = logical(px);
         float y = logical(py);
         int target = hit(x, y);
         int stick = TouchLayout.LEFT;
         if (target == NOTHING && layout.floatingStick && !hidden && layout.shown(stick) && !held(stick)
-                && inFloatingZone(x, y) && !inGestureZone(px, py, false)) {
+                && inFloatingZone(x, y) && !inGestureZone(px, py)) {
             floatStick(x, y);
             target = stick;
         }
@@ -617,9 +710,9 @@ public final class TouchControls extends View implements SensorEventListener, In
             owners.put(id, target);
             if (layout.type(target) == TouchLayout.LEFT)
                 moveStick(target, x, y);
-            else
+            else if (layout.buttonsAim)
                 buttonTouches.put(id, new float[] {px, py});
-        } else if (!hidden && lookPointer < 0 && !inGestureZone(px, py, false)) {
+        } else if (!hidden && lookPointer < 0 && !inGestureZone(px, py)) {
             startLook(id, px, py);
         }
     }
@@ -706,7 +799,7 @@ public final class TouchControls extends View implements SensorEventListener, In
             float x = logical(event.getX(index));
             float y = logical(event.getY(index));
             int target = hit(x, y);
-            if (target == TOOLBAR_OPTIONS) {
+            if (target == TOOLBAR_SAVE) {
                 if (saveLayout()) {
                     reset();
                     editing = false;
@@ -715,6 +808,12 @@ public final class TouchControls extends View implements SensorEventListener, In
             } else if (target == TOOLBAR_EXPORT || target == TOOLBAR_IMPORT) {
                 reset();
                 ((HaloActivity) getContext()).chooseLayoutFile(target == TOOLBAR_EXPORT, exportLayout());
+            } else if (target == TOOLBAR_OPTIONS) {
+                // (Options moves as a control does; Save is in the middle)
+                dragPointer = id;
+                dragControl = target;
+                dragOffsetX = x - optionsX();
+                dragOffsetY = y - optionsY();
             } else if (target >= 0) {
                 dragPointer = id;
                 dragControl = target;
@@ -724,8 +823,12 @@ public final class TouchControls extends View implements SensorEventListener, In
         } else if (action == MotionEvent.ACTION_MOVE && dragPointer >= 0) {
             int pointer = event.findPointerIndex(dragPointer);
             if (pointer >= 0) {
-                layout.move(dragControl, logical(event.getX(pointer)) - dragOffsetX,
-                    logical(event.getY(pointer)) - dragOffsetY);
+                float x = logical(event.getX(pointer)) - dragOffsetX;
+                float y = logical(event.getY(pointer)) - dragOffsetY;
+                if (dragControl == TOOLBAR_OPTIONS)
+                    layout.moveOptions(x, y);
+                else
+                    layout.move(dragControl, x, y);
             }
         } else if (action == MotionEvent.ACTION_CANCEL
                 || ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) && id == dragPointer)) {
@@ -743,8 +846,14 @@ public final class TouchControls extends View implements SensorEventListener, In
         bindingsSerial = serial;
         if (!Arrays.equals(bindingsRead, bindings)) {
             System.arraycopy(bindingsRead, 0, bindings, 0, bindings.length);
+            updateDpadBindings();
             invalidate();
         }
+    }
+
+    private void updateDpadBindings() {
+        for (int type = TouchLayout.DPAD_FIRST; type <= TouchLayout.DPAD_LAST; type++)
+            layout.setDpadBound(type, bindings[KINDS[type].gamepadButton] >= 0);
     }
 
     /** a control's name: its button and what the profile has it do ("A / Jump", "Fire", "RT") */
@@ -785,6 +894,7 @@ public final class TouchControls extends View implements SensorEventListener, In
             throw new IllegalArgumentException("Could not save the imported layout");
         reset();
         layout = imported.layout;
+        updateDpadBindings();
         sensitivity = imported.sensitivity;
         setHidden(false);
         cancelRumble();
@@ -879,6 +989,25 @@ public final class TouchControls extends View implements SensorEventListener, In
         });
         panel.addView(floating);
 
+        Switch buttonsStill = new Switch(getContext());
+        buttonsStill.setText("Held buttons don't aim: a finger that swipes from a button only holds it");
+        buttonsStill.setChecked(!layout.buttonsAim);
+        buttonsStill.setOnCheckedChangeListener((view, enabled) -> {
+            layout.buttonsAim = !enabled;
+            saveLayout();
+        });
+        panel.addView(buttonsStill);
+
+        Switch dpad = new Switch(getContext());
+        dpad.setText("D-pad buttons (assigned actions already show)");
+        dpad.setChecked(layout.dpadShown());
+        dpad.setOnCheckedChangeListener((view, enabled) -> {
+            layout.setDpadShown(enabled);
+            saveLayout();
+            invalidate();
+        });
+        panel.addView(dpad);
+
         TextView opacityLabel = text("");
         SeekBar opacity = new SeekBar(getContext());
         int steps = Math.round((TouchLayout.MAX_OPACITY - TouchLayout.MIN_OPACITY) * 20);
@@ -907,9 +1036,12 @@ public final class TouchControls extends View implements SensorEventListener, In
         panel.addView(opacityLabel);
         panel.addView(opacity);
 
+        // (scrolled: in portrait, or on a short display, the rows do not all fit)
+        ScrollView scroll = new ScrollView(getContext());
+        scroll.addView(panel);
         AlertDialog dialog = new AlertDialog.Builder(getContext())
             .setTitle("General")
-            .setView(panel)
+            .setView(scroll)
             .setPositiveButton("Done", null)
             .create();
         panel.addView(button("Hide or add buttons", view -> {
@@ -1033,7 +1165,7 @@ public final class TouchControls extends View implements SensorEventListener, In
     private void confirmReset(Runnable refresh) {
         new AlertDialog.Builder(getContext())
             .setTitle("Reset the buttons?")
-            .setMessage("This puts every button back in its place and size, shows them all and removes the copies.")
+            .setMessage("This puts every button, Options too, back in its place and size, removes copies and hides unused D-pad directions.")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Reset", (d, which) -> {
                 reset();
@@ -1108,7 +1240,7 @@ public final class TouchControls extends View implements SensorEventListener, In
     // ---------- the gyroscope and the vibration
 
     private void updateSensors() {
-        boolean needed = deviceInputActive && showing && !hidden && layout.gyroscopeEnabled && gyroscope != null;
+        boolean needed = deviceInputActive && showing && layout.gyroscopeEnabled && gyroscope != null;
         if (needed && !gyroRegistered) {
             gyroAim.reset();
             gyroRegistered = sensors.registerListener(this, gyroscope, SensorManager.SENSOR_DELAY_GAME);
@@ -1121,7 +1253,7 @@ public final class TouchControls extends View implements SensorEventListener, In
 
     @Override
     public void onSensorChanged(SensorEvent event) {
-        if (!deviceInputActive || !showing || hidden || !layout.gyroscopeEnabled || editing || openDialogs > 0) {
+        if (!deviceInputActive || !showing || !layout.gyroscopeEnabled || editing || openDialogs > 0) {
             gyroAim.reset();
             return;
         }
@@ -1138,11 +1270,11 @@ public final class TouchControls extends View implements SensorEventListener, In
     public void onAccuracyChanged(Sensor sensor, int accuracy) {
     }
 
-    /** the phone vibrates as port 0's controller would, while the controls show */
+    /** the phone vibrates as port 0's controller would during gameplay */
     private void updateRumble() {
         if (vibrator == null || !vibrator.hasVibrator())
             return;
-        boolean active = showing && !hidden && layout.rumbleEnabled && !editing && openDialogs == 0;
+        boolean active = showing && layout.rumbleEnabled && !editing && openDialogs == 0;
         int amplitude = active ? nativeRumble() : 0;
         if (amplitude == 0) {
             cancelRumble();
@@ -1202,21 +1334,23 @@ public final class TouchControls extends View implements SensorEventListener, In
     }
 
     /** a toolbar item: never fainter than half, so that it can always be found */
-    private void toolbarItem(Canvas canvas, float x, float radius, String label) {
-        circle(canvas, x, toolbarY(), toolbarRadius(radius), label, false, 11, Math.max(layout.opacity, 0.5f));
+    private void toolbarItem(Canvas canvas, float x, float y, float radius, String label, boolean pressed) {
+        circle(canvas, x, y, toolbarRadius(radius), label, pressed, 11, Math.max(layout.opacity, 0.5f));
     }
 
     private void drawToolbar(Canvas canvas) {
+        toolbarItem(canvas, optionsX(), optionsY(), OPTIONS_RADIUS, "Options", dragControl == TOOLBAR_OPTIONS);
         if (editing) {
-            toolbarItem(canvas, optionsX(), OPTIONS_RADIUS, "Save");
-            toolbarItem(canvas, optionsX() - 156, OPTIONS_RADIUS, "Export");
-            toolbarItem(canvas, optionsX() - 78, OPTIONS_RADIUS, "Import");
+            float middle = logicalWidth / 2;
+            toolbarItem(canvas, middle - EDITOR_SPACING, editorY(), OPTIONS_RADIUS, "Export", false);
+            toolbarItem(canvas, middle, editorY(), OPTIONS_RADIUS, "Import", false);
+            toolbarItem(canvas, middle + EDITOR_SPACING, editorY(), OPTIONS_RADIUS, "Save", false);
             paint.setColor(Color.WHITE);
             paint.setTextSize(14);
-            canvas.drawText("Drag the controls, then push Save", logicalWidth / 2, toolbarY() + 58, paint);
+            canvas.drawText("Drag the controls and Options, then push Save", middle,
+                editorY() + toolbarRadius(OPTIONS_RADIUS) + 24, paint);
         } else {
-            toolbarItem(canvas, logicalWidth / 2, TOOLBAR_RADIUS, hidden ? "Touch" : "Hide");
-            toolbarItem(canvas, optionsX(), OPTIONS_RADIUS, "Options");
+            toolbarItem(canvas, logicalWidth / 2, toolbarY(), TOOLBAR_RADIUS, hidden ? "Touch" : "Hide", false);
         }
     }
 
@@ -1234,7 +1368,7 @@ public final class TouchControls extends View implements SensorEventListener, In
 
     @Override
     protected void onDraw(Canvas canvas) {
-        if (!showing && !editing)
+        if (!editing && (!showing || !overlayVisible()))
             return;
         canvas.save();
         canvas.scale(scale, scale);
@@ -1249,7 +1383,8 @@ public final class TouchControls extends View implements SensorEventListener, In
                     held(i) || dragControl == i, Math.min(textSize, 16), layout.opacity);
             }
         }
-        drawToolbar(canvas);
+        if (!controllerActive || editing)
+            drawToolbar(canvas);
         canvas.restore();
     }
 }

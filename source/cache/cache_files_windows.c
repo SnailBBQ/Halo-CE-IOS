@@ -191,6 +191,8 @@ symbols in this file:
 #include "scenario/scenario_definitions.h"
 #include "rasterizer/rasterizer.h"
 #include "custom_edition_cache.h" /* port: port/linux/game/custom_edition_cache.c */
+#include "mcc_cache.h" /* port: port/linux/game/mcc_cache.c */
+#include "mcc_share.h" /* port: port/linux/game/mcc_share.c */
 
 #include <xtl.h>
 
@@ -390,6 +392,8 @@ static void cached_map_file_set_modification_date(
 	short map_file_index);
 static void cached_map_file_read_header(
 	short map_file_index);
+static boolean cached_map_file_write_blank_header(
+	short map_file_index);
 static void cached_map_files_delete(
 	short map_file_index);
 static void cache_files_verify_language(
@@ -582,6 +586,9 @@ boolean cache_files_precache_is_copying_map(
 boolean cache_files_precache_map_loaded(
 	const char *map_name)
 {
+	/* port: an MCC map (mcc_maps\<name>) is read in place (mcc_cache.c) */
+	if (mcc_level_name(map_name))
+		return mcc_cache_available(map_name);
 	/* port: a Halo Custom Edition map (custom_maps\<name>) is read in place
 	and never copied to the cache partition; it is never the game's own map
 	of that file name (port/linux/game/custom_edition_cache.c) */
@@ -598,6 +605,15 @@ boolean cache_files_precache_map_begin(
 	boolean copy_map)
 {
 	const char *cache_map_name = tag_name_strip_path(map_name);
+
+	if (mcc_level_name(map_name))
+	{
+		/* port: a package being fetched from the host (port/linux/game/mcc_share.c)
+		is validated once it is there */
+		if (mcc_share_game_downloading(map_name))
+			return TRUE;
+		return mcc_cache_require(map_name, 0);
+	}
 
 	/* port: a Halo Custom Edition map (custom_maps\<name>) this machine has
 	not is missing, as a map not on the DVD is: never the game's own map of
@@ -650,6 +666,23 @@ boolean cache_files_precache_map_begin(
 			{
 				error(_error_silent, "no cache file can hold map '%s' (%08x bytes, type %d)",
 					cache_map_name, header.file_length, header.scenario_type);
+				if (copy_map)
+				{
+					display_error_damaged_media();
+				}
+
+				return FALSE;
+			}
+			/* port: and the file names no map until the copy is done. The
+			copy writes the map's header last, once the rest is in the file:
+			one stopped before that (cache_files_precache_map_end, when
+			another map is asked for or loaded) left the header of the map
+			the file held before, over that map's data overwritten in part,
+			and the file was taken for that map again
+			(cached_map_file_read_header), whose tags then read as damaged */
+			if (!cached_map_file_write_blank_header(map_file_index))
+			{
+				error(_error_silent, "couldn't clear cache file %d for map '%s'", map_file_index, cache_map_name);
 				if (copy_map)
 				{
 					display_error_damaged_media();
@@ -857,6 +890,14 @@ short cache_file_read(
 	short request_index = cache_request_next_free_index();
 	struct cache_file_request *request = cache_request_get(request_index);
 
+	/* port: the reads of an MCC map are served in place, at once
+	(port/linux/game/mcc_cache.c) */
+	if (mcc_cache_tags_loaded())
+	{
+		*completion_flag_reference = mcc_cache_read(tag_index, offset, size, buffer) ?
+			TRUE : _cache_file_read_failed;
+		return request_index;
+	}
 	/* port: the reads of a Halo Custom Edition map are served in place, at
 	once; the request stays free (port/linux/game/custom_edition_cache.c) */
 	if (custom_edition_cache_tags_loaded())
@@ -1358,7 +1399,9 @@ static short cached_map_files_find_free_map(
 		{
 			struct cached_map_file *map_file = cached_map_file_get(map_file_index);
 
-			if (cached_map_file_get_size(map_file_index) > file_length)
+			/* port: a failed write closes this file until the cache reopens */
+			if (map_file->file != INVALID_HANDLE_VALUE &&
+				cached_map_file_get_size(map_file_index) > file_length)
 			{
 				if (best_map_file_index == NONE ||
 					cached_map_file_get_size(map_file_index) < cached_map_file_get_size(best_map_file_index) ||
@@ -1376,7 +1419,8 @@ static short cached_map_files_find_free_map(
 	match_assert(
 		"c:\\halo\\SOURCE\\cache\\cache_files_windows.c",
 		1200,
-		cache_file_globals.open_map_file_index!=best_map_file_index);
+		/* port: there may be no writable file left */
+		best_map_file_index == NONE || cache_file_globals.open_map_file_index != best_map_file_index);
 
 	return best_map_file_index;
 }
@@ -1612,6 +1656,33 @@ static void cached_map_file_read_header(
 	}
 
 	return;
+}
+
+/* port: a cache file's header blanked on the disc, as a new cache file's
+is (cache_files_open_cache_files), and in memory: the file then holds no
+map. One that cannot be written is closed, used no more */
+static boolean cached_map_file_write_blank_header(
+	short map_file_index)
+{
+	struct cached_map_file *map_file = cached_map_file_get(map_file_index);
+	OVERLAPPED overlapped;
+	unsigned long written = 0;
+
+	memset(&map_file->header, 0, sizeof(map_file->header));
+	if (map_file->file == INVALID_HANDLE_VALUE)
+		return FALSE;
+
+	/* (the port's WriteFile reports the result of the positioned write
+	directly, even when a failed write would complete its async request) */
+	memset(&overlapped, 0, sizeof(overlapped));
+	if (!WriteFile(map_file->file, &map_file->header, sizeof(map_file->header), &written, &overlapped) ||
+		written != sizeof(map_file->header))
+	{
+		cached_map_file_invalidate(map_file_index);
+		return FALSE;
+	}
+
+	return TRUE;
 }
 
 static struct cache_file_request *cache_request_get(

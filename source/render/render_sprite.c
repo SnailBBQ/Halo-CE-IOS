@@ -90,6 +90,7 @@ symbols in this file:
 #include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
 #include "custom_edition_cache.h" /* port: port/linux/game/custom_edition_cache.c */
+#include "mcc_sprites.h" /* port: port/linux/game/mcc_sprites.c */
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
 
 /* ---------- constants */
@@ -228,6 +229,22 @@ void build_sprites_begin(
 	return;
 }
 
+/* port: the weapon lens positions first-person sprites. A free casing
+can use that lens in the world pass, where solid legs have written depth. */
+static unsigned long sprite_geometry_flags(unsigned long flags)
+{
+	unsigned long geometry = FLAG(_rasterizer_geometry_viewspace_bit);
+
+	if (TEST_FLAG(flags, _build_sprites_first_person_bit))
+	{
+		if (TEST_FLAG(flags, _build_sprites_world_depth_bit))
+			geometry |= FLAG(_rasterizer_geometry_weapon_projection_bit);
+		else
+			geometry |= FLAG(_rasterizer_geometry_first_person_bit);
+	}
+	return geometry;
+}
+
 void build_sprites_end(
 	struct build_sprite_data *data)
 {
@@ -266,12 +283,6 @@ void build_sprites_end(
 			}
 			else
 			{
-				unsigned long geometry_flags = FLAG(_rasterizer_geometry_viewspace_bit);
-
-				SET_FLAG(
-					geometry_flags,
-					_rasterizer_geometry_first_person_bit,
-					TEST_FLAG(data->flags, _build_sprites_first_person_bit));
 				rasterizer_dynamic_unlit_geometry_draw(
 					(struct shader const *)data->shader,
 					group->bitmap,
@@ -280,7 +291,7 @@ void build_sprites_end(
 					group->vertex_buffer_index,
 					2 * group->sprite_count,
 					&data->centroid,
-					geometry_flags);
+					sprite_geometry_flags(data->flags));
 			}
 			rasterizer_dynamic_vertices_delete(group->vertex_buffer_index);
 		}
@@ -352,8 +363,27 @@ void build_sprite(
 	real fade,
 	unsigned long flags)
 {
-	struct bitmap_group *bitmap_group = bitmap_group_get(data->bitmap_group_index);
+	/* port: generated sprites can supply their bitmap directly */
+	build_sprite_from_bitmap_group(bitmap_group_get(data->bitmap_group_index), data, mode,
+		sequence_index, sprite_index, untransformed_origin, untransformed_direction,
+		rotation, scale, color, fade, flags);
+}
 
+/* port: the same projection, batching and depth rules for a bitmap outside the tag table */
+void build_sprite_from_bitmap_group(
+	struct bitmap_group *bitmap_group,
+	struct build_sprite_data *data,
+	short mode,
+	short sequence_index,
+	short sprite_index,
+	real_point3d const *untransformed_origin,
+	real_vector3d const *untransformed_direction,
+	real rotation,
+	real scale,
+	real_argb_color const *color,
+	real fade,
+	unsigned long flags)
+{
 	match_assert("c:\\halo\\SOURCE\\render\\render_sprite.c", 418, untransformed_origin);
 	match_assert(
 		"c:\\halo\\SOURCE\\render\\render_sprite.c",
@@ -405,7 +435,8 @@ void build_sprite(
 
 				if (group->sprite_count<data->maximum_sprite_count)
 				{
-					short vertex_index = NUMBER_OF_VERTICES_PER_QUADRILATERAL*group->sprite_count;
+					/* port: a glow can have more than 8192 sprites in one group */
+					long vertex_index = NUMBER_OF_VERTICES_PER_QUADRILATERAL*group->sprite_count;
 					real rotation_sine = 0.f;
 					real rotation_cosine = 1.f;
 					real_rectangle3d bounding_rectangle = *global_null_rectangle3d;
@@ -784,6 +815,11 @@ static short build_sprite_get_group(
 		if (data->groups[group_index].bitmap == bitmap)
 			break;
 	}
+
+	/* port: MCC submits another bounded batch without losing bitmap pages. */
+	if (group_index == data->group_count && data->group_count == MAXIMUM_BUILD_SPRITE_GROUPS &&
+		mcc_sprites_continue(data))
+		group_index = 0;
 
 	/* port: a Halo PC map's particle may be drawn from more bitmaps than a
 	call takes (beavercreek_rev_beta's fluid bursts have a bitmap a frame, up

@@ -18,8 +18,10 @@ clip-space position again.
 */
 
 #include "xgpu.h"
+#include "plasma_model_shader.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 /* ---------- instruction fields */
 
@@ -124,7 +126,14 @@ static void operand(struct xgpu_text *text, const DWORD *instruction, char which
 	operand_fields(instruction, which, &fields);
 	index = fields.index;
 	mux = fields.mux;
+#ifdef HALO_GLES
+	/* a negated operand is a subtraction from 0, never a unary minus: an Nvidia Shield TV's driver (OpenGL ES 3.2
+	NVIDIA 495.00) dropped the minus of -v6.xxxx, so the skinning programs' 1 - weight was 1 + weight and characters
+	and vehicles were drawn as streaks across the screen */
+	xgpu_text_append(text, "%s", fields.negate ? "(vec4(0.0) - " : "");
+#else
 	xgpu_text_append(text, "%s", fields.negate ? "-" : "");
+#endif
 	switch (mux)
 	{
 	case _mux_temporary:
@@ -149,6 +158,10 @@ static void operand(struct xgpu_text *text, const DWORD *instruction, char which
 	}
 	xgpu_text_append(text, ".%c%c%c%c",
 		swizzle_names[swizzle[0]], swizzle_names[swizzle[1]], swizzle_names[swizzle[2]], swizzle_names[swizzle[3]]);
+#ifdef HALO_GLES
+	if (fields.negate)
+		xgpu_text_append(text, ")");
+#endif
 }
 
 /* ---------- model lighting
@@ -218,7 +231,7 @@ static BOOL temporary_written(const DWORD *instructions, unsigned long first, un
 BOOL nv2a_vertex_shader_lighting(const DWORD *instructions, unsigned long instruction_count,
 	struct nv2a_vertex_lighting *lighting)
 {
-	unsigned long count, index, diffuse;
+	unsigned long count, index, diffuse, projection = ~0UL, world_register = 0;
 	unsigned long distant[2], distant_register[2] = { 0, 0 }, point[2], point_register[2] = { 0, 0 };
 	BOOL cone[2] = { FALSE, FALSE }, translucency = FALSE, point_lights = FALSE;
 	int light;
@@ -241,6 +254,19 @@ BOOL nv2a_vertex_shader_lighting(const DWORD *instructions, unsigned long instru
 		operand_fields(instruction, 'A', &a);
 		operand_fields(instruction, 'B', &b);
 		operand_fields(instruction, 'C', &c);
+#ifndef HALO_GLES
+		/* The model's world-to-clip matrix starts at c[-96]. The first row
+		   reads its skinned world position even when there are no point lights. */
+		if ((mac == _mac_dp4 || mac == _mac_dph) &&
+			((field(instruction, 3, 20, 4) == 12 && (field(instruction, 3, 24, 4) & 8)) ||
+			 ((output_mask & 8) && field(instruction, 3, 11, 1) && !field(instruction, 3, 3, 8) && !field(instruction, 3, 2, 1))) &&
+			light_temporary(&a, FALSE) &&
+			light_constant(instruction, &b, -96, FALSE) && b.swizzle[3] == 3)
+		{
+			projection = index;
+			world_register = a.index;
+		}
+#endif
 		/* the diffuse color's x, y and z, written once and last by the sum:
 		the second distant light's term times its color, plus the rest */
 		if ((output_mask & 0xe) && field(instruction, 3, 11, 1) && field(instruction, 3, 3, 8) == 3)
@@ -307,7 +333,8 @@ BOOL nv2a_vertex_shader_lighting(const DWORD *instructions, unsigned long instru
 	lighting->normal_instruction = distant[0] < distant[1] ? distant[0] : distant[1];
 	if (temporary_written(instructions, lighting->normal_instruction, diffuse, lighting->normal_register))
 		return FALSE;
-	lighting->position_instruction = lighting->position_register = 0;
+	lighting->position_instruction = projection;
+	lighting->position_register = world_register;
 	if (point_lights)
 	{
 		unsigned long last = point[0] > point[1] ? point[0] : point[1];
@@ -345,6 +372,9 @@ static const char shader_prologue[] =
 	/* a fade above a height on the model (d3d8_gl_set_height_fade): off
 	while w is zero */
 	"uniform vec4 height_fade;\n"
+	/* D3DRS_ZBIAS's depth units with display.reversed_depth, in the
+	depth the vertex program writes (d3d8_gl.c, draw_uniforms) */
+	"uniform float depth_bias;\n"
 	"out vec4 xD0;\n"
 	"out vec4 xD1;\n"
 	"out vec4 xB0;\n"
@@ -354,6 +384,8 @@ static const char shader_prologue[] =
 	"out vec4 xT2;\n"
 	"out vec4 xT3;\n"
 	"out float xFog;\n"
+	/* The shield surface uses the model UVs, without changing the original outputs. */
+	"out vec2 shield_uv;\n"
 	"invariant gl_Position;\n"
 	"vec4 unpack_normpacked3(uint p)\n"
 	"{\n"
@@ -368,6 +400,25 @@ static const char shader_prologue[] =
 	"	if (r > 0.0) r = clamp(r, 5.42101e-20, 1.884467e+19);\n"
 	"	else r = clamp(r, -1.884467e+19, -5.42101e-20);\n"
 	"	return vec4(r);\n"
+	"}\n"
+	/* rcp and rsq of zero are infinite on the NV2A, whose multiply takes
+	zero times infinity as zero: a program that scales a vector by the rsq of
+	its own length squared (the bumped lightmaps' incident radiosity,
+	nothing at a vertex of no one direction) gets the zero vector. In GLSL
+	that product is not a number, and so is every pixel of the triangles
+	that vertex is in, which each GPU draws as it will. The results are
+	kept as large as rcc's, and finite, so that zero times them is zero;
+	one gives exactly one, as on the NV2A. */
+	"vec4 nv2a_rcp(float x)\n"
+	"{\n"
+	"	if (x == 1.0) return vec4(1.0);\n"
+	"	return vec4(x != 0.0 ? clamp(1.0 / x, -1.884467e+19, 1.884467e+19) : 1.884467e+19);\n"
+	"}\n"
+	"vec4 nv2a_rsq(float x)\n"
+	"{\n"
+	"	float s = abs(x);\n"
+	"	if (s == 1.0) return vec4(1.0);\n"
+	"	return vec4(s > 0.0 ? min(inversesqrt(s), 1.884467e+19) : 1.884467e+19);\n"
 	"}\n"
 	"vec4 nv2a_exp(float x)\n"
 	"{\n"
@@ -386,20 +437,116 @@ static const char shader_prologue[] =
 	"	return vec4(1.0, max(s.x, 0.0), specular, 1.0);\n"
 	"}\n";
 
+/* display.reversed_depth: the depth of the clip-space position, turned
+around (w - z), taken from the rows of the matrix the program transforms the
+position by. Halo's programs write oPos.z and oPos.w as dph or dp4 of one
+position with consecutive constants c[n] and c[n + 1]; w - z is then that
+position with c[n + 1] - c[n], a difference that is exact in floats (the
+rows are within a factor of two of each other). Taking z from w per vertex
+instead would lose the precision a reversed float depth buffer gives: at a
+distance z and w are nearly equal. */
+struct reversed_depth_rows
+{
+	/* the constants oPos.z and oPos.w were read from; -1 until written */
+	long z_row, w_row;
+	/* the position's operand, which both must read */
+	struct operand_fields z_position;
+	unsigned long z_position_input;
+	/* oPos.z or oPos.w written some other way: w - z instead */
+	BOOL other;
+};
+
+static BOOL same_operand(const struct operand_fields *a, unsigned long a_input, const struct operand_fields *b,
+	unsigned long b_input)
+{
+	return a->negate == b->negate && a->mux == b->mux && a->index == b->index && a_input == b_input &&
+		!memcmp(a->swizzle, b->swizzle, sizeof(a->swizzle));
+}
+
+/* an instruction's writes to oPos.z and oPos.w before the position is
+converted to screen space, and for oPos.z the reversed depth beside it */
+static void reversed_depth_instruction(struct xgpu_text *text, const DWORD *instruction, struct reversed_depth_rows *rows)
+{
+	unsigned long mac = field(instruction, 1, 21, 4);
+	unsigned long ilu = field(instruction, 1, 25, 3);
+	unsigned long temporary = field(instruction, 3, 20, 4);
+	unsigned long mac_mask = mac != _mac_nop && mac != _mac_arl && temporary == 12 ? field(instruction, 3, 24, 4) : 0;
+	unsigned long ilu_mask = ilu != _ilu_nop && mac == _mac_nop && temporary == 12 ? field(instruction, 3, 16, 4) : 0;
+	unsigned long output_mask = field(instruction, 3, 11, 1) && field(instruction, 3, 3, 8) == 0 ?
+		field(instruction, 3, 12, 4) : 0;
+	BOOL output_from_ilu = field(instruction, 3, 2, 1) != 0;
+	unsigned long writes = mac_mask | (output_from_ilu ? 0 : output_mask);
+	struct operand_fields a, b;
+	unsigned long row = field(instruction, 1, 13, 8);
+	unsigned long input = field(instruction, 1, 9, 4);
+
+	/* (the ILU's z or w: no row) */
+	if ((ilu_mask | (output_from_ilu ? output_mask : 0)) & 3)
+		rows->other = TRUE;
+	if (!(writes & 3))
+		return;
+	operand_fields(instruction, 'A', &a);
+	operand_fields(instruction, 'B', &b);
+	if ((mac != _mac_dph && mac != _mac_dp4) || b.mux != _mux_constant || field(instruction, 3, 1, 1) ||
+		b.negate || b.swizzle[0] != 0 || b.swizzle[1] != 1 || b.swizzle[2] != 2 || b.swizzle[3] != 3 ||
+		row + 1 >= XGPU_VERTEX_CONSTANT_COUNT || (writes & 3) == 3)
+	{
+		rows->other = TRUE;
+		return;
+	}
+	if (writes & 2)
+	{
+		rows->z_row = (long)row;
+		rows->z_position = a;
+		rows->z_position_input = input;
+		if (mac == _mac_dph)
+			xgpu_text_append(text, "\treversed_z = dot(A.xyz, c[%lu].xyz - c[%lu].xyz) + (c[%lu].w - c[%lu].w);\n",
+				row + 1, row, row + 1, row);
+		else
+			xgpu_text_append(text, "\treversed_z = dot(A, c[%lu] - c[%lu]);\n", row + 1, row);
+	}
+	else
+	{
+		rows->w_row = (long)row;
+		if (rows->z_row >= 0 && !same_operand(&a, input, &rows->z_position, rows->z_position_input))
+			rows->other = TRUE;
+	}
+}
+
 char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instruction_count,
-	unsigned long packed_attribute_mask, const struct nv2a_vertex_lighting *lighting)
+	unsigned long packed_attribute_mask, const struct nv2a_vertex_lighting *lighting, BOOL plasma_model)
 {
 	struct xgpu_text text = { 0 };
 	unsigned long index;
+	struct reversed_depth_rows rows;
+	BOOL position_converted = FALSE, reversed_rows;
+#ifndef HALO_ANDROID
+	struct nv2a_vertex_lighting plasma_lighting;
+	plasma_model = plasma_model && nv2a_vertex_shader_lighting(instructions, instruction_count, &plasma_lighting) && plasma_lighting.lights == 2;
+#else
+	(void)plasma_model;
+#endif
+
+	rows.z_row = rows.w_row = -1;
+	rows.other = FALSE;
 
 #ifdef HALO_GLES
 	xgpu_text_append(&text, "#version %s\n", xgpu_capabilities.shading_language);
 #endif
 	xgpu_text_append(&text, "%s", shader_prologue);
+#ifndef HALO_ANDROID
+	if (plasma_model)
+		plasma_model_emit_uniform(&text);
+#endif
+#ifndef HALO_GLES
+	/* BSP lighting shaders receive world-space vertices in input zero. The
+	   linker discards this varying for materials without a beam receiver. */
+	xgpu_text_append(&text, "out vec3 beamWorldPosition;\n");
+#endif
 	/* (the pixel shader's model_lighting; the normal's length in w) */
 	if (lighting)
 		xgpu_text_append(&text, "out vec4 xWorldNormal;\n");
-	if (lighting && lighting->lights == 2)
+	if (lighting && lighting->position_instruction != ~0UL)
 		xgpu_text_append(&text, "out vec3 xWorldPosition;\n");
 	for (index = 0; index < XGPU_VERTEX_ATTRIBUTE_COUNT; index++)
 	{
@@ -417,6 +564,9 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 		else
 			xgpu_text_append(&text, "\tvec4 v%lu = v%lu_in;\n", index, index);
 	}
+#ifndef HALO_GLES
+	xgpu_text_append(&text, "\tbeamWorldPosition = v0.xyz;\n");
+#endif
 	xgpu_text_append(&text,
 		"\tvec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0), r3 = vec4(0.0);\n"
 		"\tvec4 r4 = vec4(0.0), r5 = vec4(0.0), r6 = vec4(0.0), r7 = vec4(0.0);\n"
@@ -430,6 +580,8 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 		"\tint a0 = 0;\n"
 		"\tvec4 A, B, C, mac, ilu;\n");
 	xgpu_text_append(&text, "\tvec4 clip_position = vec4(0.0);\n\tbool clip_captured = false;\n");
+	if (xgpu_reversed_depth)
+		xgpu_text_append(&text, "\tfloat reversed_z = 0.0;\n");
 
 	for (index = 0; index < instruction_count; index++)
 	{
@@ -453,11 +605,16 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 			xgpu_text_append(&text, "\txWorldNormal = vec4(r%lu.xyz, length(r%lu.xyz));\n",
 				lighting->normal_register, lighting->normal_register);
 		}
-		if (lighting && lighting->lights == 2 && index == lighting->position_instruction)
+		if (lighting && lighting->position_instruction != ~0UL && index == lighting->position_instruction)
 			xgpu_text_append(&text, "\txWorldPosition = r%lu.xyz;\n", lighting->position_register);
 		xgpu_text_append(&text, "\tA = "); operand(&text, instruction, 'A', relative); xgpu_text_append(&text, ";\n");
 		xgpu_text_append(&text, "\tB = "); operand(&text, instruction, 'B', relative); xgpu_text_append(&text, ";\n");
 		xgpu_text_append(&text, "\tC = "); operand(&text, instruction, 'C', relative); xgpu_text_append(&text, ";\n");
+
+#ifndef HALO_ANDROID
+		if (plasma_model)
+			plasma_model_emit_vertex(&text, instruction, index, &plasma_lighting);
+#endif
 
 		switch (mac)
 		{
@@ -481,9 +638,9 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 		{
 		case _ilu_nop: break;
 		case _ilu_mov: xgpu_text_append(&text, "\tilu = C;\n"); break;
-		case _ilu_rcp: xgpu_text_append(&text, "\tilu = vec4(1.0 / C.x);\n"); break;
+		case _ilu_rcp: xgpu_text_append(&text, "\tilu = nv2a_rcp(C.x);\n"); break;
 		case _ilu_rcc: xgpu_text_append(&text, "\tilu = nv2a_rcc(C.x);\n"); break;
-		case _ilu_rsq: xgpu_text_append(&text, "\tilu = vec4(inversesqrt(abs(C.x)));\n"); break;
+		case _ilu_rsq: xgpu_text_append(&text, "\tilu = nv2a_rsq(C.x);\n"); break;
 		case _ilu_exp: xgpu_text_append(&text, "\tilu = nv2a_exp(C.x);\n"); break;
 		case _ilu_log: xgpu_text_append(&text, "\tilu = nv2a_log(C.x);\n"); break;
 		case _ilu_lit: xgpu_text_append(&text, "\tilu = nv2a_lit(C);\n"); break;
@@ -495,6 +652,11 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 			((field(instruction, 2, 0, 2) << 2) | field(instruction, 3, 30, 2)) == 12)
 		{
 			xgpu_text_append(&text, "\tclip_position = oPos;\n\tclip_captured = true;\n");
+			position_converted = TRUE;
+		}
+		else if (xgpu_reversed_depth && !position_converted)
+		{
+			reversed_depth_instruction(&text, instruction, &rows);
 		}
 
 		/* results are written only after both units have read their inputs */
@@ -561,7 +723,38 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 		"\t{\n"
 		"\t\tvec3 ndc = (vec3(oPos.xy + vec2(0.5 + screen_offset, 0.5), oPos.z) - viewport_offset.xyz) / scale;\n"
 		"\t\tposition = vec4(ndc * oPos.w, oPos.w);\n"
-		"\t}\n"
+		"\t}\n",
+		XGPU_VERTEX_CONSTANT_BIAS - 38, XGPU_VERTEX_CONSTANT_BIAS - 37);
+	/* display.reversed_depth: Direct3D's depth turned around, 1 - z / w.
+	With the rows found, the clip-space z above is a z + b w (a the depth
+	scale's c[-38].z / scale.z, b its offset's), so w - (a z + b w) is a times
+	the reversed depth plus (1 - a - b) w, which is 0 where the game's
+	conversion is the device's own. Else, from z itself. */
+	reversed_rows = rows.z_row >= 0 && rows.w_row == rows.z_row + 1 && !rows.other && position_converted;
+	if (xgpu_reversed_depth && reversed_rows)
+	{
+		xgpu_text_append(&text,
+			"\tif (clip_captured)\n"
+			"\t\tposition.z = (reversed_z * c[%d].z + (scale.z - c[%d].z - c[%d].z + viewport_offset.z) * clip_position.w)\n"
+			"\t\t\t/ scale.z;\n"
+			"\telse\n"
+			"\t\tposition.z = position.w - position.z;\n",
+			XGPU_VERTEX_CONSTANT_BIAS - 38, XGPU_VERTEX_CONSTANT_BIAS - 38, XGPU_VERTEX_CONSTANT_BIAS - 37);
+	}
+	else if (xgpu_reversed_depth)
+	{
+		xgpu_text_append(&text, "\tposition.z = position.w - position.z;\n");
+	}
+	/* A z bias moves a decal's depth toward the camera by a number of the
+	Xbox's 24-bit depth units. A polygon offset's units in a floating-point
+	depth buffer are a part of the depth itself, which reversed is small far
+	away: 8 of them moved a decal a hundredth of what the Xbox did at ten
+	world units, and an additive light on a curved hull (the Pelican's)
+	sank into it in slivers. So the units are added here, in the Xbox's
+	measure; the polygon offset keeps only the slope (d3d8_gl.c). */
+	if (xgpu_reversed_depth)
+		xgpu_text_append(&text, "\tposition.z += depth_bias * position.w;\n");
+	xgpu_text_append(&text,
 		/* A position whose w is zero, or is not a number, is the clip-space
 		origin: the screen conversion's reciprocal is clamped rather than
 		infinite, so a large position times a w of zero is exactly zero, and
@@ -586,14 +779,13 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 		"\txD1 = clamp(oD1, 0.0, 1.0);\n"
 		"\txB0 = clamp(oB0, 0.0, 1.0);\n"
 		"\txB1 = clamp(oB1, 0.0, 1.0);\n"
+		"\tshield_uv = v4.xy;\n"
 		"\txT0 = oT0;\n"
 		"\txT1 = oT1;\n"
 		"\txT2 = oT2;\n"
 		"\txT3 = oT3;\n"
 		"\txFog = oFog.x;\n"
-		"}\n",
-		XGPU_VERTEX_CONSTANT_BIAS - 38, XGPU_VERTEX_CONSTANT_BIAS - 37
-		);
+		"}\n");
 	return text.buffer;
 }
 
@@ -621,16 +813,20 @@ char *nv2a_fixed_function_glsl(void)
 		"\tgl_Position.y = -gl_Position.y;\n"
 		"\tgl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n"
 #endif
+		"%s"
 		"\tgl_PointSize = 1.0;\n"
 		"\txD0 = clamp(v3_in, 0.0, 1.0);\n"
 		"\txD1 = clamp(v4_in, 0.0, 1.0);\n"
 		"\txB0 = vec4(0.0, 0.0, 0.0, 1.0);\n"
 		"\txB1 = vec4(0.0, 0.0, 0.0, 1.0);\n"
+		"\tshield_uv = vec2(0.0);\n"
 		"\txT0 = v9_in;\n"
 		"\txT1 = v10_in;\n"
 		"\txT2 = v11_in;\n"
 		"\txT3 = v12_in;\n"
 		"\txFog = 1.0;\n"
-		"}\n");
+		"}\n",
+		/* (display.reversed_depth) */
+		xgpu_reversed_depth ? "\tgl_Position.z = gl_Position.w - gl_Position.z + depth_bias * gl_Position.w;\n" : "");
 	return text.buffer;
 }

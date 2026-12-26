@@ -6,7 +6,7 @@ controller support, cross-play multiplayer with OpenCE players, and a full in-ap
 
 > **One branch.** The regular app, Mod Test, and the Non-Jailbreak build are options on **Actions → Halo CE iOS — Build IPA**. There is no separate Mod Test branch.
 
-> **Status: playable.** The regular app is playable on jailbroken devices, and the separate Non-Jailbreak build is **in beta**: it boots and plays on a stock, sideloaded iPhone 14 Plus but has glitches, bugs and crashes (see the [Device test results](docs/ios/DEVICE_TESTS.md)). The current source update is **M2.6.118**, on OpenCE **build 244** (network version 32). This upstream promotion includes newer networking, rendering, map, and Custom Edition code; device validation is still needed. See the [release notes](docs/ios/RELEASE_NOTES.md) and [project status](IOS_PORT_STATUS.md).
+> **Status: playable.** The regular app is playable on jailbroken devices, and the separate Non-Jailbreak build remains **in beta** (see [device test results](docs/ios/DEVICE_TESTS.md)). The current source update is **M2.6.126**, on OpenCE **build 695** (network version 46; it still plays with builds back to network 43). This larger upstream jump needs CI, a Mac build and device validation before an IPA release. See the [release notes](docs/ios/RELEASE_NOTES.md) and [project status](IOS_PORT_STATUS.md).
 
 ## Current Status
 
@@ -24,7 +24,13 @@ controller support, cross-play multiplayer with OpenCE players, and a full in-ap
 
 **Fix:** [M2.6.107](port/ios/UPDATE_M2707.md) repairs M2.6.104-106: a startup failure (guest ABI mismatch, fixed in M2.6.106) and a freeze when joining an internet game. Do not use those builds.
 
-**Update:** [M2.6.118](port/ios/UPDATE_M2718.md) integrates OpenCE build 244 / network 32, preserving the iOS host and guest hooks and the map-aware Custom Edition pickers. Network-29 builds cannot cross-play with this version. [M2.6.117](port/ios/UPDATE_M2717.md) added map-aware weapon and vehicle pickers; [M2.6.116](port/ios/UPDATE_M2716.md) added map-load recovery.
+**Update:** [M2.6.126](port/ios/UPDATE_M2726.md) integrates OpenCE **build 695** (network version 46). The guest ABI is now 3, so the iOS host's HTTPS fetch takes the new request-header argument. CI, a manual Mac build and device validation are still needed. [M2.6.125](port/ios/UPDATE_M2725.md) integrated OpenCE **build 435** (network version 44). The iOS IPv6 tunnel host calls and chat keyboard were adapted; CI, a manual Mac build and device validation are still needed. MCC package loading/sharing and Steam Workshop downloads remain unavailable on iOS.
+
+**Prior:** [M2.6.124](port/ios/UPDATE_M2724.md) integrated build 387.
+
+**Prior:** [M2.6.123](port/ios/UPDATE_M2723.md) moves to OpenCE **build 335** (network version 41) with upstream renderer, input, multiplayer and server-browser changes; older network-38 builds cannot cross-play. Mac and device validation are pending.
+
+**Prior:** [M2.6.122](port/ios/UPDATE_M2722.md) moves to OpenCE **build 268** (network version 38), adding OpenCE gametype names to game listings and a per-player shield-effects option. Network-36 clients cannot cross-play with this build. [M2.6.121](port/ios/UPDATE_M2721.md) brought SWAT, Infection, Gun Game, Hardcore and Custom Edition HUD/texture work. [M2.6.120](port/ios/UPDATE_M2720.md) added the iOS Developer Console and mod-toggle synchronization. [M2.6.119](port/ios/UPDATE_M2719.md) brought build 246 and increased the memory window and texture cache. [M2.6.118](port/ios/UPDATE_M2718.md) integrated OpenCE build 244 / network 32 with the map-aware Custom Edition pickers. [M2.6.117](port/ios/UPDATE_M2717.md) added map-aware weapon and vehicle pickers; [M2.6.116](port/ios/UPDATE_M2716.md) added map-load recovery.
 
 **Previous:** [M2.6.113](port/ios/UPDATE_M2713.md) moves to OpenCE **build 220** (same network version 29) and makes Settings > Mods the same list as the game's new Mods menu: mods turned on or off, reordered, removed or added in either place show in both.
 
@@ -46,6 +52,11 @@ controller support, cross-play multiplayer with OpenCE players, and a full in-ap
   <em>Main menu on iPhone — Xbox UI controls</em>
 </p>
 
+<p align="center">
+  <img src="docs/ios/images/main-menu-playstation-ui.jpg" alt="The main menu on iPhone with the PlayStation UI controls" width="760"><br>
+  <em>Main menu on iPhone — PlayStation UI controls</em>
+</p>
+
 ## Highlights
 
 - **Native app.** An `arm64` iOS app hosts the recovered `arm64_32` engine and draws with OpenGL ES 3. iOS and iPadOS 15 or later.
@@ -64,8 +75,9 @@ controller support, cross-play multiplayer with OpenCE players, and a full in-ap
 
 ## Quick start
 
-1. **Get the app.** Download `HaloCE.ipa` from a successful [Actions run](https://github.com/SnailBBQ/Halo-CE-IOS/actions), or
-   [build it yourself](docs/ios/BUILD.md). There is no published iOS release yet. GitHub Actions can build it without a local Mac when account usage allows.
+**Prefer a visual walkthrough?** [Watch the iPhone setup video](docs/ios/videos/ipa-install-mod-loading.mp4) to see the IPA installed, a backup restored and Custom Edition maps loaded.
+
+1. **Get the app.** Download `HaloCE.ipa` or `HaloCE-NonJailbreak.ipa` from the [M2.6.118 beta release](https://github.com/SnailBBQ/Halo-CE-IOS/releases/tag/v0.2.118-beta), or get an IPA from a successful [Actions run](https://github.com/SnailBBQ/Halo-CE-IOS/actions). You can also [build it yourself](docs/ios/BUILD.md).
 2. **Install it.** The IPA must be re-signed and sideloaded onto your device. [Install guide](docs/ios/INSTALL.md)
 3. **Add your game data.** The app does not include game maps. Import the Xbox `.map` files from your own copy of the game,
    including `ui.map`. [Game data guide](docs/ios/GAME_DATA.md)
@@ -159,9 +171,12 @@ them, so please don't share them, or links to them, here.
 The engine is recovered from the original game by the upstream OpenCE project. This project claims no rights
 held by Microsoft or anyone else.
 
-Code written by this project and its upstream contributors is offered under [CC0 1.0](LICENSE.md), to the
-extent they own it. That gives you no rights in *Halo*. Third-party libraries and fonts, the app icon by ORION,
-and the screenshots in the docs keep their own terms (see the [credits](docs/UPSTREAM.md#credits)).
+This project is free software under the **GNU Affero General Public License, version 3 or (at your option) any later
+version** ([LICENSE](LICENSE)), the license OpenCE moved to with build 246 (the source of earlier OpenCE builds stays under
+[CC0 1.0](LICENSES/CC0-1.0.txt)). If you change the game and let others play with your version over a network, the AGPL
+asks you to offer them your source (section 13); this repository is the source of the iOS app, and the app's Settings >
+About links to it. That gives you no rights in *Halo*. Third-party libraries and fonts, the app icon by ORION, and the
+screenshots in the docs keep their own terms (see the [credits](docs/UPSTREAM.md#credits)).
 
 Builds are free and come with no warranty. If you share one, keep it free: no selling and no ads.
 

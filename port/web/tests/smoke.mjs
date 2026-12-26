@@ -38,6 +38,9 @@ try {
     args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
   });
   const page = await browser.newPage();
+  // Local browser checks must not wait for the public analytics service.
+  await page.route('https://nexus.mrbruh.com/**', (route) =>
+    route.fulfill({ contentType: 'text/javascript', body: '', headers: { 'Access-Control-Allow-Origin': '*' } }));
   page.on('console', (message) => log.push(message.text()));
   page.on('pageerror', (error) => log.push('page error: ' + error));
 
@@ -53,10 +56,14 @@ try {
   if (!/No game data/.test(data)) fail('the page should have no game data');
   if (!(await page.isDisabled('#play'))) fail('Play should wait for the game data');
 
-  // an empty maps folder, marked complete: the game starts and looks for a
-  // map
+  // The launcher counts maps by name, including sorted downloads. The
+  // empty Xbox maps folder lets the game reach its missing UI check.
   await page.evaluate(async () => {
     const root = await navigator.storage.getDirectory();
+    const custom = await root.getDirectoryHandle('custom_maps', { create: true });
+    const folder = await custom.getDirectoryHandle('Community Maps', { create: true });
+    await folder.getFileHandle('arena.map', { create: true });
+    await folder.getFileHandle('downloaded_maps.txt', { create: true });
     const maps = await root.getDirectoryHandle('maps', { create: true });
     const marker = await (await maps.getFileHandle('.complete', { create: true })).createWritable();
     await marker.write(JSON.stringify({ files: [], bytes: 0 }));
@@ -64,6 +71,16 @@ try {
   });
   await page.reload();
   await page.waitForFunction(() => !document.querySelector('#play').disabled, null, { timeout: 60000 });
+  await page.waitForFunction(() => !/Looking/.test(document.querySelector('#custom-maps-list').textContent));
+  const stored = await page.textContent('#custom-maps-list');
+  console.log(stored);
+  if (!stored.startsWith('1 CE map and 0 MCC packages ')) fail('unexpected map count after reload: ' + stored);
+  await page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const custom = await root.getDirectoryHandle('custom_maps');
+    const folder = await custom.getDirectoryHandle('Community Maps');
+    await folder.removeEntry('arena.map');
+  });
   await page.click('#play');
   const started = Date.now();
   while (!log.some((line) => /couldn't find map 'ui'/.test(line)) && Date.now() - started < 120000) await sleep(500);

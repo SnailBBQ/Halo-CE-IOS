@@ -167,6 +167,9 @@ symbols in this file:
 #include "ai/ai.h"
 #include "bink/bink_playback.h"
 #include "cache/cache_files.h"
+#include "custom_edition_errors.h" /* port: port/linux/game/custom_edition_errors.c */
+#include "custom_edition_cache.h" /* port: port/linux/game/custom_edition_cache.c */
+#include "mcc_cache.h" /* port: port/linux/game/mcc_cache.h */
 #include "cseries/errors.h"
 #include "effects/contrails.h"
 #include "effects/decals.h"
@@ -195,6 +198,7 @@ symbols in this file:
 #include "structures/structure_bsp_definitions.h"
 #include "units/units.h"
 #include "structure_culling.h" /* port: port/linux/game/structure_culling.c */
+#include "rasterizer/rasterizer.h" /* port: rasterizer_lights_reset_for_new_structure_bsp */
 
 /* ---------- constants */
 
@@ -813,16 +817,182 @@ short scenario_get_structure_reference_index_from_tag_index(
 	return result;
 }
 
+/* port: the leaves of points found lately, each with the point's clearance
+(bsp3d_test_point_clearance): a point nearer than that to one is in its leaf.
+A particle that moves less than that in a frame is not sorted down the whole
+bsp again; the leaf is the one the bsp would give */
+enum
+{
+	SCENARIO_LEAF_CACHE_SIZE = 2048,
+	/* (the entries of a world unit cube: particles near each other, a cloud
+	of smoke, each keep one) */
+	SCENARIO_LEAF_CACHE_WAYS = 4
+};
+
+struct scenario_leaf_cache_entry
+{
+	real_point3d point;
+	real clearance;
+	long leaf_index;
+};
+
+static struct scenario_leaf_cache_entry scenario_leaf_cache[SCENARIO_LEAF_CACHE_SIZE];
+/* (the entry of its cube's a point found next replaces) */
+static unsigned long scenario_leaf_cache_next_way;
+
+/* port: the bsp's leaves change with it (scenario_switch_structure_bsp) */
+static void scenario_leaf_cache_clear(
+	void)
+{
+	csmemset(scenario_leaf_cache, 0, sizeof(scenario_leaf_cache));
+
+	return;
+}
+
+static boolean scenario_leaf_cache_entry_contains(
+	struct scenario_leaf_cache_entry const *entry,
+	const real_point3d *point)
+{
+	real dx = point->x - entry->point.x;
+	real dy = point->y - entry->point.y;
+	real dz = point->z - entry->point.z;
+
+	return dx * dx + dy * dy + dz * dz < entry->clearance * entry->clearance;
+}
+
+/* the first entry of the world unit cube a point is in, one of
+SCENARIO_LEAF_CACHE_WAYS; NULL for a point far outside any map (or not a
+number) */
+static struct scenario_leaf_cache_entry *scenario_leaf_cache_cube(
+	const real_point3d *point)
+{
+	unsigned long hash;
+
+	if (!(fabs(point->x) < 1.0e6f && fabs(point->y) < 1.0e6f && fabs(point->z) < 1.0e6f))
+		return NULL;
+
+	hash =
+		(unsigned long)(long)floor(point->x) * 73856093UL ^
+		(unsigned long)(long)floor(point->y) * 19349663UL ^
+		(unsigned long)(long)floor(point->z) * 83492791UL;
+
+	return &scenario_leaf_cache[
+		hash % (SCENARIO_LEAF_CACHE_SIZE / SCENARIO_LEAF_CACHE_WAYS) * SCENARIO_LEAF_CACHE_WAYS];
+}
+
+/* the entry of its cube a point is within, or NULL */
+static struct scenario_leaf_cache_entry *scenario_leaf_cache_find(
+	struct scenario_leaf_cache_entry *cube,
+	const real_point3d *point)
+{
+	short way;
+
+	for (way = 0; way < SCENARIO_LEAF_CACHE_WAYS; way++)
+	{
+		if (scenario_leaf_cache_entry_contains(&cube[way], point))
+			return &cube[way];
+	}
+
+	return NULL;
+}
+
+/* the entry of its cube a point found next replaces */
+static struct scenario_leaf_cache_entry *scenario_leaf_cache_replaced(
+	struct scenario_leaf_cache_entry *cube)
+{
+	return &cube[scenario_leaf_cache_next_way++ % SCENARIO_LEAF_CACHE_WAYS];
+}
+
+/* the entry a point is within, its leaf and clearance found and kept unless
+it is within one; NULL for a point far outside any map */
+static struct scenario_leaf_cache_entry *scenario_leaf_cache_get(
+	const real_point3d *point)
+{
+	struct scenario_leaf_cache_entry *cube = scenario_leaf_cache_cube(point);
+	struct scenario_leaf_cache_entry *entry;
+
+	if (!cube)
+		return NULL;
+
+	entry = scenario_leaf_cache_find(cube, point);
+	if (!entry)
+	{
+		entry = scenario_leaf_cache_replaced(cube);
+		entry->leaf_index = bsp3d_test_point_clearance(
+			global_bsp3d_get(),
+			0,
+			point,
+			&entry->clearance);
+		entry->point = *point;
+	}
+
+	return entry;
+}
+
+static long scenario_leaf_index_from_point_cached(
+	const real_point3d *point)
+{
+	struct scenario_leaf_cache_entry const *entry = scenario_leaf_cache_get(point);
+
+	return entry ? entry->leaf_index : bsp3d_test_point(global_bsp3d_get(), 0, point);
+}
+
+/* port: whether a segment is within the clearance of a kept point, and so
+crosses no plane the bsp sorted that point by and lies in its one leaf
+(collision_bsp_test_vector). The bsp is not walked for one that is not: the
+vector's own walk keeps its start (scenario_leaf_cache_keep) */
+boolean scenario_leaf_cache_test_segment(
+	const real_point3d *point0,
+	const real_point3d *point1,
+	long *leaf_index)
+{
+	struct scenario_leaf_cache_entry const *cube = scenario_leaf_cache_cube(point0);
+	short way;
+
+	for (way = 0; cube && way < SCENARIO_LEAF_CACHE_WAYS; way++)
+	{
+		struct scenario_leaf_cache_entry const *entry = &cube[way];
+
+		if (scenario_leaf_cache_entry_contains(entry, point0) &&
+			scenario_leaf_cache_entry_contains(entry, point1))
+		{
+			*leaf_index = entry->leaf_index;
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+/* port: a point's leaf and clearance as bsp3d_test_point_clearance gives
+them, found by a walk of the bsp that sorted it (collision_bsp_test_vector) */
+void scenario_leaf_cache_keep(
+	const real_point3d *point,
+	long leaf_index,
+	real clearance)
+{
+	struct scenario_leaf_cache_entry *cube = scenario_leaf_cache_cube(point);
+
+	if (cube)
+	{
+		struct scenario_leaf_cache_entry *entry = scenario_leaf_cache_replaced(cube);
+
+		entry->point = *point;
+		entry->clearance = clearance;
+		entry->leaf_index = leaf_index;
+	}
+
+	return;
+}
+
 void scenario_location_from_point(
 	struct location *location,
 	const real_point3d *point)
 {
 	long cluster_index;
 
-	location->leaf_index = bsp3d_test_point(
-		global_bsp3d_get(),
-		0,
-		point);
+	/* port: scenario_leaf_index_from_point_cached, the same leaf */
+	location->leaf_index = scenario_leaf_index_from_point_cached(point);
 
 	if (location->leaf_index == NONE)
 	{
@@ -1114,6 +1284,21 @@ boolean scenario_switch_structure_bsp(
 		checked. (A map's first bsp refused refuses the map: scenario_load) */
 		if (!loaded)
 		{
+			/* port: return a failed first bsp to the loader before the
+			error's modal loop, while the tags can still be unloaded */
+			if (old_structure_bsp_index == NONE && (mcc_cache_tags_loaded() || custom_edition_cache_tags_loaded()))
+			{
+				error(_error_silent, "%s: failed to load initial structure bsp #%d",
+					mcc_cache_tags_loaded() ? "mcc" : "custom edition", structure_bsp_index);
+				if (custom_edition_cache_tags_loaded())
+					custom_edition_cache_error(_cache_file_status_bad_structure_bsp_geometry, _resource_map_none);
+				global_structure_bsp = NULL;
+				global_collision_bsp = NULL;
+				global_bsp3d = NULL;
+				collision_log_enable(TRUE);
+				main_start_time();
+				return FALSE;
+			}
 			error(_error_immediate, "failed to load structure bsp #%d", structure_bsp_index);
 			global_structure_bsp = NULL;
 			global_collision_bsp = NULL;
@@ -1144,6 +1329,8 @@ boolean scenario_switch_structure_bsp(
 				&global_structure_bsp->collision_bsp,
 				0,
 				struct collision_bsp);
+			/* port: no leaf found in the old bsp is kept */
+			scenario_leaf_cache_clear();
 			global_bsp3d = (struct bsp3d *)TAG_BLOCK_GET_ELEMENT(
 				&global_structure_bsp->collision_bsp,
 				0,
@@ -1152,13 +1339,18 @@ boolean scenario_switch_structure_bsp(
 			global_structure_bsp_index = structure_bsp_index;
 			/* port: cache buckets while the newly current bsp's tags are loaded */
 			structure_culling_structure_bsp_loaded();
+			/* port: its lens flare markers seen anew (rasterizer_lights.c) */
+			rasterizer_lights_reset_for_new_structure_bsp();
 
+			/* port: recovery can reinstall the old BSP. Its scripted camera
+			cluster is still valid, but another BSP owns different clusters. */
+			result = structure_bsp_index != old_structure_bsp_index;
 			if (had_old_structure_bsp)
 			{
+				if (result)
+					objects_clear_activating_cluster();
 				scenario_call_reconnect_to_structure_bsp_procs();
 			}
-			/* port: (not when it is the old one, loaded again) */
-			result = structure_bsp_index != old_structure_bsp_index;
 		}
 
 		collision_log_enable(TRUE);
@@ -1211,18 +1403,33 @@ boolean scenario_load(
 		global_scenario = scenario_definition_get(global_scenario_index);
 		if (global_scenario->structure_bsp_references.count > 0)
 		{
-			global_game_globals = game_globals_definition_get(
-				tag_loaded(GAME_GLOBALS_TAG, "globals\\globals"));
-			if (scenario_switch_structure_bsp(0))
-				result = TRUE;
+			/* port: a protected map can omit a required tag's name or data.
+			   Check the lookup before tag_get asserts on it. */
+			extern boolean tag_index_is_group(long tag_index, long group_tag);
+			long globals_index = tag_loaded(GAME_GLOBALS_TAG, "globals\\globals");
+
+			if (custom_edition_cache_tags_loaded() && !tag_index_is_group(globals_index, GAME_GLOBALS_TAG))
+				custom_edition_load_refuse("Required game settings are missing. Check for an updated map.");
+			else
+			{
+				global_game_globals = game_globals_definition_get(globals_index);
+				if (scenario_switch_structure_bsp(0))
+					result = TRUE;
+			}
 		}
 		else
 		{
+			/* port: keep the reason after the tags are gone */
+			if (custom_edition_cache_tags_loaded())
+				custom_edition_load_refuse("The scenario has no level geometry. See debug.txt.");
 			error(_error_delayed, "scenario doesn't have a structure bsp");
 		}
 	}
 	else
 	{
+		/* port: the Custom Edition loader already reported the refusal */
+		if (custom_edition_level_name(name))
+			return FALSE;
 		missing_tag = "";
 		error(_error_delayed, "need to get the following tags:");
 
@@ -1243,6 +1450,10 @@ missing_tag_loop:
 		if (missing_tag)
 			goto missing_tag_loop;
 	}
+
+	/* port: an import with no first bsp never reaches game_unload */
+	if (!result && (mcc_cache_tags_loaded() || custom_edition_cache_tags_loaded()))
+		scenario_unload();
 
 	return result;
 }

@@ -27,9 +27,9 @@ same ratio, has each HUD placement that draws it
 its size, sharper. A bitmap the HUD draws that is not the map's redrawn so
 (its sprites made to other sizes: Halo PC's HUD is not the Xbox's) is left
 out, and the map's drawn. The HUD's digits are drawn as the digits tag
-says, whose bitmap's half HUD scale flag halves their size
-(hud_draw_numbers): a mod's digits twice the map's size get it, of the
-map's size lose it, and of any other are left out. Menus draw their bitmaps
+says (hud_draw_numbers). A same-size replacement keeps the map's digit
+scale. A double-size replacement can draw at half scale if the map's
+digits originally drew at full size. Menus draw their bitmaps
 in their widgets' bounds, whatever their size.
 
 A bitmap's pixels are read from the file as the texture cache loads them
@@ -37,15 +37,24 @@ A bitmap's pixels are read from the file as the texture cache loads them
 as the hardware wants them as a Custom Edition map's are
 (rasterizer_xbox_bitmap_rebuild_hardware_format); the renderer is told
 which keep their channels where Halo PC does (multipurpose maps and HUD
-meters: custom_edition_bitmaps.c). A bitmap whose pixels are more than a
-quarter of the texture cache is left out: it could not be drawn with what
-the map draws around it. A bitmap is drawn, not simulated: nothing a network
+meters: custom_edition_bitmaps.c), unless the mod's mod.toml says its keep
+them where the Xbox does (channel_order = "xbox": bitmaps taken from an Xbox
+map). A bitmap whose pixels are more than a quarter of the texture cache is
+left out: it could not be drawn with what the map draws around it. A bitmap is drawn, not simulated: nothing a network
 game's machines agree on reads one.
 
 The map's bitmap tag takes the file's values in place, so everything that
 holds the tag keeps holding it, and its own come back when the file goes.
 When a reload changes any, the texture cache lets go of every texture first;
 a bitmap made is kept until the map goes, as anything may still hold it.
+
+A mod's 2D bitmap can have a high-res picture beside its file
+(tags\...\name.hires.png), drawn in place of its first bitmap with the
+high-res HUD on (display.high_res_hud), as the port's redraws of the map's
+HUD are (port/linux/src/hud_hires.c): in that bitmap's layout, a whole
+multiple of its size, so the game sizes and places the bitmap as before.
+Only HUD draws look up these pictures. The same bitmap can also be a
+world texture or a shadow caster.
 */
 
 /* ---------- headers */
@@ -63,7 +72,11 @@ a bitmap made is kept until the map goes, as anything may still hold it.
 #include "tag_files/tag_groups.h"
 #include "cache_file_formats.h"
 #include "custom_edition_cache.h"
+#include "custom_edition_hud_scale.h"
 #include "mods.h"
+#ifdef HALO_ANDROID
+#include "android_ce_texture_cache.h"
+#endif
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -79,6 +92,8 @@ char *tag_get_name(long tag_index);
 
 /* a bitmap tag's file: tags\<its name>.bitmap */
 #define TAG_FILE_EXTENSION ".bitmap"
+/* its high-res picture's, beside it */
+#define HIRES_FILE_EXTENSION ".hires.png"
 /* (bitmap_group.c's bitmap_group) */
 #define BITMAP_TAG_VERSION 7
 
@@ -131,9 +146,6 @@ enum
 {
 	_bitmap_group_type_sprites = 3,
 	NUMBER_OF_BITMAP_GROUP_TYPES = 5,
-
-	/* (hud_draw.c's) */
-	_bitmap_group_half_hud_scale_bit = 4,
 };
 
 /* the HUD's digits' tag (hud_draw.c): their bitmap first */
@@ -173,6 +185,11 @@ struct mod_bitmap
 	real hud_scale;
 	/* the HUD's digits, drawn as the digits tag says (not scaled) */
 	boolean digits;
+	boolean flag_team_permutations;
+	/* its high-res picture's file (its index in the mods' files of the last
+	time they were found), or NONE */
+	long hires_file;
+	struct mod_bitmap *next_hires;
 };
 
 /* a HUD placement's scale before it was scaled for a mod's bitmap */
@@ -197,6 +214,9 @@ static struct
 	long override_count;
 	/* every bitmap made while the map is loaded */
 	struct mod_bitmap *bitmaps;
+	/* Only active replacements with pictures are searched during HUD draws. */
+	struct mod_bitmap *hires;
+	unsigned long hires_scan;
 	/* the HUD placements scaled for them, with their scales before */
 	struct hud_placement_scale *scales;
 	long scale_count;
@@ -700,6 +720,28 @@ refused:
 	return NULL;
 }
 
+/* only a single picture can be replaced without changing the meaning of
+a map's own permutations */
+static boolean bitmap_has_flag_team_layout(
+	struct mod_bitmap const *made,
+	struct bitmap_group const *map_group)
+{
+	long index;
+
+	if (map_group->bitmaps.count != 1 || made->group.bitmaps.count != 3 ||
+		!port_mods_file_flag_team_permutations(made->file))
+		return FALSE;
+	for (index = 0; index < 3; index++)
+	{
+		struct bitmap_data const *image = &made->bitmaps[index];
+
+		if (image->type != _bitmap_type_2d || image->width != made->bitmaps[0].width ||
+			image->height != made->bitmaps[0].height)
+			return FALSE;
+	}
+	return TRUE;
+}
+
 /* the override of the bitmap tag `tag_index` */
 static struct mod_bitmap_override *override_get(
 	long tag_index)
@@ -975,18 +1017,17 @@ static long hud_bitmaps_check(
 	return given_back;
 }
 
-/* Gives the map's digits back where the HUD cannot draw a mod's at the
-map's size, and has it draw the others at it, once each: how many were
-given back. The map draws its digits at their size, or half of it with
-the flag (a Custom Edition map's halved digits); a mod's twice the size get
-the flag where the map's have not, a mod's of the same size the map's. */
+/* Give back replacements the HUD cannot draw at the map's digit size. */
 static long hud_digits_check(
 	void)
 {
 	struct tag_iterator iterator;
 	long tag_index;
 	long given_back = 0;
+	unsigned short scale_mask = FLAG(CUSTOM_EDITION_BITMAP_HALF_HUD_SCALE_BIT);
 
+	if (custom_edition_cache_tags_loaded())
+		scale_mask |= FLAG(CUSTOM_EDITION_BITMAP_QUARTER_HUD_SCALE_BIT);
 	tag_iterator_new(&iterator, HUD_NUMBER_GROUP_TAG);
 	while ((tag_index = tag_iterator_next(&iterator)) != NONE)
 	{
@@ -995,22 +1036,17 @@ static long hud_digits_check(
 		struct mod_bitmap_override *override = handle != NONE ? override_get(handle) : NULL;
 		struct mod_bitmap *made = override ? override->bitmap : NULL;
 
-		boolean map_half;
+		unsigned short map_scale_flags, scale_flags;
 
 		if (!made || made->tag_index != handle || made->digits)
 		{
 			continue;
 		}
-		map_half = TEST_FLAG(override->map_group.flags, _bitmap_group_half_hud_scale_bit);
-		if (difference(made->hud_scale, 1.f) < 0.01f || (difference(made->hud_scale, 0.5f) < 0.01f && !map_half))
-		{
-			boolean half = map_half || difference(made->hud_scale, 0.5f) < 0.01f;
-
-			SET_FLAG(made->group.flags, _bitmap_group_half_hud_scale_bit, half);
-			SET_FLAG(bitmap_group_get(handle)->flags, _bitmap_group_half_hud_scale_bit, half);
-			/* (its placements are not scaled: the digits' are their own) */
-			made->digits = TRUE;
-		}
+		map_scale_flags = override->map_group.flags & scale_mask;
+		if (difference(made->hud_scale, 1.f) < 0.01f)
+			scale_flags = map_scale_flags;
+		else if (!map_scale_flags && difference(made->hud_scale, 0.5f) < 0.01f)
+			scale_flags = FLAG(CUSTOM_EDITION_BITMAP_HALF_HUD_SCALE_BIT);
 		else
 		{
 			error(_error_silent, "mods: %s left out: the HUD draws digits at the map's size or twice it, not this one's",
@@ -1020,7 +1056,11 @@ static long hud_digits_check(
 			bitmap_unplug(handle, override);
 			bitmap_forget(made);
 			given_back++;
+			continue;
 		}
+		made->group.flags = (made->group.flags & ~scale_mask) | scale_flags;
+		bitmap_group_get(handle)->flags = made->group.flags;
+		made->digits = TRUE;
 	}
 
 	return given_back;
@@ -1046,6 +1086,29 @@ static long hud_placements_rescale(
 	hud_placements_walk(&walk);
 
 	return mod_bitmaps_globals.scale_count;
+}
+
+/* A rescan can change only the pictures, leaving all the bitmaps resident. */
+static void hires_files_find(void)
+{
+	long index;
+
+	mod_bitmaps_globals.hires = NULL;
+	mod_bitmaps_globals.hires_scan = port_mods_scans();
+	for (index = 0; index < mod_bitmaps_globals.override_count; index++)
+	{
+		struct mod_bitmap *made = mod_bitmaps_globals.overrides[index].bitmap;
+
+		if (made && made->group.bitmaps.count && made->bitmaps[0].type == _bitmap_type_2d)
+		{
+			made->hires_file = port_mods_file_sibling(made->file, HIRES_FILE_EXTENSION);
+			if (made->hires_file != NONE)
+			{
+				made->next_hires = mod_bitmaps_globals.hires;
+				mod_bitmaps_globals.hires = made;
+			}
+		}
+	}
 }
 
 /* ---------- public code */
@@ -1089,14 +1152,9 @@ long mod_bitmaps_update(
 			unsigned long size;
 			unsigned long stamp[2];
 
-			/* (one made before from the file as it is: only where it is in the
-			mods' files changes) */
+			/* (the same file may have moved in the load order) */
 			if (port_mods_file_stamp(file, &size, stamp))
 				made = bitmap_kept(tag_index, port_mods_file_path(file), size, stamp);
-			if (made)
-				made->file = file;
-			if (made && made == override->bitmap)
-				continue;
 		}
 		if (file != NONE && !made)
 		{
@@ -1115,6 +1173,15 @@ long mod_bitmaps_update(
 				refused_count++;
 			}
 			made_now = made != NULL;
+		}
+		if (made)
+		{
+			/* (mods_reload can change just mod.toml) */
+			made->file = file;
+			made->flag_team_permutations = bitmap_has_flag_team_layout(made,
+				override->bitmap ? &override->map_group : definition);
+			if (made == override->bitmap)
+				continue;
 		}
 		/* (a bitmap whose file is gone or changed, read again or not, is the
 		map's until another is made: its pixels are read from its file) */
@@ -1158,6 +1225,7 @@ long mod_bitmaps_update(
 		loaded_count -= given_back;
 		refused_count += given_back;
 	}
+	hires_files_find();
 	for (tag_index = 0; tag_index < mod_bitmaps_globals.override_count; tag_index++)
 	{
 		if (mod_bitmaps_globals.overrides[tag_index].bitmap)
@@ -1216,6 +1284,47 @@ void mod_bitmaps_tags_unloaded(
 	return;
 }
 
+long mod_bitmaps_hires_file_at(
+	unsigned long address)
+{
+	struct mod_bitmap const *made;
+
+	if (!address || !mod_bitmaps_globals.hires || mod_bitmaps_globals.hires_scan != port_mods_scans())
+		return NONE;
+	for (made = mod_bitmaps_globals.hires; made; made = made->next_hires)
+	{
+		struct bitmap_data const *bitmap = made->bitmaps;
+
+		if ((unsigned long)bitmap->base_address != address)
+			continue;
+		if (bitmap->cache_block_index != NONE)
+			return made->hires_file;
+#ifdef HALO_ANDROID
+		/* CE heap pixels have no Xbox cache block. */
+		if (android_ce_texture_resident(bitmap))
+			return made->hires_file;
+#endif
+	}
+	return NONE;
+}
+
+unsigned short mod_bitmaps_map_flags(long tag_index)
+{
+	struct mod_bitmap_override const *override = override_get(tag_index);
+
+	if (override && override->bitmap && override->bitmap->tag_index == tag_index)
+		return override->map_group.flags;
+	return bitmap_group_get(tag_index)->flags;
+}
+
+boolean mod_bitmaps_have_flag_teams(long tag_index)
+{
+	struct mod_bitmap_override const *override = override_get(tag_index);
+
+	return override && override->bitmap && override->bitmap->tag_index == tag_index &&
+		override->bitmap->flag_team_permutations;
+}
+
 boolean mod_bitmaps_contain(
 	struct bitmap_data const *bitmap)
 {
@@ -1255,7 +1364,8 @@ boolean mod_bitmaps_read(
 	}
 	halo_custom_edition_texels_channels(
 		buffer,
-		mod_bitmaps_globals.orders_found || custom_edition_cache_tags_loaded() ?
+		!port_mods_file_xbox_channels(made->file) &&
+		(mod_bitmaps_globals.orders_found || custom_edition_cache_tags_loaded()) ?
 			(unsigned char)custom_edition_bitmap_channel_order(made->tag_index, (long)(bitmap - made->bitmaps)) :
 			_custom_edition_channels_xbox);
 	/* (on failure it logs, and the texture shows the pixels as read) */

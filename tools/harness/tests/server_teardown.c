@@ -24,7 +24,7 @@ static struct
 {
 	struct network_game_server *server;
 	struct network_game_client *client;
-	boolean quickstart_local, client_started;
+	boolean quickstart_local, client_started, abort_menu_requested;
 } bss_004566dc;
 static char network_game_server_cooperative_next_map[128];
 static boolean network_game_server_memory_do_not_use_directly_in_use;
@@ -35,6 +35,10 @@ static int slept, messages, broadcasts, handled, closed, terminated, errors;
 static int new_servers, clients_closed, joins_cleared, variants_cleared;
 static short expected_message;
 static boolean message_fails, send_fails, machines_fail;
+
+/* These legacy teardown cases have no pending map-menu request. */
+static void mcc_ui_network_server_dispose(struct network_game_server *server) { (void)server; }
+static void custom_edition_menu_server_dispose(struct network_game_server *server) { (void)server; }
 
 static void note(char event)
 {
@@ -78,10 +82,10 @@ static short transport_server_terminate(void)
 	CHECK(closed == 1 && slept == EXPECTED_SLEEP, "transport terminated before cleanup/required legacy grace");
 	terminated++; note('T'); return 0;
 }
-static void p2p_set_game_player_counts(int count, int maximum)
+static void p2p_set_game_player_counts(int count, int maximum, int bot_count)
 {
 	struct network_game_server empty = { 0 };
-	CHECK(count == 0 && maximum == 0 && terminated == 1 &&
+	CHECK(count == 0 && maximum == 0 && bot_count == -1 && terminated == 1 &&
 		!network_game_server_memory_do_not_use_directly_in_use && !memcmp(disposing, &empty, sizeof(empty)),
 		"server state/counts not cleared after transport cleanup");
 	note('P');
@@ -93,6 +97,8 @@ static void network_game_client_dispose(struct network_game_client *client)
 }
 static void player_ui_clear_multiplayer_joins(void) { joins_cleared++; note('J'); }
 static void player_ui_clear_multiplayer_variant(void) { variants_cleared++; note('V'); }
+#define split_screen_game_initialize(w,e,d) FALSE
+#define network_game_server_pause_countdown(s,p) ((void)0)
 static boolean network_game_start_new_server(struct widget_instance *widget, struct event_record *event, boolean *deleted)
 {
 	CHECK(!bss_004566dc.client && !bss_004566dc.server, "new host started before old host/client disposed");
@@ -111,7 +117,7 @@ int main(int argc, char **argv)
 	boolean deleted = FALSE;
 	disposing = &host;
 	bss_004566dc.server = &host; bss_004566dc.client = &client;
-	bss_004566dc.quickstart_local = bss_004566dc.client_started = TRUE;
+	bss_004566dc.quickstart_local = bss_004566dc.client_started = bss_004566dc.abort_menu_requested = TRUE;
 	network_game_server_memory_do_not_use_directly_in_use = TRUE;
 	strcpy(network_game_server_cooperative_next_map, "next-level");
 	expected_message = _message_server_graceful_game_exit_pregame;
@@ -124,13 +130,13 @@ int main(int argc, char **argv)
 	CASE("no-server")
 	{
 		bss_004566dc.server = NULL;
-		CHECK(ui_widget_port_host(NULL, NULL, &deleted), "new host failed");
+		CHECK(ui_widget_port_host(NULL, NULL, &deleted, FALSE), "new host failed");
 		CHECK(!slept && !closed && !handled && !terminated && clients_closed == 1 && new_servers == 1,
 			"first host creation performed nonexistent server teardown");
 		return 0;
 	}
 	if (back) CHECK(clear_multiplayer_player_joins(NULL, NULL, &deleted), "back callback failed");
-	else if (reopen) CHECK(ui_widget_port_host(NULL, NULL, &deleted), "reopen callback failed");
+	else if (reopen) CHECK(ui_widget_port_host(NULL, NULL, &deleted, FALSE), "reopen callback failed");
 	else network_game_server_dispose(&host);
 	CHECK(slept == EXPECTED_SLEEP && closed == 1 && handled == 1 && terminated == 1, "wrong sleep or incomplete teardown: %s", order);
 	CHECK(errors == (machines_fail ? 1 : 0), "error handling changed");
@@ -145,7 +151,7 @@ int main(int argc, char **argv)
 	CHECK(!strcmp(order, expected), "cleanup sequence changed: %s != %s", order, expected);
 	if (back || reopen)
 		CHECK(!bss_004566dc.server && !bss_004566dc.client && !bss_004566dc.quickstart_local && !bss_004566dc.client_started &&
-			clients_closed == 1 && new_servers == reopen && joins_cleared == back && variants_cleared == back,
+			!bss_004566dc.abort_menu_requested && clients_closed == 1 && new_servers == reopen && joins_cleared == back && variants_cleared == back,
 			"menu lifecycle state changed");
 	return 0;
 }

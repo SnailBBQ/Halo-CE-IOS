@@ -27,7 +27,14 @@ with ideas from VALORANT's netcode articles, keeping the 30 Hz tick:
   impulses) with the units' state, those near a client's players every
   tick and others less often; a client drives each unit with the latest
   it has, as it drives a remote player's, until it hears nothing of it for
-  two seconds (`port/linux/game/network_actors.c`).
+  two seconds (`port/linux/game/network_actors.c`). A recording's control
+  goes the same way, a vehicle's too (a cutscene's dropships, and the
+  Falcons that fly their recordings): possessed and kept active as on the
+  host, it keeps that control rather than take its driver's, and updates
+  where a cutscene's camera watches it, far from the players. The host's
+  path still places a vehicle no player drives, but its speed, its wheels'
+  turn and its seat's power, which its rotors, wheels and engine animate
+  by, are what the control makes of them.
 - **Co-op.** A network game on a campaign level with no game engine
   (Create Game's Map screen, its SINGLEPLAYER maps, over LAN and the
   internet) is co-op. Only the host runs the
@@ -47,6 +54,47 @@ with ideas from VALORANT's netcode articles, keeping the 30 Hz tick:
     host's is once that stops, or if they drift apart while it moves;
   - which named objects exist, so scripted creates and deletes match.
 
+  The camera sent is the host's first local player's. A dedicated server
+  has no local player, so while the scripts have the camera
+  (`camera_control`) its first observer films their camera as a player's
+  would (`director_unattended_scripted_camera`, director.c); before, it
+  never ran, and every client watched a cutscene from the world's origin.
+  Only the camera's values changed: no network version. A dedicated server
+  of an earlier build still sends that camera, which stays as a map's start
+  leaves an observer (at the world's origin, looking down x), where no shot
+  is. A client that gets it keeps the cutscene's view but watches the
+  cutscene's actors instead (`client_watch_cutscene`, network_coop.c): the
+  unit the host's scripts last started a custom animation on, which every
+  build sends, else its own player, framed as spectating frames a teammate
+  the scripts hold.
+
+  The scripts' looping sounds (music, ambience, a cutscene's music and
+  dialogue) are resent every two seconds, so a machine that joins hears
+  them. The resends of one that plays once (a fake impulse looping sound)
+  say how many milliseconds ago the host started it (the event's `target`),
+  and a machine that starts it from a resend starts it there
+  (`coop_sound_sync.c`): a start sound that has played out is skipped, the
+  part playing starts at the permutation and block that time falls in, and a
+  sound that has played out does not start. Each machine still picks its own
+  pitches and permutations. A start with no time (`NONE`: the scripts' own
+  start, and every start from a host built before this) plays from the
+  beginning, and a client built before this ignores the time, so neither
+  needs a new network version.
+
+  A client that misses a looping sound's stop can hear it over the next
+  one. The host can retry up to 32 stops at once, three times each, half a
+  second apart. Fresh event numbers let clients that heard later events
+  still apply the stop. Starting the same sound again cancels its retries.
+  A full retry list still allows an immediate stop. If the event queue is
+  full too, the host keeps the sound on its list until it can send or
+  queue the stop. Older clients already understand these events. Older
+  hosts send no extra retries.
+
+  Script actions naming player0 also reach the players beyond player1.
+  They use the same reverse datum order as the script's `(players)` list,
+  skipping players without units, so a scripted BSP transition does not
+  leave the extra players in the unloaded part of the level.
+
   Every machine follows the host's structure BSP: a switch is sent at once
   and reliably, and each client's input says which BSP it has loaded.
   Until a client has the host's, the host takes none of its players'
@@ -58,10 +106,28 @@ with ideas from VALORANT's netcode articles, keeping the 30 Hz tick:
   none of the host's players are alive, anyone's crossing does); a client
   standing on a loading zone is told it waits for the host. A player
   outside the loaded BSP and falling for two seconds is brought back beside
-  the host, else a teammate. A dead
-  player watches a living teammate (`coop_spectate.c`) and comes back
-  beside one once it is safe. With everyone dead they come back where they
-  were at the last checkpoint, without a revert. A mission the scripts fail
+  the host, else a teammate. A level's scripts switch the BSP too
+  (`switch_bsp`), for whoever stands in one of their volumes, and move no
+  one else (Operation Purgepoint's x05): in the two seconds after any
+  switch, a player it left outside the new BSP, falling or standing in the
+  void, is brought at once beside a teammate in it. And with players in two
+  volumes whose scripts switch to different BSPs, a continuous script's
+  switch back waits while anyone still stands in the volume a script
+  switched it for. The switch must run in the true arm of the player-volume
+  test or the expression following its sleep_until, in the same tick. A later
+  loading-zone transition clears the hold. A dead
+  player watches their body for four seconds, as the campaign's dead camera
+  does, then a living teammate (`coop_spectate.c`), and comes back beside
+  one once it is safe: the host respawns no one sooner than about three
+  seconds after a death, so a safe respawn comes straight from the body.
+  With everyone dead, TEAM WIPE in Co-op Options
+  (`network.coop_team_wipe`) defaults to AUTO: private games revert
+  the checkpoint; public games respawn at checkpoint positions without
+  reverting the world. REVERT CHECKPOINT and RESPAWN ONLY override the
+  visibility choice, including public games with passwords. Reverting
+  requires a saved checkpoint with the same players and machine
+  assignments; otherwise the host logs the fallback and respawns them.
+  A mission the scripts fail
   with players still alive reverts to the last checkpoint on the host, as a
   skipped cutscene does (below); a client never reverts on its own. A level
   won ends the round as in multiplayer, and the next round is the
@@ -156,16 +222,111 @@ A host's game advertisement says that it plays this netcode. A client does
 not join a host that does not (one of network version 4 built before the
 lockstep netcode was removed, set to play it): it tells the player why.
 
+## OpenCE network agreement
+
+OpenCE network version 46 covers Xbox, Custom Edition and MCC sessions.
+Advertisements and ordinary join requests carry a version; one this build
+does not play with is rejected before admission ("Versions": version 43
+plays with 44, but not on an MCC map). There is no separate MCC capability
+envelope or optional shoulder-camera protocol. Retired fork message IDs 101 and
+102 remain unused. The historical version-41 record is retained as a test fixture,
+not a crossplay promise.
+
+Every settings transfer sends the complete shared `network_game` record, including
+the two 32-byte MCC digests (zero for Xbox/CE). The reassembler pins its total size,
+checks offsets and the terminated map name, and clears interrupted staging before
+accepting another record. MCC identity resolution and content validation remain
+MCC-owned and run only for MCC map names.
+
+The distributed header adds a checkpoint epoch. The host controls checkpoint
+recovery; stale updates from an earlier epoch cannot mutate the restored world.
+Shared co-op recovery restores the current roster and resets replica state.
+Small client-clock deficits recover through bounded actual simulation ticks.
+
+Scripted player poses carry five signed-16-bit direction vectors (30 bytes) for
+desired facing/aim/look and current aim/look, plus suspension in the unit flags.
+The host sends this extension when input is inhibited or a unit is suspended.
+Clients validate the entire extension (a pose that is not unit vectors is
+left out, the unit's other state and the message's other units kept); normal
+input keeps local prediction and omits the vectors. Matching position does
+not suppress orientation correction.
+
+Version 42 also requires initialized three-point boat controls and the corrected
+shared console-syntax/checkpoint lifetime. MCC snapshots include extra grenades,
+campaign state, named objects and game speed (messages 97-100). Package sharing,
+installed-content validation and conversion progress use messages 103-106, with
+their own bounds, host authority and map-family checks described below.
+
+The version increase is necessary for both changed wire layouts and simulation
+behavior peers must agree on. Tests cover ordinary join admission, exact settings
+round trips, message direction, checkpoint epochs, recovery and scripted poses.
+Runtime validation and its limits are recorded in the MCC upstream validation log;
+passing unit checks alone does not establish every-map compatibility.
+
 ## Versions
 
 The native builds' network code has a version, an unsigned 16-bit number
 (`HALO_PORT_NETWORK_VERSION` in `port/linux/include/halo_port_limits.h`),
-raised with any change to what the machines send each other. A host puts it
-in its game's advertisement (reserved bytes that hosts built before there
-was a version send as zeros, so they are version 0). A client does not join
-a host of another version: it shows a message box that says which of the
-two is newer, with both versions ("update the game" or "ask the host to
-update"), and stays in the list of games. Version 1 was the first of this
+raised for incompatible message changes or new rules both peers must
+understand. Optional messages and flags can keep the version if older
+peers ignore them safely or never receive them and newer peers can play
+without them. Check both host and client combinations before recording a
+format change. A host puts a
+version in its game's advertisement (reserved bytes that hosts built before
+there was a version send as zeros, so they are version 0). A build plays
+with a range of versions, from `HALO_PORT_NETWORK_VERSION_OLDEST` to its own
+(`HALO_PORT_NETWORK_VERSION_PLAYS`). For MCC maps the host's minimum is
+`HALO_PORT_NETWORK_VERSION_OLDEST_MCC`.
+A client does not join a host of a version outside it: it shows a message
+box that says which of the two is newer, with both versions ("update the
+game" or "ask the host to update"), and stays in the list of games.
+
+Version 46 hosts advertise 44 by default in system link and signed
+internet listings. This lets a 44 client find the game and join with a
+plain 44. After opening an internet tunnel the client reads the same
+game advertisement as on system link. Two bits of its flags distinguish
+hosts that can list the same version. They are separate from the signed
+listing's flags.
+
+Version 46 hosts report the map format in a previously reserved byte of
+the signed listing's stamp, regardless of the advertised version. Older
+clients skip that byte. It has no effect on joining or loading the map.
+
+| Host advertisement | Version 46 client's join word |
+| --- | --- |
+| Bit 3 clear | Advertised version with no feature bits |
+| Bit 3 (capabilities) alone, listing 43 to 45 | 45 with bit 14 for UTF-8 chat and bit 15 for enemy vehicle entry |
+| Bit 3 and either bit 4 (preview) or an explicit 46 | 46 with the same features and bit 13 for lobby status |
+
+A 45 client ignores bit 4 and still joins with its 45 features. The host
+checks the version before recording each connection's features. A plain
+join offers none. The pre-join preview is separate. A 46 client asks for
+the roster of an in-progress game only when the host advertises both
+bits. Otherwise the client uses the older preview.
+
+Enemy vehicle entry requires bit 15. While enabled, the host advertises
+at least 45 and refuses machines without the bit. Each round starts by applying
+the dedicated server override and removing incompatible machines before
+sending settings. Late joiners are checked against those same settings.
+Disabling the rule restores the configured advertisement for the next game.
+
+A version raised for a change compatible with the previous version
+(the messages exchanged with it stay the same and neither side changes
+anything the other's game needs to know) keeps
+`HALO_PORT_NETWORK_VERSION_OLDEST`; a change it cannot play with raises
+`HALO_PORT_NETWORK_VERSION_OLDEST` to the new version. A host advertises
+`HALO_PORT_NETWORK_VERSION_ADVERTISED`, or `network.advertise_version` when
+this build plays with it (an MCC map's game at least
+`HALO_PORT_NETWORK_VERSION_OLDEST_MCC`), in its advertisement and its server
+browser listing: builds released before the range join only a host that
+advertises their own version, so it is kept at the version players have
+while a newer one plays with it. Version 43, as released (Build 344 on,
+with vehicle riding), sends what 44 sends; 44 changed MCC package sharing
+alone, so 43 plays with 44 but not on an MCC map, where a host of 44 leaves
+out the base resources a machine of 43 cannot find on its own. A host of
+44 that changes to an MCC map with a machine of 43 in its lobby goes on:
+that machine's package check fails, as it does for any machine without the
+map, and the start leaves it out. Version 1 was the first of this
 netcode; version 2 lets a machine join a game in progress; version 3 puts
 each player in its slot of the host's player list on every machine;
 version 4 plays the European (PAL) maps as the North American ones
@@ -231,9 +392,235 @@ host takes a client's hits, Discord user and readiness only over its
 connection, and the host answers each machine's datagrams where they come
 from, so that a second copy of the game on one computer, on a port of its
 own, plays too; version 32 sends the host's mouse aim assist policy
-(distributed message 90, `network_aim_assist.c`), which a client must not
+(distributed message 90, `network_host_policy.c`), which a client must not
 ignore, and has a client's input say whether its player plays co-op with
-friendly fire.
+friendly fire; version 33 sends with the game's settings whether co-op's
+players hurt their AI allies (Server Setup's ALLY FRIENDLY FIRE: the host
+then deals the players' hits of them no damage); version 34 takes clients'
+hits on, and sends the host's damage to, the map's scenery and devices
+whose shield is all damage can break (Rat Race's energy shields, a Custom
+Edition map's tripmines), which version 17 left out as having no body to
+destroy, and has every machine run those shields' stun and recharge itself;
+and the host deals what such an object deals itself (its shield or body
+breaking: a tripmine a client's player threw going off under the host's
+vehicle), which a client no longer reports and the host took from no one.
+One made in the game, a tripmine, is at an index of its own on each machine:
+the host takes a client's hit on its copy as one on the host's nearest where
+the client had it, and a client the host's damage to one as damage to its own
+copy nearest the damage. Then version 35 sends with the game's settings the
+options of OpenCE's gametypes (SWAT, Infection, Gun Game and Hardcore:
+`port/linux/game/game_modes.c`), which make the gametype's PC options 0x2C
+bytes where they were 0x1C, and the game settings record 16 bytes longer; and
+in an Infection game the host sends its round in the game type's state
+(`struct distributed_infection_state`: each player's role and score, the
+round's phase and winner) in place of Slayer's, which each client checks whole
+before taking it. Then version 36 sends the host's shield effects (distributed
+message 91, `network_host_policy.c`: the shield glow, its Light Show reach
+and the overshield effect, Server Setup's SHIELD EFFECTS), which every client
+draws in place of its player's own, so that a build that would draw its own
+cannot join. Then version 37 sends with a game's LAN advertisement (the fourth
+of its reserved bytes) and internet listing (the first byte of its stamp) the
+game's kind: an OpenCE gametype's mode and Hardcore
+(`port/linux/game/game_modes.h`'s `game_modes_kind`), which the server
+browser names in its gametype column ("SWAT", "HC CTF"); a browser takes a
+mode for a Slayer game only, and one it does not know as none. Then version 38
+lets the host's shield effects be `players` (SHIELD EFFECTS' PLAYERS' OWN), a
+value of distributed message 91 that tells each client to draw its own
+settings', not synced. Then version 39 marks a dedicated server's game (a
+host with no player of its own, `opence --server`: "Dedicated servers"
+below) with a flag of its LAN advertisement (`HALO_PORT_ADVERTISED_DEDICATED_FLAG`,
+0x04 of the third reserved byte) and of its internet listing (32), which
+the server browser shows. With no new version, each client then tells the
+host its build (distributed message 92, `_distributed_message_client_build`,
+reliably once a game after its ready, over its connection alone): its
+number, configuration, the label it shows ("OpenCE Linux | build 282
+(release)"), the GitHub repository it is made from (owner/name, which the
+build scripts take from CI's `GITHUB_REPOSITORY` or the checkout's origin
+remote) and the mods it plays, a line each ("folder version", in the load
+order); the host keeps it printable and logs it once, and a dedicated
+server shows it in `/api/players` (`client`). A host without the message
+drops it as a kind it does not know.
+Distributed message 93 (`network_damage.c`) needs no new version either,
+as a host that does not know it drops it: a client whose players' shots
+leave from elsewhere than their units' cameras (a VR build, whose weapon
+fires from the player's hand) sends the host where from, unreliably when it
+changes and every eighth tick: an offset from the camera of no more than 0.4
+world units (a player leaning out and an arm). The host keeps it a second,
+for that machine's own players only. When none of the shooter's eyes (nor a
+vehicle's gun) had a line to a reported hit's target, the host's line of
+sight check then also looks from the hand, with the line from the eye to it
+clear (a hand through a wall does not hit) and the hand where one firing at
+the target can be: no more than 0.05 world units behind the eye along the
+line to the target, 0.2 to its side and 0.1 above it (a client cannot claim
+a hand far past a corner). Such hits are counted in the host's log, and the
+host's `network.fire_origins` (true by default) turns the hand off.
+Then version 40 adds to the join request (`message_client_join_game_request`,
+0x70 bytes before) a Discord account's pass, 170 bytes, and its proof, 64
+(`port/linux/src/player_link.c`; `docs/master_protocol.md`, "Player keys,
+links and passes"), all zero for none: a dedicated server refuses a machine
+from a VPN's, Tor exit's or datacenter's address with one of five new
+rejection codes (`_rejection_code_vpn_link_required` and the four after it,
+`port/linux/game/network_link.c`), and a client refused with the first joins
+again at once with its pass, bound to the tunnel's session. A build before
+them shows the codes as the game being closed.
+
+Then version 41 changes both vote messages' entries (`network_votekick.c`:
+the request's first byte, once the player's index, is the vote's kind; the
+status's first byte, once the player's index, is the kind, and it carries
+the no votes), adds `_rejection_code_address_full` (a host's
+`server.max_machines_per_address`), and a dedicated server's map vote
+(`network_map_vote.c`), in the lobby too, over the machines' streams as map
+sharing's: the host's choices (map and gametype, 8 at most), their votes,
+the time left and the winner (`_distributed_message_map_vote`, 94, to each
+client reliably every second and as it changes), and a client's choice
+(`_distributed_message_map_vote_choice`, 95), taken only from the machine's
+own stream, at most four a second, one counted per machine. A co-op
+game's flags also tell its clients whether the host is a dedicated server
+(`_network_game_cooperative_dedicated_bit`: its loading zones then ask for
+most of the living players).
+
+OpenCE network version 42 adds MCC package identity, admission and host-only
+sharing to the shared agreement. Join requests carry this version explicitly;
+settings carry a zero MCC identity for Xbox/CE. Checkpoint epochs, recovery,
+scripted poses and shared boat/console fixes require matching peers.
+
+Then version 43 changes what the machines simulate and send: on an MCC map a
+vector damage impulse follows the damage's direction (`mcc_damage.c`), and on
+every map a vehicle on its side (`vehicle_is_flipped`: its up below 0.2)
+throws its riders, as the retail game does, not only one upside down. Chat
+lines carry `_chat_line_host_bit`, and the chat settings the host's machine
+(`_chat_config_host_machine_bit`, `network_chat.c`), so every machine draws
+the host's name white; a co-op cutscene's sound event carries in `target` the
+milliseconds the host has played of it, so a machine that joins during it
+starts it there (`coop_sound_sync.c`). A host now waits for a machine's MCC
+conversion (message 106) out of that machine's allowance: holding a round's
+start beyond the ordinary wait spends it, time not holding earns it back at a
+third of the rate, up to the round's limit (`mcc_load_network.h`), so a
+machine that pulses without converting cannot hold every round's start. A
+version 42 build computes MCC impulses the other way, and its scripted poses'
+validation drops the message's other units with a bad pose.
+
+Version 43 also carries a rider standing on a vehicle: the deck part of a unit's
+state and the host's riding decision for the game, made at its start and
+kept until the map ends, a co-op flag of the game's settings
+(`_network_game_cooperative_vehicle_riding_bit`, bit 3;
+`port/linux/game/vehicle_riding.c`).
+It also carries a rider's cabin: its enclosure verdict while it stands as
+well as in the air. It ships with the rest of version 43, which no released
+build has.
+The deck part's verdict bits (1 open, 2 enclosed, 0 unknown) are sent in
+every window tick, riding included. Riding, they carry the standing cabin
+verdict (its grace counted by the sender: the host for its broadcast, a
+client for its own riders' predictions); in a protected jump,
+its raw sample; in a shallow jump, the air verdict as before. Bit 3 of the
+flags (the part stays 28 bytes) says that a verdict in the air is cabin
+evidence, a protected jump's sample or the host's word for it, rather than
+that legacy one. A client takes the host's verdict for the cabin of its own
+player and of every other rider, whatever its own samples say.
+
+The host takes a rider's word in its vehicle's frame and checks it there; a
+client places riders on its own copy of the deck. The host takes the words of
+the players riding in a second pass, after the vehicles of the tick have moved
+(the first takes those on foot), so a word naming a place on the deck is
+checked against the deck where it now is.
+For a round trip and a jitter after the host's copy or the client's changed
+between riding and not (a take-off or a landing the two disagree about), a
+word within `debug.riding_transition_leash` (0.25 world units, host only) of
+where the host's copy stands is taken as the place it names in the world
+rather than as a deck place: a position allowance during the disagreement,
+never a speed. A vehicle's netcode writes (the host's snaps, a client's corrections)
+carry its riders along but are recorded apart from its motion, in a
+correction each vehicle keeps, so they never count as the deck's speed. A
+vehicle a client follows (the host's word is its place, not its updates) is
+measured by the time elapsed since the rider's last tick, and a change of the
+vehicle's role (simulated or followed) takes no correction across it.
+None of this adds a byte: the cabin bit (bit 3 of the flags) is the only change to the deck part,
+which stays 28 bytes, and the version stays 43.
+
+Message 107 carries the host's riding rules: the map's choice (its boolean
+`vehicle_riding` global or startup call; none when the map makes none) and
+the host's latched `debug.riding_` values (damage speed, teleport step, moved
+alone, air grip, look carry, enclosure grace ticks; not the transition
+leash, which only the host uses). The host sends it reliably to every client
+at each map start, again when either changes, and to a late joiner at its
+ready. A client prefers the choice to the cooperative bit and takes the
+values over its own config (clamped as its own latch clamps them) until the
+next game; before the message it keeps its own. The values are the latched
+ones, so a config change on the host waits for the next map; a co-op host's
+revert or saved-game load reads the config again, and the new values are
+sent again then. It ships with
+the rest of version 43, which stays 43.
+
+Version 44 unifies MCC offers under Map Sharing and lets a receiver satisfy
+omitted base resources with its own validated local files. Message layouts
+are unchanged; the changed sharing agreement requires matching peers.
+
+Chat lines use UTF-8 in their existing 64-byte field starting with version 45.
+The host sets bit 3 in its chat settings when it accepts UTF-8. Until
+then a client sends ASCII. A host sends UTF-8 only to machines that
+offered it on joining. Others receive ASCII for the same channels.
+
+Version 46 adds two messages on reliable streams during pregame. Once
+a second the host sends `_distributed_message_lobby_status` (111) to
+machines that asked for it. It carries the host's clock sample, round
+trips in milliseconds indexed by machine (including NONE for unknown),
+and the co-op extra enemies setting for display. The client echoes the
+sample in `_distributed_message_lobby_reply` (112). The host accepts
+one reply to the current sample on the joined machine's connection.
+Clients discard stale readings after three seconds. Earlier versions
+can still play, without this exchange.
+
+Before joining a game in progress, a 46 client can ask the selected
+host for a page of up to eight players. Both the request
+(`_message_client_preview`, 126) and response (`_message_server_preview`,
+127) are 254-byte datagrams including their headers. The request carries
+the host's advertised nonce, a random challenge and the page's first row.
+The client checks the source, nonce, challenge and requested page before
+using the reply. Looking at a page takes no player slot.
+
+The host lists Red before Blue. The client pages each column separately,
+so the visible Blue players can span two replies. The client asks for
+missing pages first, then refreshes the oldest visible page. A change
+of host, total player count or Red count invalidates the cached rows.
+
+The server offers up to six choices. Every ballot starts with the
+original eight-slot status, including the short scenario names. For a
+ballot with Custom Edition or MCC maps, the host appends six 128-byte
+level names only for machines that requested version 46 lobby data.
+The paths let the menu find the right local thumbnail when maps share
+a scenario name. Older clients still receive only the original status.
+
+A version 46 client can vote on all seven or eight choices from an older
+server. It sends back the original choice index. These ballots carry
+only short scenario names.
+
+Shield Look uses an optional reliable host policy (distributed message 113).
+The host sends it on ready and on change. Its value is 0 for Classic only
+or 1 to allow each player's choice. A client starts with 0 and keeps it
+with a host that sends no policy. Earlier builds discard the unknown
+message. Message 91 still controls glow and overshield independently.
+Co-op uses each player's settings. No arc, shader or simulation state
+crosses the connection.
+
+The kill feed (`display.kill_feed`) has an optional host policy too
+(distributed message 114, `network.kill_feed`), sent as Shield Look's is: 1
+lets each player's own setting decide, 0 turns the feed off for everyone. A
+client starts with 1, so with a host that sends none it goes by its own
+setting. Earlier builds discard the message; they have no kill feed to turn
+off. The network version stays 46.
+
+A player killed by a biped that is no player's (an AI enemy) is told to the
+clients as one killed by an empty vehicle is: a bit of the dead player's state
+(4, a living player's shield bit) and one of the killing blow's flags (3).
+Only the extra line for bystanders uses this hint. The victim keeps the
+ordinary death message. Earlier builds ignore both bits, and older hosts
+leave them clear. The network version stays 46.
+
+For a vehicle pushed by its own looping effect, the host marks bit 4 of
+`kill_flags` on the damage aftermath event. Earlier clients read those flags
+only on killing blows. Earlier hosts clear the flags on aftermath events.
+Until a client receives a marked push it replays the host's pushes without
+predicting them. The network version stays 46.
 
 `port/linux/network_format.txt` records the wire format of the current
 version (`tools/network_format.py`): `test_linux_port.py` fails when the
@@ -249,7 +636,17 @@ rider ejection are put back to the host's, and what it draws of the world
 to what everyone's draws (no wireframe, debug drawing mode, environment
 left out, fog, grass or water off), as set before joining too
 (`cheats_network_client_enforce`); its camera stays the player's own
-(no flying or following camera). The host keeps its own.
+(no flying or following camera). The host keeps its own. What the map's
+scripts set of the cheats, autoaim, magnetism and rider ejection (as
+Extinction's turn rider ejection off each tick) is the host's rules, as its
+scripts set the same: a client keeps it until the next map
+(`cheats_network_client_scripts_ran`). A map downloaded from its host may
+set rider ejection too, so that a client keeps its riders in a flipped
+vehicle as the host does (Extinction's and Hugeass's set it). What any
+map's scripts leave of rider ejection, the host's too, is put back once the
+map is gone (`hs_dispose_from_old_map`): a host that kept Extinction's off
+into the maps after it kept its riders in flipped vehicles that its clients
+threw themselves out of, again each round trip.
 
 The host also finds a client whose game runs faster than time (a speed
 hack, which speeds up the machine's own clock, so that nothing on it can
@@ -290,36 +687,56 @@ added to `bans.txt` beside `debug.txt` (a line each, as in `cheaters.txt`,
 with `ip=` and `hwid=`): the host refuses a machine joining whose address or
 hardware id is in it (a line taken out unbans). Both are as the player's
 machine tells them: anyone with administrator or root access can change
-them, and players behind one address share it. The console's `kick <player
+them, and players behind one address share it. An internet play peer the
+tunnel reaches over IPv6 is known by its /64, the network its router hands
+out, in which it picks its addresses at will: `ip=2001:db8:1:2::/64`
+(`p2p_peer_endpoint_text`, as RFC 5952 writes it; a line's IPv6 address or
+/64 matches however it is written, `2001:DB8:1:2:0::/64` or an address in it), and for the votes a stand-in address in
+240.0.0.0/4 made from it (`p2p_peer_endpoint_address`). The console's `kick <player
 name>` drops a player as `ban` does (every machine told), but adds no line
-and keeps no address out: the player may join again at once.
+and keeps no address out: the player may join again at once. Besides
+`bans.txt`, the host keeps out a machine dropped for cheating or banned for
+ever while it runs, by its address as it joined (an internet play peer's
+stand-in), its real address and its hardware id, any of them; a dedicated
+server's ban for a while (`ban <player> 30m`) is left to its `bans.txt`
+line, whose `until=` ends it, and its `unban` lets the machine in again by
+the line's address or hardware id (`network_game_server_port_forget_kicked_address`).
 
-The players' votes to kick a player (`network_votekick.c`): a client sends
-`_distributed_message_votekick` (the player's absolute index) reliably, and
-the host takes it only from the client's stream. The host alone counts:
+The players' votes to kick a player and to end the game
+(`network_votekick.c`): a client sends `_distributed_message_votekick` (the
+vote's kind, the player's absolute index for a kick, and yes or no)
+reliably, and the host takes it only from the client's stream. The host
+alone counts:
 one vote per real address (an internet play peer's endpoint, not its
 stand-in), and votes again deduplicated by hardware id, which only ever
 removes votes (the players who may vote are counted by address alone, so a
-copied hardware id cannot lower the votes needed). A vote needs more than
-half of the players who may vote, the target counted, and at least two;
+copied hardware id cannot lower the votes needed). A vote needs yes votes
+scaled with the players who may vote, the target counted (more than half
+up to 8, then 40% and at least 5 up to 32, then 30% and at least 13), or a
+fixed percentage of them (`network.votekick_threshold` `static`,
+`network.votekick_percent`), at least two, and more yes than no; one the no votes have made lost ends at
+once;
 starting one needs `network.votekick_minutes` played on this host in its
 own ticks, voting two minutes; one vote runs at a time, and a failed vote
 cools its starter down and protects its target. A vote that passes kicks as
 the `kick` command does, and the host refuses the address and hardware id
 for `network.votekick_ban_minutes`. The host sends each client
 `_distributed_message_votekick_status` every second while a vote runs (and
-as it changes), for the scoreboard, whose right click frees the mouse to
-pick a player; the host's own scoreboard adds Kick and Ban. Builds without
-votes drop both kinds as unknown, so the network version is unchanged.
+as it changes: its kind, yes, no and needed), for the vote's box at the
+left of the HUD (F1 votes yes, F2 no) and the scoreboard, whose right click
+frees the mouse to pick a player; the host's own scoreboard adds Kick and
+Ban. A vote to end the game ("!endgame" in the chat, `network.vote_end_game`)
+counts as a kick's with no target, from 30 seconds played and not in a
+game's first minute, and ends the game as `sv_end_game` does.
 
 The text chat (`network_chat.c`): a client sends its player's line to the
 host (`_distributed_message_chat_up`, reliably), which takes it only from
 the client's own stream and from one of that machine's players, at most 5
 lines at once and one each 1.5 seconds after (more are dropped; a machine
 gone from the game has its count let go, so one new to its slot starts
-afresh), its text cut to 63 characters of printable ASCII but `|` (which
-the game's text drawing takes for the start of a code; it becomes `?`, on
-the host and again on each client). The host alone sends the line on
+afresh), its text checked as UTF-8 and cut to at most 63 bytes at a character
+boundary. Invalid bytes, controls and `|` (which starts a text drawing code)
+become `?`, on the host and again on each client. The host alone sends the line on
 (`_distributed_message_chat_down`, reliably, with the sender's absolute
 index and its channel, the line's flags): to every client, a team's line
 only to the machines with a player of the sender's team (to every one in a
@@ -332,6 +749,12 @@ the host's lines, its own too, so every machine shows them in one order,
 and takes them (and the chat settings below) only over the host's
 connection's stream: a datagram from the host's address could be anyone's.
 Each local player's view shows the lines that player hears.
+A person on the machine running the game has their name drawn white, on
+that machine and on each client. The host marks the line (the next flag
+after the notice). Other names keep their team's colors, and the words
+stay pale blue. The line is still 68 bytes. A client whose host does not
+mark the line still draws white for a person on the machine the chat
+settings name, or on the first machine.
 The host's own `/mute <player> [minutes]` and `/unmute <player>` are
 commands, not lines: it keeps a mute by the player's name (in ASCII,
 matched in either case, as the host keeps names apart) and its minutes by
@@ -346,17 +769,16 @@ machine's voice either (`network_voice.c`'s `voice_host_relay`, by the
 names of the network game's players, which the lobby has too). A
 machine's own scoreboard mute stays its own: it plays none of that
 machine's voice and shows none of its players' lines, and tells no one.
-The host's chat settings (`network.text_chat`: on, links allowed, or off;
-always off while its game is listed in the server browser,
-`p2p_hosting_listed`) go to every client in
-`_distributed_message_chat_config` (one byte of flags), reliably, as they
-change and every 3 seconds. A client without them (from a host without the
-chat, or before they come) has the chat off, and so does a client in a
-public game it joined from the server browser, whatever its host sends (a
-changed host could turn the chat on): while the tunnel reaches the host of
-the listing it joined (`p2p_join_listing`, `p2p_joined_listed_host`; any
-other invite joined since forgets it), it takes no chat line or notice and
-sends none. A client refuses a line the
+The host's chat settings (`network.text_chat`: on, links allowed, or off),
+in every game, listed in the server browser or not, go to every client in
+`_distributed_message_chat_config` (one byte of flags), reliably, after the
+joining client's initial object snapshot, whenever the settings change, and
+every 3 seconds. Until the settings arrive, the client blocks outgoing chat
+and shows "Waiting for host chat settings" if a player tries to chat.
+(Older builds keep the chat
+off in a public game a player hosts, whatever its host sends: they take no
+line from that host and send none, so their players there have no chat;
+the messages are unchanged, and the network version with them.) A client refuses a line the
 settings refuse before sending it, and the host refuses it again whatever
 the client knew, telling its machine why: a changed build gets no further.
 Links are found in the line's text (`chat_text_has_link`): a scheme, `www.`,
@@ -367,6 +789,30 @@ a word as well (`me`, `to`, `is`) counts only with a path, a port or another
 domain after it (`chat_link_domain`).
 Builds without the chat drop the three kinds as unknown, so the network
 version is unchanged.
+
+Between rounds the chat goes on (`chat_in_lobby`, `chat_at_carnage_report`).
+The carnage report is still the round's: its players and the kinds above
+serve it, and its lines are drawn over the report (`network_chat_draw_screen`,
+from `render.c`) instead of the HUD. The lobby has no round's players, no
+epochs and no game time: the general path drops every distributed message
+there, so its chat has three kinds of its own, dispatched before that check
+as the map vote's are: `_distributed_message_lobby_chat_up` (108),
+`_down` (109) and `_config` (110), each one entry, sent reliably over the
+sender's connection with a header of no tick or checkpoint (as
+`network_map_vote.c` sends). A line names its sender by their place in the
+network game's list (`struct network_game`'s `players`, the lobby's list),
+which the host checks is one of the sending machine's players, and the host
+sends it on by the same rules as a round's, with the list's teams (a
+vehicle's line reaches the sender's machine alone). The checks of a round's
+line apply (stream, rate, text, OP, mute, settings, word filter); a
+dedicated server's `!switch` gets a notice instead (teams change in a
+round). The host sends its settings to every client in the lobby every 3
+seconds and to a machine as it comes; until they arrive a client refuses
+its own line with "Waiting for host chat settings", so a client never sends
+a line up to a host without the lobby's chat. Builds without the three kinds
+drop them as unknown (they come after every other kind, above
+`NUMBER_OF_DISTRIBUTED_MESSAGES` of those builds): their players neither see
+nor send lines in the lobby, so the network version is unchanged.
 
 Voice chat (`network_voice.c`, the sound in `port/linux/src/voice_audio.c`)
 travels as distributed messages too, but in the lobby as well as in a game:
@@ -396,7 +842,7 @@ The host's AIM ASSIST option in Player Options defaults to ALLOWED.
 BLOCK M+KB overrides optional mouse magnetism on every machine, including
 the host. Aiming with the controller or touch retains its existing behavior;
 the player's saved preference and the bullets' autoaim are unchanged.
-`network_aim_assist.c` sends the policy reliably on client ready and on
+`network_host_policy.c` sends the policy reliably on client ready and on
 change. Clients take it only from the host and default to blocked until it
 arrives. This adds distributed message 90; network version 32 requires
 matching builds so an older client cannot silently ignore the rule.
@@ -429,7 +875,8 @@ do (in free for all, a team of its own).
 
 The game is closed to joins while its machines load and after it ends.
 A machine must join within 10 seconds of connecting; in a game, the host
-drops a machine it has heard nothing from for 15 seconds, and one that
+drops a machine it has heard nothing from for 15 seconds
+(`network.client_timeout_seconds`), and one that
 joined the game in progress and has not loaded in two minutes.
 
 Until it has loaded, the machine hears none of the game's messages (which a
@@ -437,12 +884,61 @@ machine in the pregame refuses, and which the others no longer need), only
 a pregame keep-alive every five seconds from the host
 (`network_server_manager.c`, `network_server_message_handler.c`).
 
+## Dedicated servers
+
+A dedicated server (`opence --server`: `docs/dedicated_server.md`) is a host
+as any other, with these differences, all on the host's side:
+
+- **No player of its own.** The host machine is in the game as machine 0
+  but has no player, so its lobby counts the joined machines' players only
+  (`network_server_manager.c`'s `server_ok_to_countdown`, which asks
+  `server_director_ok_to_countdown` for `server.min_players` and
+  `server.team_start`), and a game with one team's players may start (the
+  next players to join balance the teams). The host waits for no player of
+  its own to precache, and a client's player that quits the game does not
+  end the host's (`network_client_manager.c`: only a local player's quit
+  leaves).
+- **No ticks of its own player.** The host's own action queue may hold no
+  action (`player_queues_new.c`), as a game with no local player has none.
+- **The director.** `port/linux/game/server_director.c` drives the lobby as
+  a player at the pregame screen would: it sets the map and gametype of the
+  rotation's entry, starts the countdown once the server's own rule allows
+  it (`network_game_server_port_ok_to_countdown`, the rule the server checks
+  each tick, then `network_game_server_port_countdown_begin`), and after the postgame
+  goes back to the lobby with the next entry. The clients see a lobby, a
+  game and a postgame as with any host.
+- **Shutdown.** On SIGTERM, a game in progress goes to its postgame, and
+  the host tells every machine it goes (`network_game_server_graceful_shutdown`)
+  before it exits, so that the clients show the scores rather than a lost
+  connection.
+- **The flags.** Since version 39 a dedicated server's LAN advertisement
+  carries `HALO_PORT_ADVERTISED_DEDICATED_FLAG` and its internet listing the
+  dedicated flag (32); a listing published to the master servers is the
+  same signed listing (`docs/master_protocol.md`), and the master's probe
+  is answered on the tunnel's socket (`p2p.c`, `server_master_probe`).
+- **The timeout.** `network.client_timeout_seconds` (15 seconds by
+  default) sets how long a host waits for a silent machine, and two more
+  waits with it: how long a stream's writes may stall before its connection
+  is dropped (`network_connection.c`), on every machine, clients too; and
+  how long a host in a game rides out its network going (an address
+  renewed, a wifi drop: `network_game_server_network_lost`). So it is not
+  the host's alone, and not a dedicated server's only: each machine reads
+  its own setting, and nothing on the wire changes (the machines need not
+  agree on it).
+
 ## Map sharing
 
 A client may join a game on a Custom Edition map it does not have
 (`port/linux/game/map_share.c`, `map_share_files.c`). A game's level name is
-the map's own (`custom_maps\hugeass`), which every screen and the server
-browser show, and the game record's map version is the first 32 bits of the
+the map's own (`custom_maps\hugeass`). The folder under `custom_maps` is
+local to each machine. The lobby, Community Maps and map sharing check
+the part after `custom_maps\` as one file name. Apostrophes and other
+printable punctuation in a valid file name are allowed. Older clients
+may refuse these names even when they have the map installed.
+A client checks its loose copy, grouped copies
+and installed copy for the host's version before downloading. Downloads
+stay at the root, with a hash suffix if a grouped copy has that name.
+The game record's map version is the first 32 bits of the
 map's hash (`map_share_hash_version`), which says which version of the map it
 is: a client plays its file of that name and version, so two versions never
 meet. A file's hash is BLAKE2b's (32 bytes) of a label, its size and the
@@ -464,10 +960,19 @@ its name alone beside it, has its name given back as the map lists find it.
   downloading starts the others without it: the machine's players are held
   out of the game, and so is any player it asks for meanwhile (a machine
   whose download began in the lobby does not know the game has started),
-  and the machine joins the game in progress once the map is there. A
+  and the machine joins the game in progress once the map is there. Not
+  told to load, it is neither waited for nor timed out while the others
+  load, even if the map is there before they have loaded. A
   client told to start before its download is done (by a host of an earlier
   build) puts the start off until the map is there, rather than loading a
   map it does not have yet (the damaged disc error, which stops the game).
+- **Custom Edition resources.** A joiner with MCC's Custom Edition resources
+  omits them from the request. For a Custom Edition level, hosts and
+  seeding peers can supply the required `bitmaps.map`, `sounds.map` and
+  `loc.map` from MCC's `halo1/maps/custom_edition` folder. The catalog
+  identifies these files by kind. The desktop builds check the open file
+  before hashing and sending it. MCC package offers still exclude base
+  resources and copies of them.
 - **The offer.** A host that shares maps (`network.map_share`) hashes the
   map, and the resource maps the map needs (its tag index says which: a tag
   whose entry's word at 0x18 is set is held whole by bitmaps.map for a
@@ -484,12 +989,26 @@ its name alone beside it, has its name given back as the map lists find it.
   at an address of the host's kind (a private network's if the host's is,
   loopback only if the host's is; never 0.0.0.0, multicast or internet
   play's), so that a host cannot send its players anywhere.
+- **Choosing a source.** The online Community Maps prompt waits for a
+  validated host offer. It matches the map's file name, byte count and
+  complete sharing hash against the signed catalogue. The client sends
+  progress while the player chooses or the browser downloads. It checks
+  the downloaded file against the signed digest, the host's full piece
+  hash and the Custom Edition header before installation. Only then does
+  it remove the map from the pending transfer. Resource maps remain in
+  the offer. A failed repository download leaves the host choice open.
+  Changing levels, disconnecting or cancelling closes the pending request.
 - **The swarm.** The client connects to the host and up to eight of the
   others on port 5153 (of two downloading, the one of the lower machine
   connects). Each end says which files it has, whole or by piece, and tells
   the other of each piece it gets; the client asks for the rarest pieces
-  first (from a random place, so that clients ask for different pieces), two
-  at a time from each connection, sixteen in all, and the last few again of
+  first (from a random place, so that clients ask for different pieces),
+  eight at a time of the host (as many as every version sends at once: it
+  refuses more, so this needs no network version; two at a time held a
+  download from it to about 15 MB/s, a piece coming a round trip, about two
+  frames, after it is asked for), two of another player (who sends 10 MB/s
+  at most, so that a slow one holds few of the last pieces), thirty-two in
+  all, and the last few again of
   whoever is quicker. The pieces' hashes come from the host (from the
   others it named after ten seconds without them, and from the connections
   other machines made after thirty), all of them within a minute, checked
@@ -500,8 +1019,16 @@ its name alone beside it, has its name given back as the map lists find it.
   download's pieces) no faster than `network.map_share_upload` (the host,
   1024 KB/s) or `network.map_seed_upload` (a player, 256 KB/s), round all
   its connections a 16 KiB block at a time, so that the game's own traffic
-  keeps the rest of the upload; `network.map_seed = false` sends none. A
-  player that has downloaded the map sends it on at once.
+  keeps the rest of the upload; `network.map_seed = false` sends none. When
+  both peers have `network.map_share_compress` enabled, each sends an additive
+  `_frame_capabilities` (`10`) frame advertising the `zlib` codec right after
+  `_frame_hello` on `MHS1` v1 connections; senders compress at most one `256 KiB`
+  piece per frame with `zlib -3` and stream it in `16 KiB` slices via
+  `_frame_block_compressed` (`11`), falling back cleanly to raw `_frame_block`
+  for incompressible pieces or unpatched V1 peers (which silently ignore unknown
+  frame types). Compressed pieces are strictly bounded on inflate before the
+  existing BLAKE2b-256 piece check. A player that has downloaded the map sends it
+  on at once.
 - **Connections.** A machine takes up to 24 connections, of which 15 others
   made (the rest are kept for its own download's), four from one address,
   eight at once that have not said hello (the oldest makes way); a
@@ -537,6 +1064,176 @@ its name alone beside it, has its name given back as the map lists find it.
   A download that brings nothing for a minute, or a host that does not
   answer in 30 seconds, leaves the game, saying why.
 - The download's progress is drawn at the top of the screen.
+
+## MCC package sharing
+
+MCC supports host-only delivery for eligible local and Workshop packages.
+It uses MCC-owned messages **103** (request) and **104** (response),
+separate from CE sharing 83-86. Every map family uses network version **44** for automatic sharing and local base dependencies.
+The shared settings record includes two 32-byte MCC digests, zero for Xbox/CE:
+the gameplay/resource identity and the required-JSON identity. The distributed
+header is 12 bytes, including its checkpoint epoch.
+
+- **Permission and admission.** The existing `network.map_share` setting
+  enables both CE and MCC sharing. MCC offers only the current validated
+  package automatically; no manual approval list is required. Loose maps and
+  `_shared` are not packages to offer. An existing `mcc_share.txt` may supply
+  optional maker attribution but cannot enable or block sharing. The client requires `network.map_download`
+  (existing default on) and explicit acceptance of the size/maker prompt.
+  Before acceptance it receives only an offer; it creates no stage and requests
+  no file chunks. If either setting is off, the download action is absent.
+  Valid Workshop IDs offer a Workshop page; other content requires manual
+  installation. A Workshop page alone does not install anything in a browser.
+  Manual-install and failed-download guidance leaves the unjoinable session
+  before displaying at the main menu. Only its copied text and Workshop origin
+  survive that deliberate disconnect; it holds no host slot or transfer alive.
+  Dismissal, another session or leaving the menu clears it. Live download
+  consent still requires the current host's exact content identity.
+- **The game's start.** A machine fetching the package from the host (its
+  download prompt, then the transfer) does not hold the game's start, as a
+  Custom Edition map's downloader does not: the host leaves it and its players
+  out of the start (`network_game_server_hold_map_fetcher_players`) and it
+  joins the game in progress once it has the package. With the gametype's auto
+  team balance on, the players who start are evened as the lobby's are, so
+  that the held, most of one team, do not leave it almost empty; the held join
+  the smaller team when they come. A machine still checking its own copy does
+  hold the start, until its admission ends: told to load before then, it could
+  not.
+- **Messages and bounds.** `MANIFEST` responses carry up to 16 file entries per
+  page. The full offer has at most 168 entries, each with kind, a 128-byte path
+  buffer, size and SHA-256. Exactly one map is required. `CHUNK` requests up to
+  3072 bytes; the client window is 16 and the host supports four transfers.
+  When both peers have `network.map_share_compress` enabled, the joiner sends an
+  additive `CAPS` request (`MCC_SHARE_OP_CAPS = 5`, advertising the `zlib` codec)
+  after receiving the complete manifest and switches to `CHUNK_Z`
+  (`MCC_SHARE_OP_CHUNK_Z = 6`) for `64 KiB` sequential `zlib -3` blocks streamed
+  inside existing `<= 3072`-byte response frames (`4` blocks in flight).
+  Incompressible blocks fall back to uncompressed fragments with zero expansion,
+  and older hosts that ignore `CAPS` fall back automatically to uncompressed
+  `CHUNK` requests after 500 ms (leaving `HALO_PORT_NETWORK_VERSION` at 44 for
+  additive compatibility on `testing`). Inflated blocks are bounded strictly to
+  the exact expected uncompressed length before SHA-256 verification.
+  Reserved fields, counts, lengths, session IDs, offsets and sender roles are
+  checked. Only the sender's established reliable stream is accepted; datagrams
+  and responses from other peers cannot supply content. Backpressure retries
+  preserve pending responses, and manifest/data traffic consumes the shared
+  `network.map_share_upload` allowance.
+- **Selected files.** `mcc_share_package_build` uses the validated resource
+  selection cached by `mcc_validation_resources`; it does not scan arbitrary
+  siblings. Only used package `bitmaps.map`/`sounds.map` are eligible, including
+  their resolved Workshop fallback paths. Root/shared base resources and
+  package copies matching an installed base are omitted. Joiners must provide
+  matching local dependencies; the complete gameplay fingerprint still covers
+  their contents, and missing or mismatched resources prevent admission. Recognized
+  package/campaign/mission JSON and referenced supported PNG previews travel
+  with the map; `credits.txt`, `readme.txt`, `license.txt` and a valid bounded
+  Workshop sidecar preserve attribution. `ModInfo.json` is parsed metadata,
+  not an unchecked credit file. Map-only local packages are supported.
+- **Metadata and size checks.** JSON is limited to 256 KiB per file; PNG to
+  8 MiB and 2048 by 2048 pixels, using the existing supported decoder subset.
+  The metadata planner allows at most 160 entries and 24 MiB; the staging
+  envelope independently caps metadata at 32 MiB, each map/resource at 768 MiB
+  and the whole offer at 1 GiB. Credit text is capped at 64 KiB. The client
+  checks free space for the offer plus 64 MiB before writing. Nested paths are
+  allowed only for recognized JSON/PNG; devices, traversal, duplicate names
+  and file/directory collisions are refused. Required JSON is reparsed and
+  hashed separately from gameplay. Unreferenced files fail validation; invalid
+  optional PNGs are discarded before publication, retaining placeholder art.
+- **Staging and identity.** Files are exclusively created in an owned
+  `mcc_staging/dl_<digest>` directory and checked in order. With `paths.mcc_maps`
+  set, desktop clients check free space and stage in the selected library
+  (`.mcc_staging/dl_<digest>`) so publication stays on one filesystem.
+  Windows and Linux hold an exclusive lock beside each staging directory
+  through publication or cleanup. Another downloader can reclaim interrupted
+  files once the process exits. The empty lock file stays in place.
+  The staged gameplay and required-metadata identities must match the
+  advertised values. Native builds atomically move the complete directory
+  to `mcc_maps/dl_<digest>` without replacing an existing destination.
+  The client rechecks the installed snapshot before sending `DONE` and
+  resuming the join. Cleanup is limited to owned staging entries.
+  Native path checks refuse symlinks/reparse points and special files. These
+  checks address untrusted remote paths, not concurrent filesystem replacement
+  by another process with the same local user's authority.
+- **Lifecycle.** The offer expires after two minutes; a waiting client sends
+  bounded heartbeats. Initial unanswered requests time out after 30 seconds,
+  stalled downloads after 60 seconds. Leaving, map/identity changes, disabling
+  downloads and host preparation revision changes invalidate stale transfers
+  and consent. Requests remain bound to the host's current package. Required
+  campaign JSON is delivered upfront; subsequent mission maps/resources are
+  obtained before their own admission, under the same host-only policy.
+  A validated successful `DONE` releases its transfer slot and grants at most
+  15 seconds for the client's following player-add request. That admission
+  grace protects against the host's older playerless-machine deadline, but
+  does not report content as still missing or hold players out of the game.
+  Player admission, peer/session removal, map/identity changes, host opt-out
+  or expiry clears it. Cancelled, expired, premature or replayed `DONE`
+  messages cannot grant or renew the grace period.
+
+Installed packages use a separate bounded validation hold, even when both
+sharing preferences are off. Reliable MCC message **105** binds a client
+generation to the exact advertised map name/origin, checksum, gameplay digest
+and metadata digest. The host acknowledges before the client begins its
+asynchronous file checks. Five-second heartbeats keep a twenty-second liveness
+window, but never extend the absolute two-minute validation deadline. Expired
+or completed holds cannot be restarted by replaying `BEGIN` on the same
+connection and host revision. `READY` grants only the existing fifteen-second
+player-add grace; it does not prove that an untrusted client checked its files.
+Actual map loading still fingerprints content independently.
+
+Local validation enumerates distinct usable files only for resource types the
+map references. An explicit package override stays authoritative; an unreadable
+or invalid override reports its file error instead of trying base alternatives.
+Each distinct combination still requires the full gameplay SHA-256. An unchanged
+failed exact path is not hashed again after discovery rescans; changed files or
+required metadata permit a fresh check. These are local work and diagnostic
+changes, with no change to message layouts, fingerprint framing or version 44.
+
+After admission, synchronous MCC conversion has a separate bounded progress
+contract in `mcc_load_network.c` and `mcc_load_network_game.c`. Reliable message
+**106** carries the exact admitted name/origin, checksum and both digests,
+the game round, and an increasing work sequence (204 bytes after the unchanged
+12-byte distributed header). Both sending and accepted state advancement are
+limited to once per five seconds. A host waits for a progressing joined peer
+for at most thirty seconds without new progress and at most four minutes from
+the original round binding. Replays cannot restart either expired hold. The
+client also has the four-minute absolute bound; its existing 75-second
+pre-start transport-silence timeout remains unchanged. Progress never marks a
+machine loaded, bypasses file identity checks or reuses the missing-map state.
+
+The server's ordinary distributed-data gate requires an already loaded player,
+so minimal MCC-only routes in `network_server_message_handler.c` admit messages
+105/106 from joined reliable connections before that gate. Their MCC handlers
+still check joined-peer state, exact framing, identity and sender roles; datagrams
+cannot establish these holds. The small start, timeout and loaded-ack hooks in
+the server/client managers connect the MCC state to the existing lifecycle.
+Terminal loaded acknowledgement retires the peer, all-loaded clears the host
+binding, and the client's first game update clears its binding. Disconnect,
+peer departure, changed identity/revision and round changes invalidate stale
+state. Xbox/CE retain their established loading and timeout paths.
+
+`mcc_loading` feeds this contract independently of its visual feedback: null
+renderers and disabled loading presentation still begin/end the network work
+lifecycle. Conversion pulses only write bounded reliable transport messages.
+They never idle or dispatch the network, advance simulation, run widgets or
+invoke normal frame callbacks while tags are incomplete.
+
+Downloaded-file verification stays within its existing transfer. Manifest
+heartbeats keep the connection responsive while the bounded checker runs,
+without resetting the eighty-second last-data-progress bound. Publication
+promotes SHA, CRC and selected-resource facts only after the complete file
+snapshot remains unchanged. Local installed identity is established before
+successful `DONE`, avoiding a second full-content pass. Cancellation joins the
+owned checker and closes its readers before any stage cleanup. A package
+already published survives a subsequent admission failure.
+
+Implementation lives in `mcc_share.c`, `mcc_share_package.c`,
+`mcc_share_session.c`, `mcc_share_stage.c` and the MCC metadata helpers.
+Managed-copy receipts and the removal UI preserve separate ownership of
+downloaded snapshots.
+Browser publication uses an owned OPFS journal and commit record instead of a
+directory rename; see [browser storage](../../docs/reading/browser_imports.md).
+Browser gameplay, downloads and persistence have their own Milestone 14
+validation gates; native results do not establish browser compatibility.
 
 ## Stages
 
@@ -610,7 +1307,10 @@ its name alone beside it, has its name given back as the map lists find it.
      players' ammunition and grenade counts from the host only once a
      round trip has passed since it last fired, reloaded or threw (what
      the host says before then is from before). How old what a unit
-     carries is travels in 16 bits.
+     carries is travels in 16 bits. A client keeps an inventory whose
+     unit or weapons have not come yet (the stream can trail the datagram)
+     and applies it in full once they have, the newest of a unit's winning;
+     one is dropped `EMPTY_INVENTORY_TICKS` after the newest came.
    - Players take the units the host spawns them with, seats are the
      host's (a client's own player's once it has ridden otherwise for
      longer than a round trip), and the CTF flags and oddballs are the same
@@ -629,13 +1329,12 @@ its name alone beside it, has its name given back as the map lists find it.
    rest is on the ground, so it lies limp again where it stops instead of
    keeping the pose of its fall in the air. A client puts its copies there, and the difference is
    drawn fading over a few ticks (`render_interpolation.c`) instead of a
-   jump. A vehicle no player drives is carried between those updates along
-   the positions the host sent, a recording's lifepod as well as a Pelican.
-   Its physics velocity swings about that path, so the carry steps from
-   one of those positions to the next, and a jump further than a step of
-   the path is left where the host put it. The host's word that it is at
-   rest stops that step, and the step is kept only for the last gap
-   between positions, so a late word does not drive it on. A client drives its own player's vehicle and sends where it is,
+   jump. A vehicle no player drives, a recording's lifepod as well as a
+   Pelican, moves toward each new position the host sends at its path's
+   speed (the last two positions' difference over the host's ticks between
+   them), and goes on along the path for a few ticks if the next is late,
+   coming back to the newest if none comes. A
+   jump further than a step of the path is left where the host put it. A client drives its own player's vehicle and sends where it is,
    which the host takes within a tolerance, as it does its own player's
    unit, and no further from an anchor (one it took, a newer once a
    second) than the vehicle moves in the client's ticks since, those no
@@ -644,7 +1343,9 @@ its name alone beside it, has its name given back as the map lists find it.
    seconds beyond the velocity it took of the client, whichever is more,
    no more than 3 world units a tick, and a tenth more a tick, with the
    blend distance; its velocity no faster, without the tenth, so that the
-   client's word does not raise it, so a vehicle falls no faster than
+   client's word does not raise it. During a boost the host also allows
+   the speed its own copy reached under the vehicle's own push. A vehicle
+   falls no faster than
    that and a tick's gravity: a long fall's last moves are the host's; a
    teleporter falls back to the tolerance); a vehicle that does not fly,
    float or stay (not a Banshee, a boat or a turret), in the air, no
@@ -717,6 +1418,15 @@ its name alone beside it, has its name given back as the map lists find it.
      client's projectiles deal nothing (the report does), but once that
      client has left the game they deal what they hit, as its own do (a
      hit the client reported just before it left may so be dealt twice).
+   - A vehicle's boost can turn it as well as push it. A turn applied a
+     round trip late can tip it over. The driver's client predicts the push
+     from the vehicle's own looping effect. Each marked push from the host
+     cancels one pending prediction for that vehicle, driver and damage tag.
+     Predictions expire after two seconds. Other damage using the same tag
+     still plays. The host alone decides harm and how fast the vehicle may
+     go. A snapshot cannot recreate the attached boost, so the client keeps
+     it when discarding predicted effects. Effects that create objects are
+     still discarded.
    - The host sends its clients the damage it dealt to units, and a client
      replays what it does besides the harm (which the units' states
      bring): the player's screen flash and shake, the unit's flinch, pain
@@ -877,7 +1587,9 @@ each says a line with a link (a client's sent past its own check, for the
 host to refuse), the host turns the text chat off (and on again) as each
 says one more, the host mutes the last player for everyone (as its
 scoreboard does) around a line each, and the last player's machine mutes
-the host's for itself (as a client's scoreboard does) before another,
+the host's for itself (as a client's scoreboard does) before another; then
+each says a line at the carnage report and another two seconds into the
+lobby after it, all of
 which every machine's `debug.txt` records as
 it shows them (the notices as `chat notice:`), and `debug.network_test_score`
 shortens the game, to test the next (`host:<map>:<variant>,<variant>...`
@@ -923,14 +1635,14 @@ started with, `DISPLAY` or `WAYLAND_DISPLAY`, or `--display`'s: a virtual
 one, Xvfb, rather than a desktop), and compares the two machines' logs:
 
 ```sh
-python tools/net_compare.py --a build/linux/halo --b <other checkout>/build/linux/halo \
+python tools/net_compare.py --a build/linux/opence --b <other checkout>/build/linux/opence \
     --data <folder holding maps/> --maps bloodgulch,beavercreek,hangemhigh --swap
 ```
 
 It needs the retail maps, so it runs on a developer's machine or a
 self-hosted runner, not in the public CI; run it before merging a change to
 a build's compiler, maths or the simulation itself. A build
-is its executable: a build's (`build/linux/halo`) or a release's. Each copy
+is its executable: a build's (`build/linux/opence`) or a release's. Each copy
 gets its own folder (an executable, `config.toml` written in the copy's
 folder, a data root linking the maps, and saves) in `build/net_compare/`,
 removed when every game passes. It prints PASS, FAIL (with the first

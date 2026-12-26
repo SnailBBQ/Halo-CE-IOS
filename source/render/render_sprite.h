@@ -19,6 +19,7 @@ enum build_sprites_flags
 {
 	_build_sprites_screen_space_bit = 0,
 	_build_sprites_first_person_bit,
+	_build_sprites_world_depth_bit, /* port: keep the weapon projection but test against the scene */
 	NUMBER_OF_BUILD_SPRITES_FLAGS,
 };
 
@@ -88,6 +89,21 @@ void build_sprites_begin(
 	struct shader_effect_definition const *shader,
 	unsigned long flags);
 void build_sprite(
+	struct build_sprite_data *data,
+	short mode,
+	short sequence_index,
+	short sprite_index,
+	real_point3d const *untransformed_origin,
+	real_vector3d const *untransformed_direction,
+	real rotation,
+	real scale,
+	real_argb_color const *color,
+	real fade,
+	unsigned long flags);
+/* port: a renderer-owned bitmap group has no tag index */
+struct bitmap_group;
+void build_sprite_from_bitmap_group(
+	struct bitmap_group *bitmap_group,
 	struct build_sprite_data *data,
 	short mode,
 	short sequence_index,

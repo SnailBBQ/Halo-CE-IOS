@@ -49,5 +49,11 @@ int32_t halo_net_select(uint32_t read, uint32_t read_count, uint32_t write, uint
                         uint32_t error, uint32_t error_count, int32_t seconds, int32_t microseconds, int32_t infinite);
 uint32_t halo_net_local_ipv4(void);
 uint32_t halo_net_resolve_ipv4(uint32_t host);
+/* OpenCE's IPv6 internet tunnel uses raw 16-byte addresses and network-order ports. */
+int32_t halo_net_socket_udp6(uint32_t address, uint16_t port, uint32_t bound_port);
+int32_t halo_net_socket_sendto6(int32_t socket, uint32_t buffer, int32_t length, uint32_t address, uint16_t port);
+int32_t halo_net_socket_recvfrom6(int32_t socket, uint32_t buffer, int32_t length, uint32_t address, uint32_t port);
+int32_t halo_net_local_ipv6_address(uint32_t address);
+int32_t halo_net_ipv6_address_present(uint32_t address);
 
 #endif

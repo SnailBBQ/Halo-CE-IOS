@@ -42,6 +42,9 @@ does at 0x803A6000: 0x40440000, above a 0x440000-byte game state at
 examined puts its structure BSPs at the top of that room. */
 #define CUSTOM_EDITION_TAG_CACHE_ADDRESS 0x40440000UL
 #define CUSTOM_EDITION_TAG_CACHE_BYTES 0x01700000UL
+
+/* Computed on the loaded CE weapon HUD number element (runtime_flags). */
+#define CUSTOM_EDITION_HUD_HALF_DIGIT_ADVANCE 0x0002
 /* the largest map: Halo PC's were 384 MiB, and Invader builds larger ones
 that Chimera runs. This build reads a map by its offsets, so the map need
 only fit before the sounds it decodes in the combined offset space
@@ -206,6 +209,7 @@ struct custom_edition_load_report
 	a file offset or runtime address as the status describes */
 	int32_t problem_tag_index;
 	uint32_t problem_location;
+	enum resource_map_type problem_resource;
 
 	uint32_t tag_cache_bytes;
 	int32_t tag_count;
@@ -252,6 +256,8 @@ enum custom_edition_channel_order
 	where this build's meters take the fill order from color and discard
 	what has no alpha */
 	_custom_edition_channels_hud_meter,
+	/* Authored Xbox-order meters, including sheets also used as artwork. */
+	_custom_edition_channels_hud_meter_xbox,
 
 	NUMBER_OF_CUSTOM_EDITION_CHANNEL_ORDERS
 };
@@ -281,6 +287,8 @@ enum custom_edition_behaviour
 	_custom_edition_behaviour_gearbox_shader_environment_types,
 	/* HUD multitexture overlays are not drawn (hud_draw.c) */
 	_custom_edition_behaviour_block_multitexture_overlays,
+	/* Bigass Open's ammo sheet has fill in color and shape in alpha. */
+	_custom_edition_behaviour_xbox_ammo_meter_channels,
 
 	NUMBER_OF_CUSTOM_EDITION_BEHAVIOURS
 };
@@ -304,6 +312,8 @@ struct custom_edition_conversion_report
 	/* model and animation graph node links cut because they looped back or
 	pointed past the nodes */
 	int32_t node_links_cut;
+	/* incomplete hierarchies recovered from an object's own model */
+	int32_t animation_graphs_restored;
 	/* sounds in a compression this build cannot decode (Ogg Vorbis), made
 	unplayable */
 	int32_t sounds_undecodable;
@@ -316,12 +326,16 @@ struct custom_edition_conversion_report
 	/* weapon functions of Halo PC's inputs this build has not, made the
 	nearest it has */
 	int32_t weapon_functions_converted;
+	/* effects Halo PC marked must be deterministic (its third flag) that
+	were not this build's must be deterministic (its second), made so */
+	int32_t effects_made_deterministic;
 	/* 1 when the multiplayer hint that a key shows the score was made to
 	name the Xbox button */
 	int32_t score_hint_converted;
 	/* widget event handlers that ran Halo PC's own functions, made to run
 	none, and 1 when the multiplayer pause menu was made the Xbox's resume
 	and quit */
+	/* Legacy report fields; CE widget actions and children are now preserved. */
 	int32_t widget_functions_cleared;
 	int32_t pause_menu_trimmed;
 	/* the Halo PC behaviours the map relies on (enum
@@ -385,6 +399,11 @@ enum cache_file_status custom_edition_cache_load(
 	uint32_t tag_cache_bytes,
 	struct custom_edition_load_report *report);
 
+/* A protected cache can reveal a model only after the initial range checks. */
+int custom_edition_model_part_valid(
+	uint8_t const *part,
+	struct custom_edition_load_report const *report);
+
 /* Gives the tags of a tag cache custom_edition_cache_load filled
 (`loaded_bytes` of it in use) this build's layouts and values where only
 their bytes need to change: every shader's type as this build numbers them,
@@ -399,7 +418,9 @@ enum cache_file_status custom_edition_cache_convert(
 	uint8_t *tag_cache,
 	uint32_t loaded_bytes,
 	char const *map_name,
-	struct custom_edition_conversion_report *report);
+	int restore_animation_graphs,
+	struct custom_edition_conversion_report *report,
+	void (*progress)(int32_t done, int32_t total));
 
 /* A walk of the placements of a HUD definition (custom_edition_hud_placements_walk):
 `block_elements` gives the first of the `element_bytes`-byte elements of the
@@ -508,5 +529,22 @@ void custom_edition_cache_combine_resource_offsets(
 	uint32_t loaded_bytes,
 	uint32_t bitmaps_offset,
 	uint32_t sounds_offset);
+
+/* A procedure the loader calls with each structure BSP of a Custom Edition
+map as it reads it (tag_validate_custom_edition_note_structure_bsp, set by
+cache_files.c: a protected map's BSP names the groups whose own tags are
+scrambled); NULL for none. Declared here so that its caller and its
+definition agree (the web build's linker refuses a mismatch). */
+typedef void (*custom_edition_structure_bsp_proc)(
+	void *tag_cache,
+	unsigned long tag_data_bytes,
+	long bsp_index,
+	void *bsp,
+	unsigned long bsp_bytes,
+	unsigned long bsp_address,
+	char const *map_name);
+
+void custom_edition_structure_bsp_proc_set(
+	custom_edition_structure_bsp_proc proc);
 
 #endif

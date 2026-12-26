@@ -186,10 +186,23 @@ void hs_runtime_update(
 	void);
 long hs_runtime_evaluate(
 	long expression_index);
+/* port: control flow for a co-op script's player-volume BSP switch. */
+long hs_runtime_player_volume_branch(long thread_index, struct hs_function_definition const *players_function);
+boolean hs_runtime_in_expression(long thread_index, long expression_index);
+
 /* port: whether the running script waits on the call it evaluates, which
 is a sleep_until's condition (hs_runtime.c) */
 boolean hs_runtime_waiting_on_call(
 	void);
+/* port: only an actual console thread may use unrestricted map_name. */
+boolean hs_runtime_port_executing_console_command(
+	void);
+/* port: the map's riding call counts only from a startup script (vehicle_riding.c) */
+short hs_runtime_port_executing_script_type(
+	void);
+/* port: the map's declared boolean, not a disabled initializer's default */
+short hs_runtime_port_scenario_boolean(
+	char const *name);
 char const *hs_runtime_get_executing_thread_name(
 	void);
 boolean hs_wake_by_name(

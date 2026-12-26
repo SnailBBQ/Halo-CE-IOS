@@ -627,7 +627,13 @@ symbols in this file:
 
 struct widget_instance;
 
+#include "custom_edition_menu.h" /* port: CE-owned widget and session boundaries */
 #include "cseries.h"
+#include "keyboard_glyphs.h" /* port: port/linux/game/keyboard_glyphs.c; HUD prompts only */
+#include "menu_button_glyphs.h" /* port: port/linux/game/menu_button_glyphs.c */
+#include "menu_switch.h" /* port: port/linux/game/menu_switch.c */
+#include "menu_map_selection.h" /* port: port/linux/game/menu_functions.c */
+#include "menu_mods.h" /* port: port/linux/game/menu_mods.c */
 #include "errors.h"
 #include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmaps.h"
@@ -662,8 +668,11 @@ struct widget_instance;
 #include "networking/network_client_manager.h"
 #include "networking/network_connection.h"
 #include "networking/network_game_globals.h"
+#include "networking/network_game_manager.h" /* port: struct network_game */
 #include "networking/network_server_manager.h"
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
+#include "touch_postgame.h" /* port: port/linux/game/touch_postgame.c */
+#include "network_chat.h" /* port: port/linux/game/network_chat.c */
 #include "rasterizer/rasterizer.h"
 #include "saved games/player_profile.h"
 #include "saved games/playlist_profile.h"
@@ -679,6 +688,14 @@ struct widget_instance;
 #include "text/text_group.h"
 #include "text/unicode.h"
 #include "ui_widget.h"
+#include "mcc_pause_runtime.h" /* port: port/linux/game/mcc_pause_runtime.h */
+#include "mcc_pause.h" /* port: port/linux/game/mcc_pause.h */
+#include "mcc_ui_network.h" /* port: port/linux/game/mcc_ui_network.h */
+#include "mcc_ui.h" /* port: port/linux/game/mcc_ui.h */
+#include "mcc_hud_draw.h" /* port: port/linux/game/mcc_hud_draw.h */
+#include "mcc_menu_preview.h" /* port: port/linux/game/mcc_menu_preview.c */
+#include "mcc_menu_text.h" /* port: port/linux/game/mcc_menu_text.c */
+#include "mcc_maps.h" /* port: port/linux/game/mcc_maps.h */
 /* port: port/linux/game/menu_functions.c: a text's colour in place of its
 own (the server browser's pings) */
 boolean pc_menu_text_color(struct widget_instance *widget, real_argb_color *color);
@@ -1370,6 +1387,9 @@ static boolean ui_widget_load_children_recursive(
 /* port: whether the tag is one of the menus' (port/linux/game/menu_tags.c) */
 boolean pc_menu_tag(
 	long tag_index);
+/* port: ui_widget_event_handler_functions.c's */
+short ui_widget_event_handler_function_sound(
+	word function_index);
 /* port: whether this machine has, or is adding, a second player: co-op,
 split screen, the lobby's (port/linux/game/menu_functions.c) */
 unsigned char pc_menu_split_players(
@@ -1516,7 +1536,12 @@ static struct stack_memory_pool_medium __medium_widget_memory_pool =
 
 struct stack_memory_pool *widget_memory_pool = &__medium_widget_memory_pool.pool;
 
+#include "custom_edition_ui_rows.inl" /* port: CE-owned injected widget rows */
+
 static boolean main_screen_shell_first_load = TRUE;
+/* port: the row of a map's own list that the pointer rests over: its text is drawn as focused, nothing else changes */
+static struct widget_instance *ui_mouse_hover_row = NULL;
+static void ui_mouse_forget_widget(struct widget_instance *widget);
 
 short dashboard_abort_error = NONE;
 
@@ -1683,13 +1708,15 @@ static __inline real compute_offset_coordinate(
 		1.0);
 }
 
-void draw_bitmap_in_rect(
+/* port: the PC lobby panels use nine sections of one bitmap. The game's
+ordinary bitmap rectangles specify only the size, always from (0,0). */
+static void draw_bitmap_rectangle(
 	struct bitmap_data *bitmap,
 	rectangle2d *rect,
 	rectangle2d *bitmap_rect,
 	rectangle2d *clip_rect,
 	pixel32 argb,
-	struct rasterizer_dynamic_screen_geometry_parameters *multitexture_params,
+	boolean use_source_origin,
 	boolean no_plasma)
 {
 	if (bitmap && rect)
@@ -1777,6 +1804,12 @@ void draw_bitmap_in_rect(
 				(vertex_index % 3) ? texture_width : 0.0f;
 			vertices[vertex_index].texture_coordinates.y =
 				(vertex_index > 1) ? texture_height : 0.0f;
+			/* port: keep the border widths and corner radii when a panel resizes */
+			if (use_source_origin)
+			{
+				vertices[vertex_index].texture_coordinates.x += bitmap_rect->x0 / bitmap_width;
+				vertices[vertex_index].texture_coordinates.y += bitmap_rect->y0 / bitmap_height;
+			}
 			vertices[vertex_index].position = points[vertex_index];
 		}
 
@@ -1850,6 +1883,42 @@ void draw_bitmap_in_rect(
 	}
 
 	return;
+}
+
+/* port: keep the original drawing contract for the game's callers */
+void draw_bitmap_in_rect(
+	struct bitmap_data *bitmap,
+	rectangle2d *rect,
+	rectangle2d *bitmap_rect,
+	rectangle2d *clip_rect,
+	pixel32 argb,
+	struct rasterizer_dynamic_screen_geometry_parameters *multitexture_params,
+	boolean no_plasma)
+{
+	draw_bitmap_rectangle(bitmap, rect, bitmap_rect, clip_rect, argb, FALSE, no_plasma);
+}
+
+/* port: the portrait crop can start below the top of the bitmap */
+void ui_widget_port_draw_portrait(
+	struct bitmap_data *bitmap,
+	rectangle2d *bounds,
+	rectangle2d *source)
+{
+	draw_bitmap_rectangle(bitmap, bounds, source, NULL, 0xFFFFFFFFUL, TRUE, TRUE);
+}
+
+/* port: a section of the lobby's plasma panel */
+void ui_widget_port_draw_panel_section(
+	struct bitmap_data *bitmap,
+	rectangle2d *bounds,
+	rectangle2d *source)
+{
+	real_argb_color saved = ui_plasma_effect_color;
+
+	/* (the same nifty effect as the original description widget) */
+	set_ui_plasma_effect_color(0.0f, 0.05f, 0.05f, 0.05f);
+	draw_bitmap_rectangle(bitmap, bounds, source, NULL, 0xFFFFFFFFUL, TRUE, FALSE);
+	ui_plasma_effect_color = saved;
 }
 
 void ui_widgets_set_fade_value(
@@ -1932,6 +2001,43 @@ void *ui_widget_realloc(
 		line);
 }
 
+/* port: MCC maps are selected by their full namespaced path. They do not enter
+the Xbox/CE multiplayer level-index list. */
+boolean ui_widget_port_mcc_multiplayer_map_choose(char const *level_name)
+{
+	short index = mcc_maps_find(level_name);
+	struct network_game_server *server = global_network_game_server_get();
+
+	if (index == NONE || mcc_maps_campaign(index))
+		return FALSE;
+	/* port: a new selection replaces the previous Forge variant, even on the same base */
+	forge_sidecar_clear_selection();
+	main_set_multiplayer_map_name(level_name);
+	game_engine_override_map_name(level_name);
+	if (server)
+		network_game_server_change_map_name(server, level_name);
+	saved_game_file_remember_last_used_multiplayer_map(level_name);
+	return TRUE;
+}
+
+boolean ui_widget_port_mcc_cooperative_level_choose(char const *level_name, short difficulty)
+{
+	struct network_game_server *server = global_network_game_server_get();
+	struct game_variant variant;
+
+	if (!server || !mcc_maps_level_campaign(level_name) ||
+		difficulty < 0 || difficulty >= NUMBER_OF_GAME_DIFFICULTY_LEVELS)
+		return FALSE;
+	csmemset(&variant, 0, sizeof(variant));
+	ustrcpy(variant.human_readable_game_description, L"Co-op");
+	main_set_difficulty(difficulty);
+	main_set_multiplayer_map_name(level_name);
+	network_game_server_port_set_cooperative(server, difficulty);
+	network_game_server_change_map_name(server, level_name);
+	network_game_server_change_game_variant(server, &variant);
+	return TRUE;
+}
+
 void widget_free(
 	void *ptr)
 {
@@ -1968,6 +2074,18 @@ boolean filesystem_check_thread_is_active(
 	void)
 {
 	return widget_globals.initialization_thread != NULL;
+}
+
+/* port: debug.menu_open can edit a profile and enumerate gametypes before
+the first frame. Let the startup scan finish first. process_ui_widgets
+still disposes the thread and reports any filesystem error. */
+boolean ui_widget_port_wait_for_profiles(
+	void)
+{
+	while (widget_globals.initialization_thread && !thread_has_exited(widget_globals.initialization_thread))
+		Sleep(1);
+
+	return widget_globals.filesystem_check_result == 0;
 }
 
 void display_error_when_main_menu_loaded(
@@ -2243,6 +2361,9 @@ static void dispose_widget_stack(
 	return;
 }
 
+static struct widget_instance *column_remembered_list = NULL;
+static struct widget_instance *column_remembered_row = NULL;
+
 void ui_widget_delete(
 	struct widget_instance *widget)
 {
@@ -2254,14 +2375,37 @@ void ui_widget_delete(
 		"c:\\halo\\SOURCE\\interface\\ui_widget.c",
 		469,
 		widget && widget_globals.initialized);
+	/* port: a widget already being deleted is left to that deletion. The PC
+	version's new profile screens close themselves, and their 'deleted'
+	handlers open the next screen, which replaces the active one: the screen
+	being deleted, which was otherwise deleted again here and freed twice */
 	if (widget->delete_recursion_lock)
 		return;
+	if (column_remembered_list == widget || column_remembered_row == widget)
+	{
+		column_remembered_list = NULL;
+		column_remembered_row = NULL;
+	}
 	widget->delete_recursion_lock = TRUE;
 	if (widget->local_player_index != NONE && !widget->parent)
+	{
 		player_control_inhibit_buttons(
 			widget->local_player_index,
 			WIDGET_DELETED_PLAYER_CONTROL_INHIBIT_FLAGS,
 			TRUE);
+	}
+	else if (!widget->parent && !we_are_at_the_main_menu)
+	{
+		/* port: an in-game screen for everyone (a pause menu's New Game screens): B must not reach the
+		game as a melee for any local player */
+		short inhibited_player;
+
+		for (inhibited_player = local_player_get_next(NONE); inhibited_player != NONE;
+			inhibited_player = local_player_get_next(inhibited_player))
+		{
+			player_control_inhibit_buttons(inhibited_player, WIDGET_DELETED_PLAYER_CONTROL_INHIBIT_FLAGS, TRUE);
+		}
+	}
 	definition = ui_widget_definition_get(widget->definition_tag_index);
 	for (handler_index = 0;
 		handler_index < definition->event_handlers.count;
@@ -2332,6 +2476,10 @@ void ui_widget_delete(
 			}
 		}
 	}
+	/* port: release CE-owned rows and settings state at widget destruction. */
+	custom_edition_menu_widget_deleted(widget);
+	ui_widget_port_row_forget(widget);
+	ui_mouse_forget_widget(widget); /* port: mouse targets live from render to the next input update */
 	ui_widget_delete_children_recursive(widget);
 	if (widget->previous)
 		widget->previous->next = widget->next;
@@ -2400,7 +2548,18 @@ static void ui_widget_delete_children_recursive(
 				2754,
 				next->previous == child);
 		}
-		ui_widget_delete(child);
+		/* port: a child's deleted handler can replace this screen. The
+		child's original deletion will finish after this tree is gone. */
+		if (child->delete_recursion_lock)
+		{
+			widget->child = next;
+			if (widget->focused_child == child)
+				widget->focused_child = NULL;
+			child->parent = NULL;
+			child->next = NULL;
+		}
+		else
+			ui_widget_delete(child);
 		if (next)
 			next->previous = NULL;
 		child = next;
@@ -2524,6 +2683,18 @@ static __inline boolean widget_instance_can_handle_events(
 	return FALSE;
 }
 
+/* port: room for the text in the narrower Gamepads columns of a map's controls screen */
+#define GAMEPAD_TEXT_MARGIN 27
+
+static boolean ui_widget_port_gamepad_spinner(
+	struct widget_instance *widget)
+{
+	struct widget_instance *list = widget->parent ? widget->parent->parent : NULL;
+
+	return custom_edition_menu_widget(widget) && list && list->name &&
+		(!strcmp(list->name, "gamepad_avail_list") || !strcmp(list->name, "gamepad_used_list"));
+}
+
 /* port: a label in the PC version's lists (port/assets/menus): an item that
 takes no events and has nothing in it that does, which its game passes over
 (its rows of settings take none themselves, but their spinners do), or one
@@ -2561,12 +2732,48 @@ static struct widget_instance *widget_instance_find_by_tag_index_recursive(
 	return result;
 }
 
+/* port: giving the focus clears focused_child all along the old focus's path,
+then links only the new focus's parents. Backing out of a screen does that: it
+loads the screen, focused on its first row, then focuses the row you left it
+from, so the first row is left with no focused child. A row that only passes
+events on (a setting's row and its spinner, a lobby row) then passes the d-pad,
+keys and buttons to nothing when it has the focus again, and only the mouse,
+which focuses the spinner itself, could change it. Such a row gets its first
+child that takes events back, as it had when its screen was loaded, whenever
+it takes the focus (here, and the d-pad's widget_instance_tab_to_*) */
+static void widget_instance_refocus_passthrough(
+	struct widget_instance *widget)
+{
+	struct widget_instance *child;
+	long flags;
+
+	if (!widget || widget->focused_child || widget_instance_can_handle_events(widget))
+		return;
+	flags = ui_widget_definition_get(widget->definition_tag_index)->flags;
+	if (!TEST_FLAG(flags, _widget_pass_unhandled_events_to_children_bit) ||
+		TEST_FLAG(flags, _widget_dont_focus_a_specific_child_bit))
+	{
+		return;
+	}
+	for (child = widget->child; child; child = child->next)
+	{
+		if (widget_instance_can_handle_events(child))
+		{
+			widget->focused_child = child;
+			break;
+		}
+	}
+
+	return;
+}
+
 static void widget_instance_give_focus_directly(
 	struct widget_instance *widget,
 	struct widget_instance *new_focus)
 {
 	struct widget_instance *focused_child =
 		widget_instance_get_topmost_parent(widget)->focused_child;
+	struct widget_instance *leaf;
 
 	if (new_focus->disabled == TRUE)
 	{
@@ -2596,6 +2803,7 @@ static void widget_instance_give_focus_directly(
 		if (substitute)
 			new_focus = substitute;
 	}
+	leaf = new_focus;
 	if (focused_child)
 	{
 		if (new_focus &&
@@ -2603,6 +2811,7 @@ static void widget_instance_give_focus_directly(
 			focused_child->parent)
 		{
 			new_focus->parent->focused_child = new_focus;
+			widget_instance_refocus_passthrough(leaf);
 
 			return;
 		}
@@ -2617,6 +2826,7 @@ static void widget_instance_give_focus_directly(
 		new_focus->parent->focused_child = new_focus;
 		new_focus = new_focus->parent;
 	}
+	widget_instance_refocus_passthrough(leaf);
 
 	return;
 }
@@ -2873,6 +3083,16 @@ boolean widget_event_function_list_widget_goto_previous_item(
 			{
 				child = widget->child;
 				item_index = 0;
+				/* port: a list with no items (a Custom Edition map's spinner
+				that nothing has filled) has nothing to step to, as in
+				goto_next_item */
+				if (!child)
+				{
+					error(
+						_error_silent,
+						"failed to set focus to the previous list item of a list widget");
+					return FALSE;
+				}
 				while (child->next)
 				{
 					child = child->next;
@@ -2917,6 +3137,8 @@ void ui_widgets_close_all(
 {
 	long local_player_index;
 
+	/* port: closing the UI discards an unconfirmed CE map selection. */
+	custom_edition_menu_cancel_draft();
 	/* port: the virtual keyboard goes with the widgets (while the widget
 	whose text it edits is still there): left open, it drew on after a game
 	loaded, with the menu map's font, which the game's tags no longer have
@@ -2931,6 +3153,11 @@ void ui_widgets_close_all(
 			ui_widget_delete(widget_globals.active_widgets[local_player_index]);
 		if (widget_globals.widget_stack[local_player_index])
 			dispose_widget_stack(&widget_globals.widget_stack[local_player_index]);
+	}
+	/* port: Release only an editor opened by MCC after its widgets are gone. */
+	{
+
+		mcc_ui_settings_close(NONE);
 	}
 
 	return;
@@ -2959,6 +3186,10 @@ void ui_widgets_close_all_for_local_player(
 				dispose_widget_stack(&widget_globals.widget_stack[widget_index]);
 		}
 	}
+	/* port: discard an unconfirmed CE map selection on pause-menu closure. */
+	custom_edition_menu_cancel_draft();
+	/* port: and MCC's pause menu's settings (mcc_ui.c) */
+	mcc_ui_settings_close(local_player_index);
 
 	return;
 }
@@ -3196,6 +3427,11 @@ static void widget_instance_set_focused_child_by_index(
 			}
 			if (index == child_index)
 			{
+				/* port: Back can target the whole map or gametype list. Giving it
+				focus again clears the row its initializer just selected. */
+				if (parent->focused_child == child && child->focused_child &&
+					child->type == _ui_widget_type_column_list && pc_menu_map_selection_active(widget))
+					return;
 				widget_instance_give_focus_directly(widget, child);
 				if (child->parent &&
 					(child->parent->type == _ui_widget_type_spinner_list ||
@@ -3223,6 +3459,9 @@ static void widget_instance_set_focused_child_by_index(
 	return;
 }
 
+/* port: (ui_widget_port_going_back) */
+static boolean widget_going_back = FALSE;
+
 static void widget_instance_go_back_to_previous(
 	struct widget_instance *widget)
 {
@@ -3242,6 +3481,7 @@ static void widget_instance_go_back_to_previous(
 		previous_widget_tag = NONE;
 	}
 	ui_widget_delete(widget_instance_get_topmost_parent(widget));
+	widget_going_back = TRUE; /* port: (ui_widget_port_going_back) */
 	if (previous_widget_tag != NONE)
 	{
 		struct widget_instance *new_widget = ui_widget_load_by_name_or_tag(
@@ -3261,6 +3501,7 @@ static void widget_instance_go_back_to_previous(
 				data.focused_child_index);
 		}
 	}
+	widget_going_back = FALSE; /* port: (ui_widget_port_going_back) */
 
 	return;
 }
@@ -3296,6 +3537,7 @@ static void event_handler_dispatch(
 	/* port: the widget's tag, named when its function fails (which may have
 	deleted the widget) */
 	long definition_tag_index = widget->definition_tag_index;
+	boolean settings_feedback = custom_edition_menu_widget(widget) || pc_menu_tag(definition_tag_index);
 	boolean widget_deleted = FALSE;
 	boolean success = TRUE;
 	boolean function_failed = FALSE;
@@ -3398,6 +3640,15 @@ static void event_handler_dispatch(
 		/* port: not from a widget its function deleted (it went back:
 		menu_functions.c's profile_save_changes), which the Xbox's opened
 		from regardless */
+		/* port: MCC's New Game can close every widget at once. The event ends
+		with that deletion, before anything can open from the deleted tree */
+		if (TEST_FLAG(handler->flags, _event_handler_open_widget_bit) &&
+			!widget_deleted && handler->widget_tag.index != NONE &&
+			mcc_ui_new_game(widget, &widget_deleted))
+		{
+			*calling_widget_deleted = widget_deleted;
+			return;
+		}
 		if (TEST_FLAG(handler->flags, _event_handler_open_widget_bit) &&
 			!widget_deleted &&
 			handler->widget_tag.index != NONE)
@@ -3569,6 +3820,9 @@ static void event_handler_dispatch(
 			}
 		}
 	}
+	/* port: the sound of a settings screen's OK, Defaults and back */
+	if (settings_feedback && audio_feedback == _ui_audio_feedback_none && TEST_FLAG(handler->flags, _event_handler_run_function_bit))
+		audio_feedback = ui_widget_event_handler_function_sound(handler->function);
 	ui_play_audio_feedback_sound(audio_feedback);
 	*calling_widget_deleted = widget_deleted;
 
@@ -3763,7 +4017,7 @@ static void widget_instance_initialize(
 	/* port: a network co-op game never pauses (it opens the campaign's pause
 	screen, which would) */
 	widget->pause_game_time = TEST_FLAG(definition->flags, _widget_pause_game_time_bit) &&
-		!network_coop_active();
+	!network_coop_active() && !(custom_edition_menu_widget(widget) && network_game_is_active());
 	widget->creation_time = widget_globals.current_system_milliseconds;
 	widget->milliseconds_to_auto_close = MAX(definition->milliseconds_to_auto_close, 0);
 	widget->auto_close_fade_time = MAX(definition->auto_close_fade_time, 0);
@@ -3803,6 +4057,28 @@ static void widget_instance_initialize(
 			event_handler_dispatch(widget, definition, &event, handler, &widget_deleted);
 		}
 	}
+	/* port: a button of a map's whose handler runs a function the map may
+	not run (ui_widget_function_denied) does nothing when pressed: it is
+	disabled, so it takes no focus, and drawn dimmed */
+	{
+		extern boolean ui_widget_port_function_denied(struct widget_instance *widget, word function_index);
+		extern boolean pc_menu_tag(long tag_index);
+		long denied_index;
+
+		for (denied_index = 0; denied_index < definition->event_handlers.count; denied_index++)
+		{
+			struct ui_widget_event_handler_reference *denied_handler =
+				(struct ui_widget_event_handler_reference *)definition->event_handlers.address + denied_index;
+			if (custom_edition_menu_widget(widget) && widget->parent && denied_handler->event_type != _widget_event_created &&
+				(denied_handler->flags & 0x80) &&
+				ui_widget_port_function_denied(widget, (word)denied_handler->function))
+			{
+				widget->disabled = TRUE;
+				widget->alpha_modifier = 0.5f;
+				break;
+			}
+		}
+	}
 	if (!widget->focused_child)
 	{
 		struct widget_instance *child;
@@ -3829,6 +4105,41 @@ static void widget_instance_initialize(
 	}
 
 	return;
+}
+
+/* port: (menu_functions.c's ADD PLAYER screen) the profile spinner among
+the widget's children on the first profile that is usable ("player profile
+list initialize" starts on player 1's), when the one it is on is not: the
+enumeration's high bit (available to its player) and the callback's say;
+the profile it is on, NONE if it has none */
+long ui_widget_port_spinner_first_available(
+	struct widget_instance *widget,
+	boolean (*usable)(short controller, long profile))
+{
+	struct widget_instance *spinner;
+	long const *profiles;
+	word index;
+
+	for (spinner = widget->child; spinner && spinner->type != _ui_widget_type_spinner_list; spinner = spinner->next)
+		;
+	if (!spinner || !(profiles = spinner->parameters.list.list_items) || !spinner->parameters.list.number_of_items)
+		return NONE;
+#define SPINNER_USABLE(profile) ((profile) != NONE && ((profile) & 0x80000000) && 	usable(spinner->local_player_index, (profile)))
+	if ((word)spinner->parameters.list.selected_index < spinner->parameters.list.number_of_items &&
+		SPINNER_USABLE(profiles[spinner->parameters.list.selected_index]))
+	{
+		return profiles[spinner->parameters.list.selected_index];
+	}
+	for (index = 0; index < spinner->parameters.list.number_of_items; index++)
+	{
+		if (SPINNER_USABLE(profiles[index]))
+		{
+			spinner->parameters.list.selected_index = (short)index;
+			return profiles[index];
+		}
+	}
+#undef SPINNER_USABLE
+	return NONE;
 }
 
 /* port: the PC version's events that this engine never sends (its custom
@@ -3897,11 +4208,28 @@ short ui_widget_port_list_index(
 	return index;
 }
 
+/* port: Server Setup may have opened from Create Game or from the
+running lobby, whose stack entry it should return to after applying */
+boolean ui_widget_port_previous_screen(struct widget_instance *widget, long tag)
+{
+	short index = widget->local_player_index == NONE ? 0 : widget->local_player_index;
+	struct widget_stack_node *top = widget_globals.widget_stack[index];
+
+	return top && tag != NONE && top->data.previous_widget_tag == tag;
+}
+
 /* port: back to the screen before, for the menus' functions */
 void ui_widget_port_go_back(
 	struct widget_instance *widget)
 {
 	widget_instance_go_back_to_previous(widget);
+}
+
+/* port: whether the screen being made is one gone back to, not one opened */
+boolean ui_widget_port_going_back(
+	void)
+{
+	return widget_going_back;
 }
 
 struct widget_instance *ui_widget_load_by_name_or_tag(
@@ -4071,6 +4399,9 @@ static void render_state_bitmap(
 	if (bitmap && _texture_cache_bitmap_get_hardware_format(
 		(struct bitmap_data *)bitmap, FALSE, TRUE))
 	{
+		/* port: an MCC map's icon is drawn as its HUD's are (mcc_hud_draw.c) */
+		if (mcc_hud_icon_draw(bitmap_group_index, bitmap, clip, cursor_bounds, color, icon, TRUE))
+			return;
 		/* port: the sprite from a high-res texture, if it has one */
 		bitmap = hud_hires_sprite_bitmap(bitmap, icon->sequence_index);
 		scale = hud_globals_get_scale(local_player_count() > 1);
@@ -4149,6 +4480,13 @@ void draw_string_and_hack_in_icons(
 			short icon_index;
 
 			current = icon_spec + wcslen(icon_names[icon_type]);
+			/* port: HUD/scoreboard callers pass TRUE; menu styling has its own opt-in. */
+			if (ignore_icon_color && keyboard_hud_inline(icon_type, &cursor_bounds))
+				continue;
+			/* port: optional PC-menu artwork preserves the literal button meaning. */
+			if (!ignore_icon_color && menu_button_glyph_inline(icon_type,
+				local_player_index_for_draw_string_and_hack_in_icons, &cursor_bounds))
+				continue;
 			remapped_icon_type = remap_sticks_for_local_player(
 				icon_type,
 				local_player_index_for_draw_string_and_hack_in_icons);
@@ -4659,11 +4997,51 @@ void display_error_damaged_media(
 	return;
 }
 
+/* port: whether this machine hosts network co-op on a campaign level */
+static boolean ui_network_server_hosting_cooperative(
+	void)
+{
+	struct network_game *game = network_game_get_game();
+
+	return global_network_game_server_get() && game && !game->variant.game_engine_index &&
+		custom_edition_maps_level_campaign(game->map.name);
+}
+
+void network_game_server_start_now(struct network_game_server *server);
+
 void network_game_reset_to_pregame_ui(
 	void)
 {
+	boolean multiplayer_host;
+	/* port: a PC split-screen host uses the same map picker and lobby as a LAN host. */
+	boolean xbox_split_screen = network_game_is_splitscreen_local() &&
+		(!menu_tags_pc_loaded() || network_game_is_quickstart_local());
+
 	ui_widgets_close_all();
-	if (network_game_is_splitscreen_local())
+	/* port: An MCC restart retains this round's settings and returns directly to
+	 * the ready lobby. The ordinary host map picker pauses its countdown. */
+	{
+
+		if (mcc_ui_network_restart_pregame())
+		{
+			char const *screen = xbox_split_screen ?
+				"ui\\shell\\main_menu\\multiplayer_type_select\\split_screen\\pregame\\splitscreen_pregame_wrapper_normal" :
+				pc_menus_screen("ui\\shell\\main_menu\\multiplayer_type_select\\connected\\pregame\\connected_pregame_screen");
+			if (!ui_widget_load_by_name_or_tag(screen, NONE, NULL, NONE, NONE, NONE, NONE))
+				error(_error_silent, "mcc: failed to load restart pregame screen");
+			return;
+		}
+	}
+	/* port: consume the host's confirmed pause-menu choice before either
+	the split-screen or the connected lobby opens its ordinary map picker. */
+	multiplayer_host = global_network_game_server_get() != NULL && !ui_network_server_hosting_cooperative();
+	if (multiplayer_host && pc_menu_new_game_apply())
+	{
+		network_game_server_pause_countdown(global_network_game_server_get(), FALSE);
+		network_game_server_start_now(global_network_game_server_get());
+		return;
+	}
+	if (xbox_split_screen) /* port: keep the Xbox screens for its own menus and quickstart. */
 	{
 		if (network_game_is_quickstart_local())
 		{
@@ -4686,7 +5064,9 @@ void network_game_reset_to_pregame_ui(
 	}
 	else
 	{
-		if (global_network_game_server_get())
+		/* port: network_game_server_port_cooperative_won has already set up a co-op host's next level.
+		The host gets the same lobby as a client, and its START NOW starts that level. */
+		if (multiplayer_host)
 		{
 			network_game_server_pause_countdown(global_network_game_server_get(), TRUE);
 			/* port: with the PC version's menus, theirs (port/linux/game/menu_tags.c) */
@@ -5032,7 +5412,14 @@ static boolean widget_instance_text_box_is_focused(
 {
 	struct widget_instance *parent = widget->parent;
 	boolean focused = parent ? parent->focused_child == widget : TRUE;
+	struct widget_instance *hovered;
 
+	/* port: the text of the row the pointer rests over (ui_mouse_hover_row) */
+	for (hovered = widget; ui_mouse_hover_row && hovered; hovered = hovered->parent)
+	{
+		if (hovered == ui_mouse_hover_row)
+			return TRUE;
+	}
 	if (!focused && parent)
 	{
 		struct widget_instance *ancestor;
@@ -5178,13 +5565,8 @@ static boolean ui_widget_port_text_wrap(
 	{
 		wchar_t character = text[index];
 
-		if (character == L'\r' || character == L'\n')
-		{
-			line_start = index + 1;
-			last_space = NONE;
-			continue;
-		}
-		if (character == L' ' || character == 0)
+		/* port: measure the last word before an explicit line break too. */
+		if (character == L' ' || character == L'\r' || character == L'\n' || character == 0)
 		{
 			wchar_t line[256];
 			long length = MIN(index - line_start, (long)NUMBEROF(line) - 1);
@@ -5208,12 +5590,35 @@ static boolean ui_widget_port_text_wrap(
 				fits = FALSE;
 			if (character == 0)
 				break;
-			last_space = index;
+			if (character == L' ')
+				last_space = index;
+			else
+			{
+				line_start = index + 1;
+				last_space = NONE;
+			}
 		}
 	}
 
 	return fits;
 }
+
+/* port: labels a map's own screens have no string for (the controls screen's
+PAUSE MENU, votes and TEAMMATE NAMES), chosen by a string list index from
+0x7000 up (menu_functions.c, control_label_strings) */
+#define CONTROL_LABEL_BASE 0x7000
+static wchar_t const *const control_labels[] =
+{
+	L"PAUSE MENU", L"VOTE YES", L"VOTE NO", L"TEAMMATE NAMES"
+};
+/* port: port/linux/game/menu_functions.c, including the active port message */
+boolean menu_functions_glyph_text(struct widget_instance *widget, rectangle2d const *bounds,
+	struct widget_instance const *message);
+/* port: port/linux/game/custom_edition_menu_gamepad.inl */
+boolean pc_menu_gamepad_help_bounds(struct widget_instance *widget, point2d offset,
+	rectangle2d *bounds, boolean *center);
+/* port: MCC-owned keyboard legend identities, with native controller fallback. */
+short menu_functions_glyph_button(struct widget_instance *widget, short native);
 
 static void widget_instance_render_text_box(
 	struct widget_instance *widget,
@@ -5226,6 +5631,7 @@ static void widget_instance_render_text_box(
 	long search_index;
 	long font_index;
 	short justification;
+	boolean gamepad_label;
 	real alpha_modifier;
 	real color_alpha;
 	real_argb_color color;
@@ -5235,7 +5641,7 @@ static void widget_instance_render_text_box(
 	if (definition->text_label_string_list.index != NONE)
 	{
 		short string_list_index;
-		wchar_t *string;
+		wchar_t const *string;
 		unsigned long length;
 
 		if (widget->parameters.text_box.string_list_index == NONE)
@@ -5243,13 +5649,33 @@ static void widget_instance_render_text_box(
 		else
 			string_list_index = widget->parameters.text_box.string_list_index;
 		string = widget == ui_widget_port_error_text_box && ui_widget_port_error_text ?
-			(wchar_t *)ui_widget_port_error_text :
+			ui_widget_port_error_text :
 			unicode_string_list_get_string(definition->text_label_string_list.index, string_list_index);
 		/* port: the description of a spinner's extra item */
 		if (string_list_index >= SPINNER_EXTRA_DESCRIPTION_BASE &&
 			string_list_index < SPINNER_EXTRA_DESCRIPTION_BASE + (short)NUMBEROF(kills_to_win_extra_descriptions))
 		{
-			string = (wchar_t *)kills_to_win_extra_descriptions[string_list_index - SPINNER_EXTRA_DESCRIPTION_BASE];
+			string = kills_to_win_extra_descriptions[string_list_index - SPINNER_EXTRA_DESCRIPTION_BASE];
+		}
+		/* port: a staged settings row can supply its own label or description */
+		if (custom_edition_menu_widget(widget) && string_list_index >= PORT_ROW_TEXT_BASE)
+		{
+			wchar_t const *row_text = ui_widget_port_row_text(string_list_index);
+			if (row_text)
+				string = row_text;
+		}
+		if (custom_edition_menu_widget(widget) && string_list_index >= CONTROL_LABEL_BASE &&
+			string_list_index < CONTROL_LABEL_BASE + (short)NUMBEROF(control_labels))
+		{
+			string = control_labels[string_list_index - CONTROL_LABEL_BASE];
+		}
+		/* port: a string list index past its strings gives no string: shown
+		empty (named in the log, to find what sets the index) */
+		if (!string || string == (wchar_t *)-1)
+		{
+			error(_error_silent, "text box '%s': no string at index %d of its list",
+				widget->name ? widget->name : "?", (long)string_list_index);
+			string = L"";
 		}
 		length = ustrlen(string);
 		widget->parameters.text_box.text = pool_resize_pointer(
@@ -5266,6 +5692,27 @@ static void widget_instance_render_text_box(
 		else
 		{
 			widget->parameters.text_box.text = L"<out of memory>";
+		}
+	}
+	/* port: the Gamepads page supplies its own labels for the current bindings */
+	{
+		wchar_t const *port_text = pc_menu_gamepad_text(widget);
+
+		if (port_text)
+		{
+			unsigned long port_length = ustrlen(port_text);
+
+			widget->parameters.text_box.text = pool_resize_pointer(
+				widget_memory_pool,
+				widget->parameters.text_box.text,
+				2 * port_length + 2,
+				"c:\\halo\\SOURCE\\interface\\ui_widget.c",
+				4421);
+			if (widget->parameters.text_box.text)
+			{
+				csmemcpy(widget->parameters.text_box.text, port_text, 2 * port_length);
+				widget->parameters.text_box.text[port_length] = 0;
+			}
 		}
 	}
 	text = &widget->parameters.text_box.text;
@@ -5306,6 +5753,10 @@ static void widget_instance_render_text_box(
 		return;
 	}
 	justification = definition->justification;
+	/* port: the Gamepads columns left-align and indent the map's labels */
+	gamepad_label = custom_edition_menu_widget(widget) && widget->name && !strcmp(widget->name, "gamepad_item_label");
+	if (gamepad_label)
+		justification = _text_justification_left;
 	if (justification < 0 || justification >= NUMBER_OF_TEXT_JUSTIFICATIONS)
 	{
 		error(
@@ -5343,6 +5794,8 @@ static void widget_instance_render_text_box(
 			color_alpha = color.alpha;
 		}
 	}
+	if (gamepad_label)
+		bounds.x0 += GAMEPAD_TEXT_MARGIN;
 	/* port: a colour of the port's for the text (its alpha the box's) */
 	pc_menu_text_color(widget, &color);
 	color.alpha = alpha_modifier * color_alpha;
@@ -5353,6 +5806,32 @@ static void widget_instance_render_text_box(
 				SECONDS_PER_MILLISECOND * 3.0f) + 1.5f) * 0.4f) * color.alpha;
 	}
 	draw_string_set_draw_mode(font_index, NONE, justification, 0, &color);
+	/* port: the stock Gamepads panel shares one help widget between the
+	description column and the shorter space above its footer. */
+	{
+		boolean center;
+
+		if (pc_menu_gamepad_help_bounds(widget, offset, &bounds, &center))
+		{
+			rectangle2d measure = bounds;
+
+			/* (measure each word before the renderer clips it to the column) */
+			measure.x1 = SHORT_MAX;
+			draw_string_set_draw_mode(font_index, NONE, _text_justification_left, 0, &color);
+			ui_widget_port_text_wrap(*text, &measure, rectangle2d_width(&bounds));
+			clip = bounds;
+			if (clip_rect && !intersect_rectangles2d(&bounds, clip_rect, &clip))
+				return;
+			if (center)
+			{
+				rectangle2d measured, cursor;
+
+				draw_string_set_draw_mode(font_index, NONE, _text_justification_center, 0, &color);
+				draw_unicode_string_compute_bounds(&bounds, *text, &measured, &cursor);
+				bounds.y0 += MAX(0, (bounds.y1 - measured.y1) / 2);
+			}
+		}
+	}
 	/* port: the port's own error text, wrapped to its dialog: the box its
 	background draws (narrower than the text box; its picture is padded to a
 	power of two, so a margin of the text's offset on each side and as much
@@ -5366,6 +5845,7 @@ static void widget_instance_render_text_box(
 		short width = (short)(definition->bounds.x1 - definition->bounds.x0);
 		short height = (short)(definition->bounds.y1 - definition->bounds.y0 - 2 * definition->vertical_offset);
 		wchar_t wrapped[512];
+		rectangle2d measure = bounds;
 		rectangle2d text_bounds;
 		rectangle2d cursor_bounds;
 
@@ -5374,7 +5854,9 @@ static void widget_instance_render_text_box(
 		width = (short)(width - 4 * definition->horizontal_offset);
 		ustrncpy(wrapped, *text, NUMBEROF(wrapped) - 1);
 		wrapped[NUMBEROF(wrapped) - 1] = 0;
-		if (!ui_widget_port_text_wrap(wrapped, &bounds, width) ||
+		/* port: measure before the renderer clips a long file name. */
+		measure.x1 = SHORT_MAX;
+		if (!ui_widget_port_text_wrap(wrapped, &measure, width) ||
 			(draw_unicode_string_compute_bounds(&bounds, wrapped, &text_bounds, &cursor_bounds),
 			cursor_bounds.y1 - bounds.y0 > height))
 		{
@@ -5386,8 +5868,28 @@ static void widget_instance_render_text_box(
 				draw_string_set_draw_mode(font_index, NONE, justification, 0, &color);
 			}
 		}
-		ui_widget_port_text_wrap(*text, &bounds, width);
+		ui_widget_port_text_wrap(*text, &measure, width);
 	}
+	/* port: MCC owns these text boxes; wrap their instance copies to the panel
+	 * width without changing the map's objective strings or other menus. */
+	{
+		if (mcc_pause_text_wrap_needed(widget->definition_tag_index))
+		{
+			ui_widget_port_text_wrap(*text, &bounds, (short)(bounds.x1 - bounds.x0));
+			clip.x0 = MAX(clip.x0, bounds.x0);
+			clip.y0 = MAX(clip.y0, bounds.y0);
+			clip.x1 = MIN(clip.x1, bounds.x1);
+			clip.y1 = MIN(clip.y1, bounds.y1);
+		}
+	}
+	/* port: authored MCC catalog text needs measured wrapping in every
+	 * frontend. The MCC module owns formatting and clips to this text box. */
+	if (mcc_menu_text_draw(widget->definition_tag_index, widget->parameters.text_box.string_list_index,
+		*text, font_index, justification, &color, &bounds, &clip))
+		return;
+	/* port: the PC menus draw focused labels and the four-player profile prompts. */
+	if (menu_functions_glyph_text(widget, &bounds, we_are_at_the_main_menu ? ui_widget_port_error_text_box : NULL))
+		return;
 	if (string_has_icons_to_draw(*text))
 		draw_string_and_hack_in_icons(&bounds, &clip, NULL, 0, *text, FALSE);
 	else
@@ -5407,11 +5909,14 @@ static void widget_instance_render_spinner_list(
 	long footer_frame_index = 0;
 	real alpha_modifier = widget_instance_get_cumulative_alpha_modifier(widget);
 	short last_list_tab_direction;
+	short arrow_inset;
 	struct bitmap_data *bitmap;
 	rectangle2d bounds;
 
 	if (!widget->visible)
 		return;
+	/* port: the arrows and text share the inset for this Gamepads row */
+	arrow_inset = ui_widget_port_gamepad_spinner(widget) ? pc_menu_gamepad_arrow_pull(widget) : 0;
 	last_list_tab_direction = widget->parameters.list.last_list_tab_direction;
 	if (last_list_tab_direction)
 	{
@@ -5441,6 +5946,8 @@ static void widget_instance_render_spinner_list(
 
 		csmemset(&parameters, 0, sizeof(parameters));
 		bounds = definition->list_header_bounds;
+		bounds.x0 += arrow_inset;
+		bounds.x1 += arrow_inset;
 		/* port: a spinner with extra items is wider, to the left, its arrow
 		with it */
 		if (spinner_string_list_extra_count(definition->text_label_string_list.index))
@@ -5472,6 +5979,8 @@ static void widget_instance_render_spinner_list(
 
 		csmemset(&parameters, 0, sizeof(parameters));
 		bounds = definition->list_footer_bounds;
+		bounds.x0 -= arrow_inset;
+		bounds.x1 -= arrow_inset;
 		bounds.x0 += offset.x;
 		bounds.y0 += offset.y;
 		bounds.x1 += offset.x;
@@ -5492,11 +6001,13 @@ static void widget_instance_render_spinner_list(
 		if (definition->text_label_string_list.index != NONE)
 		{
 			short string_index = widget->parameters.list.selected_index;
-			wchar_t *string = spinner_string_list_get_string(
-				definition->text_label_string_list.index,
-				string_index);
-			unsigned long length = ustrlen(string);
+			/* port: a settings spinner can supply values outside the map's string list */
+			wchar_t const *string = ui_widget_port_spinner_string(widget, string_index);
+			unsigned long length;
 
+			if (!string)
+				string = spinner_string_list_get_string(definition->text_label_string_list.index, string_index);
+			length = ustrlen(string);
 			item_text = pool_new_pointer(
 				widget_memory_pool,
 				2 * length + 2,
@@ -5594,6 +6105,8 @@ static void widget_instance_render_spinner_list(
 						color_alpha = color.alpha;
 					}
 				}
+				bounds.x0 += arrow_inset;
+				bounds.x1 -= arrow_inset;
 				color.alpha = text_alpha_modifier * color_alpha;
 				if (TEST_FLAG(
 						definition->text_box_flags,
@@ -5653,8 +6166,15 @@ enum ui_mouse_target_kind
 	several items): a click steps the list back by one */
 	_ui_mouse_target_list_back,
 	/* the band right of its last slot: a click steps it forward by one */
-	_ui_mouse_target_list_forward
+	_ui_mouse_target_list_forward,
+	_ui_mouse_target_scroll_to_row, /* port: a setup arrow focuses an offscreen option. */
+	_ui_mouse_target_deleted /* port: blocks input through the old bounds until the next render */
 };
+
+/* port: menu_functions.c: pages the gametype list; FALSE if it cannot go that way */
+boolean pc_menu_gametype_scroll(short direction);
+/* port: port/linux/game/menu_functions.c */
+struct widget_instance *pc_menu_setup_scroll_target(struct widget_instance *arrow);
 
 struct ui_mouse_target
 {
@@ -5678,6 +6198,40 @@ struct ui_mouse_target
 
 static struct ui_mouse_target ui_mouse_targets[UI_MOUSE_MAXIMUM_TARGETS];
 static long ui_mouse_target_count = 0;
+
+/* port: keep a deleted target's place in draw order so a pending click cannot hit the widget behind it. */
+static void ui_mouse_forget_widget(
+	struct widget_instance *widget)
+{
+	long index;
+
+	if (ui_mouse_hover_row == widget)
+		ui_mouse_hover_row = NULL;
+	for (index = 0; index < ui_mouse_target_count; index++)
+	{
+		struct ui_mouse_target *target = &ui_mouse_targets[index];
+
+		if (target->widget == widget)
+		{
+			target->widget = NULL;
+			target->label = NULL;
+			target->kind = _ui_mouse_target_deleted;
+		}
+		else if (target->label == widget)
+		{
+			target->label = NULL;
+			target->bounds = target->icon_bounds;
+		}
+	}
+}
+
+/* port: the bounds of the disabled widgets with handlers noted this frame, and
+how many targets had been noted before each (those after it are drawn on top of
+it): a click on one does nothing, not what is under it */
+static rectangle2d ui_mouse_dead_bounds[16];
+static long ui_mouse_dead_after[16];
+static long ui_mouse_dead_count = 0;
+
 static boolean ui_mouse_noting_targets = FALSE;
 /* the frame's targets are noted and settled (ui_mouse_fit_button_targets,
 ui_mouse_merge_setting_rows, ui_mouse_widen_values) by one render only:
@@ -5824,11 +6378,12 @@ static void ui_debug_draw_targets(
 		for (index = 0; index < ui_mouse_target_count; index++)
 		{
 			/* in the order of enum ui_mouse_target_kind; the band's two sides
-			share orange, which no other kind uses */
+			share orange, which no other kind uses; port: the gametype list's scroll buttons magenta */
 			static pixel32 const colors[] = { 0xc000ff00, 0xc04080ff, 0xc0ffff00, 0xc0ff0000, 0xc0ff8000, 0xc0ff8000 };
 			short kind = ui_mouse_targets[index].kind;
 
-			ui_debug_draw_outline(&ui_mouse_targets[index].bounds, colors[PIN(kind, 0, 5)]);
+			if (kind != _ui_mouse_target_deleted)
+				ui_debug_draw_outline(&ui_mouse_targets[index].bounds, colors[PIN(kind, 0, 5)]);
 		}
 	}
 	ui_debug_draw_mark(&ui_debug_down_mark, 0xffff00ff);
@@ -5929,6 +6484,17 @@ static short ui_mouse_key_button(
 	return NONE;
 }
 
+/* port: nested lists group the lobby buttons and the roster's page arrows */
+static boolean widget_instance_is_lobby_bar(
+	struct widget_instance *widget)
+{
+	return widget->type == _ui_widget_type_column_list && widget->parent && widget->parent->name &&
+		(!strcmp(widget->parent->name, "lobby_list") || !strcmp(widget->parent->name, "preview_list") ||
+		 /* port: all browsers have horizontal controls above and below their rows */
+		 !strcmp(widget->parent->name, "join_game_items_list")) &&
+		pc_menu_tag(widget->definition_tag_index);
+}
+
 /* whether the d-pad moves the focus to a widget: an item of a column list,
 or a child its parent tabs through */
 static boolean ui_mouse_widget_is_item(
@@ -5939,6 +6505,9 @@ static boolean ui_mouse_widget_is_item(
 	long index;
 
 	if (!parent || parent->type == _ui_widget_type_spinner_list)
+		return FALSE;
+	/* port: a click between the buttons must not press the last one focused */
+	if (widget_instance_is_lobby_bar(widget))
 		return FALSE;
 	index = ui_mouse_child_index(widget);
 	if (index == NONE || !widget_instance_can_receive_events(widget))
@@ -6057,6 +6626,20 @@ static void ui_mouse_note_slot_band(
 	return;
 }
 
+/* port: whether a spinner is on one of the settings screens (video_settings_screen, audio_settings_screen,
+graphics_settings_screen and so on) */
+static boolean ui_mouse_settings_spinner(
+	struct widget_instance *widget)
+{
+	struct widget_instance *top = widget;
+	size_t length;
+
+	while (top->parent)
+		top = top->parent;
+	length = top->name ? strlen(top->name) : 0;
+	return length >= 15 && !strcmp(top->name + length - 15, "settings_screen");
+}
+
 /* notes a widget as a tap target of this frame, if it is one: an item,
 a value, a list slot, or a legend button (kept in parts that
 ui_mouse_fit_button_targets settles into the tap area); a list showing
@@ -6072,13 +6655,24 @@ static void ui_mouse_note_target(
 	rectangle2d icon_bounds = bounds;
 	rectangle2d target_label_bounds = bounds;
 	struct widget_instance *target_label = NULL;
+	struct widget_instance *scroll_row;
 	short button_index;
 	short kind;
 
 	if (!ui_mouse_noting_targets ||
-		ui_mouse_target_count >= UI_MOUSE_MAXIMUM_TARGETS ||
-		widget->disabled)
+		ui_mouse_target_count >= UI_MOUSE_MAXIMUM_TARGETS)
 	{
+		return;
+	}
+	if (widget->disabled)
+	{
+		if (custom_edition_menu_widget(widget) && ui_mouse_dead_count < 16)
+		{
+			ui_mouse_dead_bounds[ui_mouse_dead_count] = definition->bounds;
+			offset_rectangle2d(&ui_mouse_dead_bounds[ui_mouse_dead_count], offset.x, offset.y);
+			ui_mouse_dead_after[ui_mouse_dead_count] = ui_mouse_target_count;
+			ui_mouse_dead_count++;
+		}
 		return;
 	}
 	bounds.x0 += offset.x;
@@ -6134,7 +6728,7 @@ static void ui_mouse_note_target(
 	}
 	else if (widget->type == _ui_widget_type_spinner_list)
 	{
-		if (!widget_instance_can_receive_events(widget))
+		if (!ui_widget_port_gamepad_spinner(widget) && !widget_instance_can_receive_events(widget))
 			return;
 		/* a list showing several items is picked through them, and stepped
 		by the band beside them */
@@ -6147,9 +6741,17 @@ static void ui_mouse_note_target(
 			return;
 		kind = _ui_mouse_target_value;
 	}
+	else if ((scroll_row = pc_menu_setup_scroll_target(widget)) != NULL)
+	{
+		/* port: hit-test the arrow and focus its option when clicked. */
+		widget = scroll_row;
+		kind = _ui_mouse_target_scroll_to_row;
+	}
 	else if (ui_mouse_widget_is_item(widget))
 	{
 		kind = _ui_mouse_target_item;
+		/* port: the selection lists share tags but draw rows of different heights */
+		pc_menu_map_selection_hit_bounds(widget, &bounds);
 	}
 	else
 	{
@@ -6162,11 +6764,95 @@ static void ui_mouse_note_target(
 	target->button_index = button_index;
 	target->split_x = (bounds.x0 + bounds.x1) / 2;
 	target->split_y = (bounds.y0 + bounds.y1) / 2;
+	/* port: a spinner's arrows are drawn outside its value's box
+	(ui_widget_render's list header and footer), so a mouse click reaches
+	them here; ui_mouse_widen_values covers them for a finger */
+	if (kind == _ui_mouse_target_value && !ui_mouse_pointer_is_touch)
+	{
+		rectangle2d header = definition->list_header_bounds;
+		short shift = spinner_string_list_extra_count(definition->text_label_string_list.index) ? SPINNER_EXTRA_WIDTH : 0;
+
+		if (definition->list_header_bitmap.index != NONE)
+		{
+			target->bounds.x0 = MIN(target->bounds.x0, (short)(header.x0 - shift + offset.x));
+			target->bounds.x1 = MAX(target->bounds.x1, (short)(header.x1 - shift + offset.x));
+		}
+		if (definition->list_footer_bitmap.index != NONE)
+		{
+			target->bounds.x0 = MIN(target->bounds.x0, (short)(definition->list_footer_bounds.x0 + offset.x));
+			target->bounds.x1 = MAX(target->bounds.x1, (short)(definition->list_footer_bounds.x1 + offset.x));
+		}
+	}
 	target->icon_bounds = icon_bounds;
 	target->label = target_label;
 	target->label_bounds = target_label_bounds;
 
 	return;
+}
+
+/* port: Edit Gametypes draws the existing labels, values and help in
+the selection panel. The spinner still owns its value and input. */
+wchar_t const *ui_widget_port_editor_text(struct widget_instance *widget, short index)
+{
+	struct ui_widget_definition *definition;
+	wchar_t const *text;
+	long strings;
+
+	if (!widget)
+		return L"";
+	definition = ui_widget_definition_get(widget->definition_tag_index);
+	strings = definition->text_label_string_list.index;
+	if (widget->type == _ui_widget_type_spinner_list)
+	{
+		index = widget->parameters.list.selected_index;
+		text = ui_widget_port_spinner_string(widget, index);
+		if (!text && strings != NONE)
+			text = spinner_string_list_get_string(strings, index);
+	}
+	else
+	{
+		if (index == NONE)
+			index = widget->parameters.text_box.string_list_index;
+		if (index == NONE)
+			index = definition->string_list_index;
+		if (index >= SPINNER_EXTRA_DESCRIPTION_BASE &&
+			index < SPINNER_EXTRA_DESCRIPTION_BASE + (short)NUMBEROF(kills_to_win_extra_descriptions))
+			return kills_to_win_extra_descriptions[index - SPINNER_EXTRA_DESCRIPTION_BASE];
+		text = strings == NONE ? NULL : unicode_string_list_get_string(strings, index);
+	}
+	return text ? text : L"";
+}
+
+/* port: a drawn controller prompt replaces the hidden legend and its hit target */
+void ui_widget_port_button_target(struct widget_instance *widget, rectangle2d const *bounds, short button)
+{
+	struct ui_mouse_target *target;
+
+	if (!ui_mouse_noting_targets || widget->disabled || !widget->visible || ui_mouse_target_count >= UI_MOUSE_MAXIMUM_TARGETS)
+		return;
+	target = &ui_mouse_targets[ui_mouse_target_count++];
+	memset(target, 0, sizeof(*target));
+	target->widget = widget;
+	target->bounds = target->icon_bounds = *bounds;
+	target->kind = _ui_mouse_target_button;
+	target->button_index = button;
+}
+
+/* port: the visible editor rows have different bounds from the original widgets */
+void ui_widget_port_editor_target(struct widget_instance *widget, rectangle2d const *bounds)
+{
+	struct ui_mouse_target *target;
+
+	if (!ui_mouse_noting_targets || widget->disabled || !widget->visible || ui_mouse_target_count >= UI_MOUSE_MAXIMUM_TARGETS)
+		return;
+	target = &ui_mouse_targets[ui_mouse_target_count++];
+	memset(target, 0, sizeof(*target));
+	target->widget = widget;
+	target->bounds = *bounds;
+	target->kind = widget->type == _ui_widget_type_spinner_list ? _ui_mouse_target_value : _ui_mouse_target_item;
+	target->button_index = NONE;
+	target->split_x = (bounds->x0 + bounds->x1) / 2;
+	target->split_y = (bounds->y0 + bounds->y1) / 2;
 }
 
 /* makes a setting row its value: an item whose only value child is a value
@@ -6374,6 +7060,9 @@ static void ui_mouse_fit_button_targets(
 
 		if (target->kind != _ui_mouse_target_button || !ui_mouse_pointer_is_touch)
 			continue;
+		/* port: Mods and the download prompt supply complete touch rectangles. */
+		if (target->widget && pc_menu_mods_buttons(widget_instance_get_topmost_parent(target->widget)))
+			continue;
 		if (target->bounds.y1 >= 400)
 		{
 			short bottom = 480;
@@ -6416,7 +7105,8 @@ static void ui_mouse_fit_button_targets(
 	return;
 }
 
-/* the target drawn last (so on top, and the innermost) under a point */
+/* the target drawn last (so on top, and the innermost) under a point; none if
+a disabled widget is drawn over it */
 static struct ui_mouse_target *ui_mouse_target_at(
 	short x,
 	short y)
@@ -6428,7 +7118,23 @@ static struct ui_mouse_target *ui_mouse_target_at(
 		rectangle2d const *bounds = &ui_mouse_targets[index].bounds;
 
 		if (x >= bounds->x0 && x < bounds->x1 && y >= bounds->y0 && y < bounds->y1)
+		{
+			long dead;
+
+			if (ui_mouse_targets[index].kind == _ui_mouse_target_deleted)
+				return NULL;
+			for (dead = 0; dead < ui_mouse_dead_count; dead++)
+			{
+				rectangle2d const *dead_bounds = &ui_mouse_dead_bounds[dead];
+
+				if (ui_mouse_dead_after[dead] > index &&
+					x >= dead_bounds->x0 && x < dead_bounds->x1 && y >= dead_bounds->y0 && y < dead_bounds->y1)
+				{
+					return NULL;
+				}
+			}
 			return &ui_mouse_targets[index];
+		}
 	}
 
 	return NULL;
@@ -6528,46 +7234,41 @@ static void ui_mouse_step_list_to_slot(
 	return;
 }
 
-/* the widget the wheel steps: the innermost on the focus's way that the
-d-pad steps through; a touch drag skips a list showing one value at a time
-(a setting), moving between the rows, so a drag never changes a value; that
-takes a tap on one of its halves; the desktop wheel keeps the game's own
-d-pad reach and steps a setting's value */
-static struct widget_instance *ui_mouse_wheel_widget(
-	struct widget_instance *root,
-	boolean skip_settings)
+/* port: the category sliders: the chooser rows of the gametype and map lists, and the SHOW and PLAYER rows of
+the controls screens. The wheel steps one when it has the focus, and never moves the focus onto one. */
+static boolean ui_mouse_category_spinner(
+	struct widget_instance *widget)
 {
-	struct widget_instance *result = NULL;
-	struct widget_instance *widget;
-
-	for (widget = root; widget; widget = widget->focused_child)
-	{
-		struct ui_widget_definition *definition = ui_widget_definition_get(widget->definition_tag_index);
-
-		if (skip_settings && widget->type == _ui_widget_type_spinner_list && !ui_mouse_list_shows_several(widget))
-			continue;
-		if (definition->flags & (FLAG(_widget_dpad_updown_tabs_thru_children_bit) |
-			FLAG(_widget_dpad_leftright_tabs_thru_children_bit) |
-			FLAG(_widget_dpad_updown_tabs_thru_list_items_bit) |
-			FLAG(_widget_dpad_leftright_tabs_thru_list_items_bit)))
-		{
-			result = widget;
-		}
-	}
-
-	return result;
+	return widget && widget->type == _ui_widget_type_spinner_list && widget->name &&
+		(!strcmp(widget->name, "group_spinner") || !strcmp(widget->name, "list_item_0_chooser_spinner") ||
+		!strcmp(widget->name, "list_item_0_map_kind_spinner") || !strcmp(widget->name, "pad_group") ||
+		!strcmp(widget->name, "pad_player"));
 }
 
-/* whether the focus passes over a child of a list, which gives a press no
-place to land; the PC version's lists skip their labels and hidden rows
-(widget_instance_port_is_label) at both ends and wrap past them, so
-counting one would let a drag step past the last usable row */
+/* port: what the wheel never moves the focus onto: a bar of buttons (a column list among a list's rows) or a
+row with a category slider in it */
+static boolean ui_mouse_wheel_stops_at(
+	struct widget_instance *child)
+{
+	struct widget_instance *part;
+
+	if (child->type == _ui_widget_type_column_list)
+		return TRUE;
+	for (part = child->child; part; part = part->next)
+	{
+		if (ui_mouse_category_spinner(part))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 static boolean ui_mouse_wheel_skips_child(
 	struct widget_instance *list,
 	struct widget_instance *child)
 {
-	return list->type == _ui_widget_type_column_list && pc_menu_tag(list->definition_tag_index) &&
-		widget_instance_port_is_label(child);
+	return !child->visible ||
+		(list->type == _ui_widget_type_column_list && pc_menu_tag(list->definition_tag_index) &&
+		widget_instance_port_is_label(child));
 }
 
 /* how many presses of a d-pad button can step the focus before it would
@@ -6606,6 +7307,8 @@ static long ui_mouse_wheel_room(
 			{
 				struct ui_widget_definition *child_definition = ui_widget_definition_get(child->definition_tag_index);
 
+				if (ui_mouse_wheel_stops_at(child))
+					break;
 				if ((child_definition->event_handlers.count > 0 ||
 					TEST_FLAG(child_definition->flags, _widget_pass_unhandled_events_to_children_bit) ||
 					list) &&
@@ -6640,6 +7343,8 @@ static long ui_mouse_wheel_room(
 					child;
 					child = forward ? child->next : child->previous)
 				{
+					if (ui_mouse_wheel_stops_at(child))
+						break;
 					if (!child->disabled && !ui_mouse_wheel_skips_child(widget, child))
 						room++;
 				}
@@ -6674,6 +7379,42 @@ static struct widget_instance *ui_mouse_menu(
 	return NULL;
 }
 
+/* port: Q/E and Z/C belong to the tabs on the selection and Mods screens */
+boolean ui_widget_map_selection_active(void)
+{
+	struct widget_instance *screen;
+
+	if (!widget_globals.initialized || widget_globals.initialization_thread)
+		return FALSE;
+	screen = ui_mouse_menu();
+	return pc_menu_map_selection_active(screen) || pc_menu_mods_active(screen);
+}
+
+/* port: the browser shortcuts belong only to the visible Community Maps tab */
+boolean ui_widget_community_maps_active(void)
+{
+	return widget_globals.initialized && !widget_globals.initialization_thread &&
+		menu_mods_community() && pc_menu_mods_active(ui_mouse_menu());
+}
+
+/* port: the map vote has only one button to the right of the chat */
+short ui_widget_lobby_chat_right(void)
+{
+	struct widget_instance *screen;
+
+	if (!widget_globals.initialized || widget_globals.initialization_thread)
+		return 0;
+	screen = ui_mouse_menu();
+	if (!screen || !screen->name || !pc_menu_tag(screen->definition_tag_index))
+		return 0;
+	if (!strcmp(screen->name, "lobby_screen"))
+		/* port: clear the client's three buttons or the host's two columns */
+		return global_network_game_server_get() ? 349 : 231;
+	if (!strcmp(screen->name, "map_vote_screen"))
+		return 472;
+	return 0;
+}
+
 static boolean ui_mouse_menus_active(
 	void)
 {
@@ -6685,15 +7426,56 @@ static boolean ui_mouse_menus_active(
 	return virtual_keyboard_active() || ui_mouse_menu() != NULL || game_engine_showing_postgame();
 }
 
+/* port: menu_functions.c: whether a row is the gametype list's scroll row now */
+boolean pc_menu_gametype_scroll_row(struct widget_instance *row);
+/* port: menu_functions.c: a click on one of the gametype list's scroll rows pages the list */
+void pc_menu_gametype_scroll_click(struct widget_instance *row);
+
 /* port: a row of a list to choose from (the PC version's menus' lists of
 gametypes, maps, profiles, levels and games, and the port's of mods:
 port/assets/menus) */
 static boolean ui_mouse_selection_row(
 	struct widget_instance *widget)
 {
-	return widget && widget->parent && pc_menu_tag(widget->parent->definition_tag_index) &&
-		(!strncmp(widget->name, "list_item_", 10) || !strncmp(widget->name, "server_item_", 12) ||
+	if (custom_edition_menu_widget(widget) && pc_menu_gametype_scroll_row(widget))
+		return FALSE;
+	if (custom_edition_menu_widget(widget) && widget->parent && !strcmp(widget->parent->name, "select_screen_list_template") &&
+		(!strcmp(widget->name, "list_item_0") || !strcmp(widget->name, "list_item_10")))
+		return FALSE;
+	return widget && widget->parent &&
+		(pc_menu_tag(widget->parent->definition_tag_index) ||
+		(custom_edition_menu_widget(widget) && (!strcmp(widget->parent->name, "select_screen_list_template") ||
+		!strcmp(widget->parent->name, "gametype_select_list")))) &&		(!strncmp(widget->name, "list_item_", 10) || !strncmp(widget->name, "server_item_", 12) ||
 			!strncmp(widget->name, "op_mod_", 7));
+}
+
+/* port: a row of the map list or colour screen of a map's own, which is shown hovered but not focused (the
+first and last rows are the scroll buttons, which take the focus). Add "gametype_select_list" here for its rows. */
+static boolean ui_mouse_hover_only_row(
+	struct widget_instance *widget)
+{
+	struct widget_instance *parent = widget ? widget->parent : NULL;
+
+	if (!parent || !parent->name || !widget->name || strncmp(widget->name, "list_item_", 10))
+		return FALSE;
+	/* port: the gametype list's rows: row 0 is its category chooser, the rest are gametypes */
+	if (!strcmp(parent->name, "gametype_select_list"))
+		return strcmp(widget->name, "list_item_0") != 0;
+	if (strcmp(parent->name, "select_screen_list_template") && strcmp(parent->name, "color_select_list"))
+		return FALSE;
+	return strcmp(widget->name, "list_item_0") && strcmp(widget->name, "list_item_10");
+}
+/* port: the scroll rows of those lists: hovering them changes nothing (a click still presses them) */
+static boolean ui_mouse_scroll_row(
+	struct widget_instance *widget)
+{
+	struct widget_instance *parent = widget ? widget->parent : NULL;
+
+	/* port: the gametype list's scroll rows: hovering them changes nothing */
+	if (pc_menu_gametype_scroll_row(widget))
+		return TRUE;
+	if (!parent || !parent->name || !widget->name)
+		return FALSE;
 }
 
 /* logs a tap the menus resolved: where it was and the target the click acts
@@ -6739,9 +7521,8 @@ static void ui_debug_log_click(
 	return;
 }
 
-/* port: a press the menus post from their updates (menu_functions.c: the
-server browser's join, once its game is reached), posted where the mouse's
-are: one posted while the widgets update or draw would be overwritten by the
+/* port: post the menus' queued presses where the mouse's are. A press
+posted while the widgets update or draw would be overwritten by the
 next frame's events (queue_event keeps the latest) */
 static short ui_widget_port_press_controller = NONE;
 static short ui_widget_port_press_button;
@@ -6799,6 +7580,7 @@ static void ui_widgets_process_mouse(
 	short controller_index = 0;
 	boolean pointer_active;
 	boolean keyboard_active;
+	struct widget_instance *previous_hover;
 
 	ui_debug_frame++;
 	pointer_active = halo_ui_pointer_update(ui_mouse_menus_active(), &pointer) != 0;
@@ -6817,6 +7599,28 @@ static void ui_widgets_process_mouse(
 	/* the virtual keyboard takes the pointer's clicks itself; a click that
 	closes it (Done) is not also a click on the menu behind */
 	keyboard_active = virtual_keyboard_active();
+	/* port: a drag scrolls the list it began in, even after the finger
+	has left the chat or lifted (touch_menu.c retains the down point) */
+	if (pointer_active && !keyboard_active && pointer.wheel_steps)
+	{
+		short x = pointer.touch ? pointer.down_x : pointer.x;
+		short y = pointer.touch ? pointer.down_y : pointer.y;
+		struct widget_instance *screen = ui_mouse_menu();
+
+		if (network_chat_lobby_scroll(x, y, pointer.wheel_steps))
+			pointer.wheel_steps = 0;
+		else if (pc_menu_lobby_scroll(screen, x, y, pointer.wheel_steps))
+		{
+			/* port: keep the focused row still at either end (list_scroll) */
+			ui_mouse_focused_last = TRUE;
+			pointer.wheel_steps = 0;
+		}
+		/* port: scroll through maps before the footer can take focus */
+		else if (pc_menu_map_selection_scroll(screen, pointer.wheel_steps))
+			pointer.wheel_steps = 0;
+		else if (screen && pc_menu_map_vote_scroll(screen, pointer.wheel_steps))
+			pointer.wheel_steps = 0;
+	}
 	if (pointer_active && keyboard_active && pointer.left_clicks)
 	{
 		long hit;
@@ -6839,7 +7643,14 @@ static void ui_widgets_process_mouse(
 			ui_mouse_hover_x = pointer.x;
 			ui_mouse_hover_y = pointer.y;
 		}
-		if (pointer.left_clicks)
+		/* (a click on the carnage report's touchscreen buttons is the
+		report's: touch_postgame.c; one on the Xbox's main menu's line to
+		the PC version's menus, menu_switch.c's) */
+		if (pointer.left_clicks &&
+			(!game_engine_showing_postgame() || !touch_postgame_click(pointer.click_x, pointer.click_y)) &&
+			/* port: the labels and button glyphs change the visible map list */
+			!pc_menu_map_selection_click(ui_mouse_menu(), pointer.click_x, pointer.click_y) &&
+			!(ui_mouse_menu() && menu_switch_click(ui_mouse_menu()->definition_tag_index, pointer.click_x, pointer.click_y)))
 		{
 			ui_mouse_click_pending = TRUE;
 			ui_mouse_click_x = pointer.click_x;
@@ -6849,42 +7660,47 @@ static void ui_widgets_process_mouse(
 			ui_mouse_press(_widget_event_b_button);
 		if (pointer.wheel_steps && ui_mouse_menu())
 		{
-			boolean touch = pointer.touch != 0;
-			struct widget_instance *widget = ui_mouse_wheel_widget(ui_mouse_menu(), touch);
+			struct widget_instance *focused = ui_mouse_menu();
 			boolean going_forward = pointer.wheel_steps < 0;
-			short back = _widget_event_dpad_up, forward = _widget_event_dpad_down, button;
+			short button, opposite;
 			long room = NONE;
 			long index;
 			long step;
 
-			if (widget)
-				ui_mouse_list_directions(widget, &back, &forward);
-			/* a sideways PC widget (typically a screen's button bar) steps
-			sideways only, and the d-pad's up and down pass over it to a widget
-			above it on the focus's way, so a touch drag or the wheel leaves it
-			the same way (the wheel, past a list's last row onto the bar, went
-			back and forth between its buttons) */
-			if (widget && back == _widget_event_dpad_left && pc_menu_tag(widget->definition_tag_index) &&
-				ui_mouse_wheel_room(ui_mouse_menu(), _widget_event_dpad_up, FALSE) != NONE)
+			/* (a spinner is the end of the way: its own items are not the focus) */
+			while (focused->focused_child && focused->type != _ui_widget_type_spinner_list)
+				focused = focused->focused_child;
+			if (ui_mouse_category_spinner(focused))
 			{
-				back = _widget_event_dpad_up;
-				forward = _widget_event_dpad_down;
+				/* a category slider with the focus: the wheel steps it, and nothing else */
+				button = going_forward ? _widget_event_dpad_right : _widget_event_dpad_left;
 			}
-			button = going_forward ? forward : back;
-			/* only a touch drag stops at the ends, and does nothing with no list
-			to step; the desktop wheel wraps as the d-pad does, and falls back
-			to up and down */
-			if (touch)
+			else
 			{
-				room = widget ? ui_mouse_wheel_room(ui_mouse_menu(), button, going_forward) : 0;
+				button = going_forward ? _widget_event_dpad_down : _widget_event_dpad_up;
+				room = ui_mouse_wheel_room(ui_mouse_menu(), button, going_forward);
+				if (room == NONE)
+				{
+					/* no list steps up and down here (a spinner of several items): it steps sideways */
+					button = going_forward ? _widget_event_dpad_right : _widget_event_dpad_left;
+					room = ui_mouse_wheel_room(ui_mouse_menu(), button, going_forward);
+				}
+				if (room == NONE)
+					room = 0;
+				opposite = button == _widget_event_dpad_down ? _widget_event_dpad_up :
+					button == _widget_event_dpad_up ? _widget_event_dpad_down :
+					button == _widget_event_dpad_right ? _widget_event_dpad_left : _widget_event_dpad_right;
 				/* the presses still waiting step the list first */
-				for (index = 0; widget && room != NONE && index < ui_mouse_press_count; index++)
+				for (index = 0; index < ui_mouse_press_count; index++)
 				{
 					if (ui_mouse_presses[index] == button)
 						room = MAX(room - 1, 0);
-					else if (ui_mouse_presses[index] == (going_forward ? back : forward))
+					else if (ui_mouse_presses[index] == opposite)
 						room++;
 				}
+				/* the end of the list: the cue that it moved, and nothing more */
+				if (room == 0)
+					ui_play_audio_feedback_sound(_ui_audio_feedback_cursor);
 			}
 			for (step = 0; step < ABS(pointer.wheel_steps) && step < 4 && (room == NONE || step < room); step++)
 				ui_mouse_press(button);
@@ -6892,6 +7708,11 @@ static void ui_widgets_process_mouse(
 		if (!ui_mouse_press_count && ui_mouse_hover_pending)
 		{
 			ui_mouse_hover_pending = FALSE;
+			previous_hover = ui_mouse_hover_row;
+			ui_mouse_hover_row = NULL;
+			/* port: the Mods tabs and join prompt draw their own buttons. */
+			if (!ui_mouse_pointer_is_touch && pc_menu_mods_buttons(ui_mouse_menu()))
+				menu_mods_hover(ui_mouse_hover_x, ui_mouse_hover_y);
 			target = ui_mouse_target_at(ui_mouse_hover_x, ui_mouse_hover_y);
 			if (target)
 			{
@@ -6899,6 +7720,21 @@ static void ui_widgets_process_mouse(
 				{
 				case _ui_mouse_target_item:
 				case _ui_mouse_target_value:
+					/* port: a column list that is itself an item (a screen's bar of buttons) is only the box
+					around its items: it does nothing, so its first button is not hovered for the whole bar */
+					if (target->widget->type == _ui_widget_type_column_list && target->widget->focused_child)
+						break;
+					if (ui_mouse_scroll_row(target->widget))
+						break;
+					/* port: the rows of a map's own lists are only shown hovered (white text, the cursor
+					sound): the focus, and what it chooses, stay until a click */
+					if (ui_mouse_hover_only_row(target->widget))
+					{
+						ui_mouse_hover_row = target->widget;
+						if (ui_mouse_hover_row != previous_hover)
+							ui_play_audio_feedback_sound(_ui_audio_feedback_cursor);
+						break;
+					}
 					/* (a selection list's row is chosen by a click, not
 					by passing over it on the way to its buttons) */
 					if (!ui_mouse_selection_row(target->widget))
@@ -6925,6 +7761,7 @@ static void ui_widgets_process_mouse(
 			ui_mouse_click_pending = FALSE;
 			/* port: (ui_mouse_hovered_last) */
 			ui_mouse_hovered_last = FALSE;
+			ui_mouse_hover_row = NULL;
 			target = ui_mouse_target_at(ui_mouse_click_x, ui_mouse_click_y);
 			if (ui_debug_targets_enabled())
 				ui_debug_log_click(ui_mouse_click_x, ui_mouse_click_y, target, ui_debug_frame - ui_debug_click_frame);
@@ -6933,6 +7770,24 @@ static void ui_widgets_process_mouse(
 				switch (target->kind)
 				{
 				case _ui_mouse_target_item:
+					/* port: a click on a column list itself, not on one of its
+					items (a map's label drawn over the list, which is no
+					target), does nothing: A would press the item last focused */
+					if (custom_edition_menu_widget(target->widget) &&
+						target->widget->type == _ui_widget_type_column_list && target->widget->focused_child)
+						break;
+					/* port: the gametype list's scroll rows page the list at once, whatever has the focus */
+					if (pc_menu_gametype_scroll_row(target->widget))
+					{
+						pc_menu_gametype_scroll_click(target->widget);
+						break;
+					}
+					/* port: a click on the star must never send Join Game */
+					if (pc_menu_browser_star_click(target->widget, ui_mouse_click_x))
+					{
+						ui_mouse_give_focus(target->widget);
+						break;
+					}
 					/* (a selection list's row: chosen by a click, used by
 					a click on it chosen) */
 					if (ui_mouse_selection_row(target->widget) && target->widget->parent &&
@@ -6960,6 +7815,9 @@ static void ui_widgets_process_mouse(
 				case _ui_mouse_target_list_slot:
 					ui_mouse_step_list_to_slot(target->widget);
 					ui_mouse_press(_gamepad_analog_button_a);
+					break;
+				case _ui_mouse_target_scroll_to_row:
+					ui_mouse_give_focus(target->widget);
 					break;
 				case _ui_mouse_target_button:
 					ui_mouse_press(target->button_index);
@@ -6994,7 +7852,9 @@ static void ui_widgets_process_mouse(
 					if (ui_mouse_targets[index].kind != _ui_mouse_target_button)
 						break;
 				}
-				if (index == ui_mouse_target_count)
+				/* port: Mods handles its own rows and dialog choices. A miss
+				must not activate the current download or removal choice. */
+				if (index == ui_mouse_target_count && !pc_menu_mods_buttons(ui_mouse_menu()))
 					ui_mouse_press(_gamepad_analog_button_a);
 			}
 		}
@@ -7005,10 +7865,14 @@ static void ui_widgets_process_mouse(
 		}
 	}
 	ui_mouse_target_count = 0;
+	ui_mouse_dead_count = 0;
 	ui_mouse_targets_settled = FALSE;
 
 	return;
 }
+
+/* port: port/linux/game/menu_functions.c; optional PC legend spacing. */
+short menu_functions_glyph_offset(struct widget_instance *widget);
 
 static void widget_instance_render_recursive(
 	struct widget_instance *widget,
@@ -7028,12 +7892,16 @@ static void widget_instance_render_recursive(
 	struct bitmap_data *custom_edition_picture;
 	short frame_index;
 
+	short mcc_picture_index; /* port: MCC owns its preview cache. */
+
 	if (!use_nifty_plasma_fx &&
 		TEST_FLAG(definition->flags, _widget_always_render_with_nifty_fx_bit))
 	{
 		use_nifty_plasma_fx = TRUE;
 	}
 	offset.x += widget->horizontal_offset;
+	/* port: move the complete PC legend group, including its mouse target. */
+	offset.x += menu_functions_glyph_offset(widget);
 	offset.y += widget->vertical_offset;
 	for (input_index = 0;
 		input_index < definition->game_data_inputs.count;
@@ -7048,12 +7916,47 @@ static void widget_instance_render_recursive(
 	}
 	if (!widget->visible)
 		return;
+	/* port: Edit Gametypes draws the visible rows and their targets
+	together. Render the original footer with its own controls. */
+	if (widget->type == _ui_widget_type_column_list && (child = pc_menu_gametype_editor_draw(widget, offset)) != NULL)
+	{
+		widget_instance_render_recursive(child, clip_rect, offset, child == widget->focused_child, use_nifty_plasma_fx);
+		return;
+	}
 	ui_mouse_note_target(widget, definition, offset);
+	/* port: controller prompts use the same targets as the PC footer buttons */
+	if (widget->type == _ui_widget_type_text_box && definition->background_bitmap.index != NONE &&
+		definition->bounds.x1 - definition->bounds.x0 == 128 && definition->bounds.y1 - definition->bounds.y0 == 24)
+	{
+		rectangle2d bounds = definition->bounds;
+
+		offset_rectangle2d(&bounds, offset.x, offset.y);
+		if (pc_menu_controller_prompt(widget, bounds, widget_instance_text_box_is_focused(widget), alpha_modifier,
+			definition->text_label_string_list.index, definition->string_list_index))
+			return;
+	}
+	/* port: the map list and preview share one outline. Keep each row's mouse target. */
+	if (pc_menu_map_selection_draw(widget, offset))
+		return;
 	/* port: a Custom Edition map's picture, drawn over the whole widget, or
 	the unknown level's frame for a map without one
 	(port/linux/game/custom_edition_maps.c) */
 	frame_index = widget->animation.current_frame_index;
-	custom_edition_picture = custom_edition_maps_picture(definition->background_bitmap.index, &frame_index);
+	/* port: only the active lobby row receives list updates. Draw the
+	remembered button of an inactive row with its unselected frame. */
+	if (widget->parent && widget_instance_is_lobby_bar(widget->parent) &&
+		widget->parent->parent->focused_child != widget->parent)
+		frame_index = 0;
+	/* port: MCC display indices never enter the CE provider. A failed MCC
+	 * preview retains the existing unknown frame in every menu style. */
+	mcc_picture_index = mcc_menu_preview_index(definition->background_bitmap.index, frame_index);
+	if (mcc_picture_index != NONE)
+	{
+		frame_index = 13;
+		custom_edition_picture = NULL;
+	}
+	else
+		custom_edition_picture = custom_edition_maps_picture(definition->background_bitmap.index, &frame_index);
 	bitmap = custom_edition_picture ? custom_edition_picture : bitmap_group_get_bitmap_from_sequence(
 		definition->background_bitmap.index,
 		0,
@@ -7080,11 +7983,19 @@ static void widget_instance_render_recursive(
 		 * added. Only flat fills (the dims, and the menus' vertical
 		 * gradient, at most 16 texels wide): a picture is drawn texel for
 		 * texel, so wider bounds would shift it (the loading screen). */
+		/* (a split screen's too: the pause menu's dim of a half screen,
+		640x240, and of a quarter, 320x240, whose right edge is already the
+		quarter's: the 640 columns are centred in the screen) */
 		boolean widen_to_screen =
 			bounds.x0 <= 0 && bounds.y0 <= 0 &&
-			bounds.x1 >= 640 && bounds.y1 >= 480 &&
+			bounds.x1 >= 320 && bounds.y1 >= 240 &&
 			bitmap->width <= 16 &&
 			halo_screen_width() > 640;
+		/* (the view's margins: the centring shift, on either side of the
+		640 columns, or of a quarter's 320; declared here, before the first
+		statement: C89) */
+		long extra = halo_screen_ui_offset_current();
+		short design_right = bounds.x1;
 
 		if (use_nifty_plasma_fx)
 		{
@@ -7095,9 +8006,8 @@ static void widget_instance_render_recursive(
 		}
 		if (widen_to_screen)
 		{
-			long extra = (halo_screen_width() - 640) / 2;
 			bounds.x0 -= (short)extra;
-			bounds.x1 = (short)(640 + extra);
+			bounds.x1 = (short)(bounds.x1 + extra);
 		}
 		bounds.x0 += offset.x;
 		bounds.x1 += offset.x;
@@ -7117,10 +8027,9 @@ static void widget_instance_render_recursive(
 			/* widen the clip by the same amount (it is offset-shifted but
 			 * still 640-wide at the edges) so the dim is not clipped back
 			 * to the centered columns */
-			long extra = (halo_screen_width() - 640) / 2;
 			if (clip->x0 <= 0)
 				clip->x0 -= (short)extra;
-			if (clip->x1 >= 640)
+			if (clip->x1 >= design_right)
 				clip->x1 = (short)(clip->x1 + extra);
 		}
 		if (TEST_FLAG(definition->flags, _widget_flash_background_bitmap_bit))
@@ -7144,7 +8053,11 @@ static void widget_instance_render_recursive(
 			boolean stretched = custom_edition_picture &&
 				custom_edition_maps_campaign_level(widget->animation.current_frame_index) == NONE;
 
-			if (pc_menu_frame_placement(bitmap, &frame_x, &frame_y, &frame_width, &frame_height))
+			/* port: MCC art fits and clips to this style's authored thumbnail
+			 * rectangle; only the MCC module decodes or owns its texture. */
+			if (mcc_picture_index != NONE && mcc_menu_preview_draw(mcc_picture_index, &bounds, clip, color, &multitexture_params))
+				shown = FALSE;
+			if (shown && pc_menu_frame_placement(bitmap, &frame_x, &frame_y, &frame_width, &frame_height))
 			{
 				bounds.x0 += frame_x;
 				bounds.y0 += frame_y;
@@ -7154,7 +8067,10 @@ static void widget_instance_render_recursive(
 				texels.y1 = (short)((long)(bounds.y1 - bounds.y0) * bitmap->height / frame_height);
 				shown = bounds.x1 > bounds.x0 && bounds.y1 > bounds.y0;
 			}
-			if (shown)
+			/* port: retain native drawing unless a recognized PC-menu legend is replaced. */
+			if (shown && !menu_button_glyph_draw(menu_functions_glyph_button(widget, ui_mouse_key_button(widget)),
+				widget->local_player_index >= 0 && widget->local_player_index < 4 ?
+				widget->local_player_index : 0, &bounds, clip, color))
 			{
 				draw_bitmap_in_rect(
 					bitmap,
@@ -7163,7 +8079,7 @@ static void widget_instance_render_recursive(
 					clip,
 					color,
 					&multitexture_params,
-					FALSE);
+					custom_edition_menu_widget(widget) && widget->disabled);
 			}
 		}
 		if (use_nifty_plasma_fx)
@@ -7425,6 +8341,10 @@ void render_ui_widgets(
             host_debug_state(1,(unsigned int)&widget_globals.fade_to_black);
         }
 #endif
+		/* port: the Xbox's main menu's line naming the way to the PC
+		version's menus (port/linux/game/menu_switch.c) */
+		if (first_players_render && we_are_at_the_main_menu && widget_globals.active_widgets[0])
+			menu_switch_render(widget_globals.active_widgets[0]->definition_tag_index);
 		if (first_players_render && !ui_mouse_targets_settled)
 		{
 			/* fit the legends while the rows are still targets (merging
@@ -7591,23 +8511,46 @@ static __inline void spinner_list_update(
 spinner list and the column list keep separate updaters rather than sharing one
 parameterised helper */
 
+/* port: the row of a list last focused, kept while the focus is on the list's buttons */
 static void column_list_update(
 	struct widget_instance *widget,
 	struct ui_widget_definition *definition)
 {
 	struct widget_instance *child;
+	struct widget_instance *focused = widget->focused_child;
+	boolean scroll_list = custom_edition_menu_widget(widget) && (!strcmp(widget->name, "select_screen_list_template") ||
+		!strcmp(widget->name, "color_select_list"));
 
+	/* port: a map's own lists have rows of three frames */
+	boolean own_list = custom_edition_menu_widget(widget) && (scroll_list ||
+		!strcmp(widget->name, "gametype_select_list") ||
+		!strcmp(widget->name, "gamepad_avail_list") ||
+		!strcmp(widget->name, "gamepad_used_list"));
+
+	if (own_list && focused && focused->name && !strncmp(focused->name, "list_item_", 10) &&
+		!(scroll_list && (!strcmp(focused->name, "list_item_0") || !strcmp(focused->name, "list_item_10"))))
+	{
+		column_remembered_list = widget;
+		column_remembered_row = focused;
+	}
 	for (child = widget->child; child; child = child->next)
 	{
-		if (child == widget->focused_child)
-		{
-			if (child->animation.number_of_sprite_frames == 2)
-				child->animation.current_frame_index = 1;
-		}
-		else if (child->animation.number_of_sprite_frames == 2)
+		boolean has_frames = child->animation.number_of_sprite_frames == 2 ||
+			(own_list && child->animation.number_of_sprite_frames == 3);
+		boolean row = child->name && !strncmp(child->name, "list_item_", 10);
+
+		if (!has_frames)
+			continue;
+		/* port: the scroll rows of the map list and the colour screen are never drawn selected */
+		if (scroll_list && (!strcmp(child->name, "list_item_0") || !strcmp(child->name, "list_item_10")))
 		{
 			child->animation.current_frame_index = 0;
+			continue;
 		}
+		if (row && column_remembered_list == widget && column_remembered_row)
+			child->animation.current_frame_index = child == column_remembered_row ? 1 : 0;
+		else
+			child->animation.current_frame_index = child == focused ? 1 : 0;
 	}
 
 	return;
@@ -7636,6 +8579,8 @@ static void widget_instance_tab_to_next_valid_widget(
 				widget_instance_port_is_label(child)))
 		{
 			widget->focused_child = child;
+			/* port: (widget_instance_refocus_passthrough) */
+			widget_instance_refocus_passthrough(child);
 			break;
 		}
 		child = child->next;
@@ -7678,6 +8623,8 @@ static void widget_instance_tab_to_previous_valid_widget(
 				widget_instance_port_is_label(child)))
 		{
 			widget->focused_child = child;
+			/* port: (widget_instance_refocus_passthrough) */
+			widget_instance_refocus_passthrough(child);
 			break;
 		}
 		if (child->previous)
@@ -7707,7 +8654,8 @@ static boolean widget_takes_any_controller(
 static short widget_event_controller(
 	struct widget_instance const *widget)
 {
-	return widget_takes_any_controller(widget) ? NONE : widget->local_player_index;
+	return widget_takes_any_controller(widget) || pc_menu_screen_reads_every_controller(widget) ? NONE :
+		widget->local_player_index;
 }
 
 /* port: whether a widget of the local player (NONE: any) takes the
@@ -7722,10 +8670,12 @@ static boolean widget_takes_events_of_controller(
 {
 	short player;
 
+	if (pc_menu_screen_routes_by_controller(widget))
+		return !widget->parent || widget->local_player_index == controller_index;
 	if (widget->local_player_index == NONE || widget->local_player_index == controller_index)
 		return TRUE;
 	if (controller_index > 0 && controller_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS &&
-		widget_takes_any_controller(widget))
+		(widget_takes_any_controller(widget) || pc_menu_screen_reads_every_controller(widget)))
 	{
 		return TRUE;
 	}
@@ -7753,18 +8703,7 @@ static void widget_instance_process_one_event_recursive(
 	boolean event_for_this_widget = widget_takes_events_of_controller(widget, event->controller_index);
 	long audio_feedback = _ui_audio_feedback_none;
 
-	match_assert(
-		"c:\\halo\\SOURCE\\interface\\ui_widget.c",
-		3067,
-		widget && definition && event && return_widget_deleted);
-	if (event->type == _event_type_button &&
-		event->data.button.index >= _widget_event_dpad_up &&
-		event->data.button.index <= _widget_event_dpad_right)
-	{
-		ui_mouse_focused_last = FALSE;
-		/* port: (ui_mouse_hovered_last) */
-		ui_mouse_hovered_last = FALSE;
-	}
+	/* port: apply the original repeat interval before the Mods tab consumes the direction */
 	if (event->type == _event_type_button &&
 		event->data.button.value > 1 &&
 		event->controller_index >= 0 &&
@@ -7777,6 +8716,48 @@ static void widget_instance_process_one_event_recursive(
 			DPAD_EVENT_REPEAT_MILLISECONDS)
 	{
 		event->data.button.value = 1;
+	}
+	/* port: the Mods list retains focus while Community Maps owns the input */
+	if (event_for_this_widget && !widget->parent &&
+		(event->type == _event_type_button || event->type == _event_type_left_stick) && pc_menu_mods_active(widget))
+	{
+		boolean handled = menu_mods_community() || menu_mods_details();
+
+		if (event->type == _event_type_button && event->data.button.value == 1)
+			handled = menu_mods_button(event->data.button.index);
+		else if (event->type == _event_type_left_stick && menu_mods_community())
+			menu_mods_stick(event->data.stick.x, event->data.stick.y);
+		if (handled)
+		{
+			if (event->type == _event_type_button && event->data.button.value == 1 &&
+				event->controller_index >= 0 && event->controller_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS &&
+				event->data.button.index >= _widget_event_dpad_up && event->data.button.index <= _widget_event_dpad_right)
+				dpad_event_times[event->controller_index][event->data.button.index - _widget_event_dpad_up] =
+					widget_globals.current_system_milliseconds;
+			*return_widget_deleted = FALSE;
+			return;
+		}
+	}
+	/* port: a controller shortcut owns the press before the focused child can act on it */
+	if (event_for_this_widget && !widget->parent && event->type == _event_type_button &&
+		event->data.button.value == 1 && (event->data.button.physical ||
+			event->data.button.index == _gamepad_analog_button_y || event->data.button.index == _gamepad_analog_button_x) &&
+		pc_menu_controller_button(widget, event->data.button.index, event->controller_index,
+			event->data.button.physical, return_widget_deleted))
+		return;
+
+	match_assert(
+		"c:\\halo\\SOURCE\\interface\\ui_widget.c",
+		3067,
+		widget && definition && event && return_widget_deleted);
+	if (event->type == _event_type_button &&
+		event->data.button.index >= _widget_event_dpad_up &&
+		event->data.button.index <= _widget_event_dpad_right)
+	{
+		ui_mouse_focused_last = FALSE;
+		/* port: (ui_mouse_hovered_last) */
+		ui_mouse_hovered_last = FALSE;
+		ui_mouse_hover_row = NULL;
 	}
 	if (widget->close_if_local_player_controller_present == TRUE)
 	{
@@ -7856,6 +8837,17 @@ static void widget_instance_process_one_event_recursive(
 			{
 				handled_by_event_handler = TRUE;
 			}
+			if (!handled_by_event_handler && event->data.button.index == _widget_event_b_button)
+			{
+				extern boolean pc_menu_network_back(struct widget_instance *widget);
+				extern boolean pc_menu_gamepad_back(struct widget_instance *widget);
+
+				if (custom_edition_menu_widget(widget) && (pc_menu_gamepad_back(widget) || pc_menu_network_back(widget)))
+				{
+					handled_by_event_handler = TRUE;
+					event_handled = TRUE;
+				}
+			}
 			if (!handled_by_event_handler)
 			{
 				widget_instance_go_back_to_previous(widget);
@@ -7893,6 +8885,40 @@ static void widget_instance_process_one_event_recursive(
 	if (!widget_deleted)
 	{
 		widget_instance_update_animation_parameters(widget);
+		if (event_for_this_widget && !event_handled && !widget->parent &&
+			event->type == _event_type_button && event->data.button.value == 1)
+		{
+			extern boolean pc_menu_gamepad_button(struct widget_instance *widget, short button);
+
+			/* port: the map list scrolls past its visible rows before tabbing to the footer */
+			if (pc_menu_map_selection_button(widget, event->data.button.index) ||
+				(custom_edition_menu_widget(widget) && pc_menu_gamepad_button(widget, event->data.button.index)))
+				event_handled = TRUE;
+		}
+		/* port: the stick scrolls the same rows as the D-pad */
+		else if (event_for_this_widget && !event_handled && !widget->parent &&
+			event->type == _event_type_left_stick &&
+			(event->data.stick.y == SHORT_MIN || event->data.stick.y == SHORT_MAX))
+		{
+			event_handled = pc_menu_map_selection_button(widget,
+				event->data.stick.y == SHORT_MIN ? _widget_event_dpad_down : _widget_event_dpad_up);
+		}
+		/* port: the Xbox cards scroll horizontally */
+		else if (event_for_this_widget && !event_handled && !widget->parent &&
+			event->type == _event_type_left_stick &&
+			(event->data.stick.x == SHORT_MIN || event->data.stick.x == SHORT_MAX))
+		{
+			event_handled = pc_menu_map_selection_button(widget,
+				event->data.stick.x == SHORT_MIN ? _widget_event_dpad_left : _widget_event_dpad_right);
+		}
+		if (event_for_this_widget && event->type == _event_type_button &&
+			event->data.button.index == _gamepad_analog_button_a && event->data.button.value == 1)
+		{
+			extern boolean pc_menu_network_open(struct widget_instance *widget);
+
+			if (custom_edition_menu_widget(widget) && pc_menu_network_open(widget))
+				event_handled = TRUE;
+		}
 		if (widget->type == _ui_widget_type_spinner_list)
 			spinner_list_update(widget);
 		else if (widget->type == _ui_widget_type_column_list)
@@ -8291,6 +9317,29 @@ static boolean ui_check_for_pause_game(
 			}
 			local_player_count++;
 		}
+		/* port: MCC selects its owned stock-style pause tree; embedded map menus
+		 * remain available to custom scripts but are never the pause entry. */
+		{
+
+
+			if (mcc_pause_runtime_active())
+			{
+				if ((!network_game || game_engine_allow_pause()) &&
+					pressing_local_player_index == controller_index)
+				{
+					if (widget_globals.active_widgets[controller_index])
+						ui_widgets_close_all_for_local_player(controller_index);
+					else if (network_game || local_player_count <= 1 || !game_time_get_paused())
+					{
+						long screen = mcc_pause_runtime_screen(local_player_count, pressed_by_first_local_player);
+						if (screen == NONE || !ui_widget_load_by_name_or_tag(NULL, screen, NULL,
+							controller_index, NONE, NONE, NONE))
+							error(_error_silent, "mcc: failed to open native pause menu");
+					}
+				}
+				return pause_pressed;
+			}
+		}
 		if (network_game)
 		{
 			if (game_engine_allow_pause() &&
@@ -8611,6 +9660,20 @@ void process_ui_widgets(
 				ui_widget_definition_get(widget->definition_tag_index);
 			struct event_record event = {0};
 
+			/* port: the main menu's switch between the Xbox's menus and the
+			PC version's, which loads ui.map again (port/linux/game/menu_switch.c) */
+			if (we_are_at_the_main_menu && !widget_globals.processing_inhibited &&
+				menu_switch_update(widget->definition_tag_index))
+			{
+				event_manager_flush();
+				return;
+			}
+			/* port: a join can replace the browser, so poll before walking its widgets */
+			if (pc_menu_tag(widget->definition_tag_index) && pc_menu_join_update(widget))
+			{
+				widgets_processed = TRUE;
+				continue;
+			}
 			if (widget_globals.processing_inhibited ||
 				!get_next_event(&event, widget_event_controller(widget)))
 			{

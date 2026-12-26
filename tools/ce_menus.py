@@ -16,9 +16,11 @@ forward slashes (main_menu/main_menu); the root is the main menu.
 
 The bitmaps are drawn from the high-res redraws (--redraws, hand-made SVGs
 in the PC bitmaps' layout), copied to port/assets/menus/svg, at up to 4
-times their size. The pictures with no redraw (renders, screenshots, logos)
-are the Xbox map's bitmap of the same name, where it has the same pictures
-in the same order (XBOX_BITMAPS: the player's own ui.map draws them, and
+times their size. A redraw may instead be a painted PNG, at a whole multiple
+of the part of its frame the widgets show (PAINTED_PLATFORMS). The pictures
+with no redraw (renders, screenshots, logos) are the Xbox map's bitmap of
+the same name, where it has the same pictures in the same order
+(XBOX_BITMAPS: the player's own ui.map draws them, and
 nothing is shipped), else the --placeholder image, fitted to each frame
 where the PC version's picture is (--pictures: only their bounds are read),
 else to the part of it the widgets show;
@@ -45,6 +47,7 @@ from pathlib import Path
 from typing import Optional
 from xml.sax.saxutils import quoteattr
 
+import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -68,23 +71,60 @@ LEFT_OUT = {
     # port_settings.WIDGET_PATCHES)
     "ui\\shell\\main_menu\\multiplayer_type_select\\checking_updates_screen_create",
     "ui\\shell\\main_menu\\multiplayer_type_select\\checking_updates_screen_join",
+    # (the server browser's Filters' PING, which is not known before a game
+    # is joined (the browser does not ping the master servers' servers), and
+    # TEAMPLAY OPTIONS, which the port's Filters leave to GAME TYPE)
+    "ui\\shell\\main_menu\\multiplayer_type_select\\join_game\\filters\\op_ping",
+    "ui\\shell\\main_menu\\multiplayer_type_select\\join_game\\filters\\op_game_options",
 }
 # children moved: (parent, child) to (x, y); the main menu's Quit a row below
 # Mods, which takes Credits' place; Multiplayer's Edit Gametypes and divider
 # below Co-op, keeping its 32-unit highlight inside the description panel's
 # bottom curve (port_settings.WIDGET_PATCHES)
 CHILD_OFFSETS = {
+    # King's time limit follows the number of hills.
+    ((f"ui\\shell\\{port_settings.KOTH_EDIT}\\koth_options_menu").replace("/", "\\"),
+     (f"ui\\shell\\{port_settings.PLAYLIST_EDIT}\\ctf_edit\\op_time_limit").replace("/", "\\")): (54, 193),
+    # the server browser's source tab (ALL GAMES, DEDICATED, P2P GAMES), 20
+    # units wider than CE's for its words (port_settings.WIDGET_PATCHES): 9
+    # units left, so that its words and arrows are centred in the tab the
+    # screen's border picture outlines (its own box is gone)
+    ("ui\\shell\\main_menu\\multiplayer_type_select\\join_game\\op_browser_mode",
+     "ui\\shell\\main_menu\\multiplayer_type_select\\join_game\\browser_mode_spinner"): (16, 1),
+    # Player Options' rows 27 apart, not 30, so that the host's AIM ASSIST and
+    # SHIELD EFFECTS fit below them and above the help, which some fill with
+    # three lines (port_settings.WIDGET_PATCHES)
+    **{("ui\\shell\\main_menu\\settings_select\\multiplayer_setup\\player_options_edit\\player_options_menu",
+        f"ui\\shell\\main_menu\\settings_select\\multiplayer_setup\\player_options_edit\\op_{row}"): (54, 73 + 27 * index)
+       for index, row in enumerate(port_settings.PLAYER_OPTIONS_ROWS)},
+    # Vehicle Options' eleven rows fit above the help and button bar.
+    **{(f"ui\\shell\\{port_settings.VEHICLE_EDIT}\\vehicle_options_menu".replace("/", "\\"),
+        f"ui\\shell\\{port_settings.VEHICLE_EDIT}\\op_{row}".replace("/", "\\")): (54, y)
+       for row, y in port_settings.VEHICLE_OPTION_ROW_Y.items()},
     ("ui\\shell\\main_menu\\main_menu_select_list", "ui\\shell\\main_menu\\main_menu_item_quit_game"):
         port_settings.QUIT_ITEM_PLACE,
-    ("ui\\shell\\main_menu\\multiplayer_type_select\\multiplayer_type_select_list",
-     "ui\\shell\\main_menu\\multiplayer_type_select\\multiplayer_type_gametypes_item"): (0, 358),
+    # Keep every selectable row's 32-pixel hit area clear of its neighbours and the footer.
+    **{("ui\\shell\\main_menu\\multiplayer_type_select\\multiplayer_type_select_list",
+        f"ui\\shell\\main_menu\\multiplayer_type_select\\multiplayer_type_{item}_item"): (x, y)
+       for item, x, y in (("join_internet", 0, 104), ("join_lan", 0, 136), ("join_direct", 0, 168),
+                          ("create", -32, 200), ("create_internet", 0, 224), ("create_lan", 0, 256),
+                          ("gametypes", 0, 360))},
     ("ui\\shell\\main_menu\\multiplayer_type_select\\multiplayer_type_select_screen",
-     "ui\\shell\\main_menu\\blueline"): (64, 349),
+     "ui\\shell\\main_menu\\blueline"): (64, 356),
     # the browser's rows up under the column titles, into the place of the
     # scroll up button (hidden: the list does not scroll)
     **{("ui\\shell\\main_menu\\multiplayer_type_select\\join_game\\join_game_items_list",
         f"ui\\shell\\main_menu\\multiplayer_type_select\\join_game\\server_item_{row}"): (10, 102 + 17 * (row - 1))
        for row in range(1, 16)},
+    # the server browser's count of servers, wider to the left
+    # (port_settings.WIDGET_PATCHES)
+    ("ui\\shell\\main_menu\\multiplayer_type_select\\join_game\\screen_stats_container",
+     "ui\\shell\\main_menu\\multiplayer_type_select\\join_game\\server_count_label"): (410, 60),
+    # the server browser's Filters' rows, closed up where PING and TEAMPLAY
+    # OPTIONS were (LEFT_OUT)
+    **{("ui\\shell\\main_menu\\multiplayer_type_select\\join_game\\filters\\filters_options_menu",
+        f"ui\\shell\\main_menu\\multiplayer_type_select\\join_game\\filters\\op_{row}"): (54, 133 + 30 * index)
+       for index, row in enumerate(("game_type", "installed_maps"))},
     # the map lists' first row, the SINGLEPLAYER or MULTIPLAYER chooser
     # (port_settings.MAP_KIND_CHOOSER), where the gametype list has its own
     **{(f"ui\\shell\\main_menu\\{list_tag}", "ui\\shell\\main_menu\\new_select\\list_item_0"): (82, 73)
@@ -93,6 +133,12 @@ CHILD_OFFSETS = {
 }
 SCALE = 4
 MAXIMUM_SIZE = 2048
+# a painted redraw (a PNG, not an SVG): the desktop draws it at its own
+# size, so that it stays sharp on a 4K screen; the other platforms, whose
+# textures stay within MAXIMUM_SIZE, draw it reduced by a whole factor,
+# averaged over each area in linear light (which rings at no edge, as a
+# Lanczos filter would)
+PAINTED_PLATFORMS = ("desktop", "android web")
 # the PC fonts this engine's map lacks, and the font drawn instead
 FONTS = {"ui\\gamespy": "ui\\small_ui", "ui\\ticker": "ui\\small_ui"}
 
@@ -121,7 +167,7 @@ REPLACE = [None, "controller", "build_number", "pid"]
 XBOX_BITMAPS = {
     "ui\\shell\\bitmaps\\colors_sm", "ui\\shell\\bitmaps\\mp_map_grafix", "ui\\shell\\bitmaps\\sp_levels",
     "ui\\shell\\main_menu\\difficulty_select\\difficulty_options",
-    "ui\\shell\\main_menu\\difficulty_select\\difficulty_options_small", "ui\\shell\\main_menu\\halo_logo",
+    "ui\\shell\\main_menu\\difficulty_select\\difficulty_options_small",
     "ui\\shell\\main_menu\\settings_select\\player_setup\\player_profile_edit\\color_edit\\player_color_marine_large",
 }
 # the frames with no redraw that are drawn from a frame of the Xbox map's
@@ -135,6 +181,11 @@ XBOX_FRAMES = {
     "shell/main_menu/settings_select/player_setup/player_profile_edit/profile_options__0": 0,
     "shell/main_menu/settings_select/player_setup/player_profile_edit/profile_options__2": 1,
     "shell/main_menu/settings_select/player_setup/player_profile_edit/profile_options__7": 3,
+}
+# the frames drawn with another frame's painted redraw, whose PNG they name
+# (the multiplayer menu's LAN rows show the Internet rows' picture)
+SAME_PICTURES = {
+    "shell/main_menu/multiplayer_type_select/mp_options__1": "shell/main_menu/multiplayer_type_select/mp_options__0",
 }
 PLACEHOLDER_SCALE = 2
 
@@ -151,6 +202,9 @@ WIRED = {
     "mouse emit x event", "emit custom activation event", "single prev cl item activated", "controls back handler",
     "gamespy back handler", "gamespy dismiss error", "gamespy dismiss filters", "gamespy screen init",
     "gamespy screen dispose", "mp type set mode",
+    # (the server browser's: menu_functions.c's lobby_browser_*)
+    "gamespy select header", "gamespy select button", "gamespy select item", "gamespy screen update",
+    "gamespy update filter settings",
     "campaign menu init", "campaign menu continue", "difficulty item select", "solo map list update",
     "load game menu init", "load game menu dispose", "load game menu activated", "load game list update",
     "load game menu delete request", "load game menu delete finish",
@@ -276,6 +330,31 @@ def text_value(utf16: bytes) -> str:
     return text.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "")
 
 
+def strings_xml(lists: dict) -> str:
+    """strings.xml: the PC version's string lists (each tag's strings), with
+    the port's changes to them (port_settings.STRING_OVERRIDES and
+    STRING_INSERTS). Each list names its tag (map=) and each of its strings
+    that is the PC version's its index there (map=), which a map in another
+    language has in its language (menu_tags.c's map_strings)."""
+    lines = ['<?xml version="1.0" encoding="UTF-8"?>',
+             "<!-- The PC version's menus' text (tools/ce_menus.py) -->", "<menus>"]
+    for tag in sorted(lists):
+        strings = lists[tag]
+        originals = list(range(len(strings)))
+        if our_name(tag) in port_settings.STRING_OVERRIDES:
+            strings = port_settings.STRING_OVERRIDES[our_name(tag)]
+            originals = port_settings.OVERRIDE_ORIGINALS.get(our_name(tag), [None] * len(strings))
+        for index, texts in port_settings.STRING_INSERTS.get(our_name(tag), []):
+            strings = strings[:index] + texts + strings[index:]
+            originals = originals[:index] + [None] * len(texts) + originals[index:]
+        lines.append(f"\t<strings{attributes([('name', our_name(tag)), ('map', tag)])}>")
+        lines += [f"\t\t<string{attributes([('text', text), ('map', original)])}/>"
+                  for text, original in zip(strings, originals)]
+        lines.append("\t</strings>")
+    lines.append("</menus>")
+    return "\n".join(lines) + "\n"
+
+
 def flag_names(value: int, names: list) -> str:
     return " ".join(name for bit, name in enumerate(names) if value >> bit & 1) or None
 
@@ -285,6 +364,20 @@ def bounds_text(bounds: tuple) -> str:
 
 
 # ---------- the art
+
+
+def write_port_frame(name: str, index: int, text: str) -> str:
+    svg = MENUS / "port_svg" / f"{name}__{index}.svg"
+    svg.parent.mkdir(parents=True, exist_ok=True)
+    svg.write_text(text)
+    png = f"ce/port/{name}__{index}.png"
+    (MENUS / png).parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(render_svg(svg, SCALE), "RGBA").save(MENUS / png, optimize=True)
+    return png
+
+
+def write_lan_direct_background() -> str:
+    return write_port_frame(port_settings.LAN_DIRECT_BACKGROUND, 0, port_settings.lan_direct_background_svg())
 
 
 class Art:
@@ -329,12 +422,7 @@ class Art:
         width, height) written to port_svg/ and drawn"""
         lines = [f"\t<bitmap{attributes([('name', name)])}>"]
         for index, (text, width, height) in enumerate(frames):
-            svg = MENUS / "port_svg" / f"{name}__{index}.svg"
-            svg.parent.mkdir(parents=True, exist_ok=True)
-            svg.write_text(text)
-            png = f"ce/port/{name}__{index}.png"
-            (MENUS / png).parent.mkdir(parents=True, exist_ok=True)
-            Image.fromarray(render_svg(svg, SCALE), "RGBA").save(MENUS / png, optimize=True)
+            png = write_port_frame(name, index, text)
             self.pngs.append(png)
             lines.append(f"\t\t<frame{attributes([('png', png), ('width', width), ('height', height)])}/>")
         lines.append("\t</bitmap>")
@@ -364,6 +452,13 @@ class Art:
                 self.xbox_frames.append((name, tag, XBOX_FRAMES[name]))
                 lines.append(f"\t\t<frame{attributes([('map', tag), ('index', XBOX_FRAMES[name])])}/>")
                 continue
+            painted = self.painted(relative, index, len(data), width, height, self.shown.get(tag, []))
+            if painted:
+                for png, platform, shown_width, shown_height in painted:
+                    if png not in self.pngs:
+                        self.pngs.append(png)
+                    lines.append(f"\t\t<frame{attributes([('png', png), ('width', shown_width), ('height', shown_height), ('platform', platform)])}/>")
+                continue
             png = f"ce/{relative}__{index}.png"
             self.draw(relative, index, len(data), width, height, MENUS / png, self.shown.get(tag, []))
             self.pngs.append(png)
@@ -374,6 +469,40 @@ class Art:
             lines.append(f"\t\t<frame{attributes([('map', source), ('index', index), ('width', width), ('height', height), ('x', x or None), ('y', y or None)])}/>")
         lines.append("\t</bitmap>")
         return "\n".join(lines)
+
+    def painted(self, relative: str, index: int, count: int, width: int, height: int, shown: list) -> list:
+        """a painted redraw's frames, (png, platform, width, height), or none:
+        the PNG covers the part of its frame the widgets show (as a
+        placeholder does), at a whole multiple of it; the desktop's is the
+        PNG, the other platforms' it reduced to fit MAXIMUM_SIZE
+        (PAINTED_PLATFORMS). A frame of SAME_PICTURES has the other's."""
+        for name in self.frame_sources(relative, index, count):
+            name = SAME_PICTURES.get(name, name)
+            source = self.redraws / f"{name}.png"
+            if not source.is_file():
+                continue
+            copy = SVG_COPIES / f"{name}.png"
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, copy)
+            shown_width = min([width] + [w for w, _ in shown])
+            shown_height = min([height] + [h for _, h in shown])
+            with Image.open(copy) as picture:
+                image = np.asarray(picture.convert("RGBA"))
+            scale = image.shape[1] // shown_width
+            if scale < 1 or image.shape[:2] != (shown_height * scale, shown_width * scale):
+                sys.exit(f"{source}: {image.shape[1]}x{image.shape[0]}, not a whole multiple of "
+                         f"{shown_width}x{shown_height}")
+            small = max([factor for factor in range(1, scale + 1)
+                         if scale % factor == 0 and max(shown_width, shown_height) * factor <= MAXIMUM_SIZE] or [1])
+            frames = []
+            output = SAME_PICTURES.get(f"{relative}__{index}", f"{relative}__{index}")
+            for platform, factor in zip(PAINTED_PLATFORMS, (scale, small)):
+                png = f"ce/{output}.png" if factor == scale else f"ce/{output}_{factor}x.png"
+                (MENUS / png).parent.mkdir(parents=True, exist_ok=True)
+                Image.fromarray(bleed(area_reduce(image, scale // factor)), "RGBA").save(MENUS / png, optimize=True)
+                frames.append((png, platform, shown_width, shown_height))
+            return frames if small < scale else [(frames[0][0], None, shown_width, shown_height)]
+        return []
 
     def draw(self, relative: str, index: int, count: int, width: int, height: int, output: Path,
              shown: list) -> None:
@@ -411,6 +540,23 @@ class Art:
         image.paste(picture, ((area[0] + area[2] - picture.width) // 2, (area[1] + area[3] - picture.height) // 2))
         image.save(output, optimize=True)
         self.pictures.append((output.relative_to(MENUS).as_posix(), width, height, f"{name}.png"))
+
+
+def area_reduce(image: np.ndarray, factor: int) -> np.ndarray:
+    """an RGBA picture made factor times smaller: each texel the mean of the
+    factor x factor it covers, in linear light, weighted by their alpha"""
+    if factor == 1:
+        return image
+    values = image.astype(np.float64) / 255
+    alpha = values[:, :, 3:]
+    linear = np.where(values[:, :, :3] <= 0.04045, values[:, :, :3] / 12.92,
+                      ((values[:, :, :3] + 0.055) / 1.055) ** 2.4) * alpha
+    height, width = image.shape[0] // factor, image.shape[1] // factor
+    mean = np.concatenate([linear, alpha], 2).reshape(height, factor, width, factor, 4).mean((1, 3))
+    covered = mean[:, :, 3:]
+    linear = np.where(covered > 0, mean[:, :, :3] / np.maximum(covered, 1e-12), 0)
+    encoded = np.where(linear <= 0.0031308, linear * 12.92, 1.055 * np.power(linear, 1 / 2.4) - 0.055)
+    return np.clip(np.round(np.concatenate([encoded, covered], 2) * 255), 0, 255).astype(np.uint8)
 
 
 # ---------- the widgets
@@ -544,6 +690,34 @@ def engine_names(source: Path, start: str, count: int) -> list:
     return re.findall(r'"([^"\\]*)"', text[:text.index("}")])[:count]
 
 
+def lobby_flag(art):
+    """The CTF redraw's flag on its own, white so each side can tint it."""
+    drawing = (MENUS / "svg/shell/bitmaps/game_type_grafix__0.svg").read_text()
+    flag = next(line for line in drawing.splitlines() if line.startswith("<path ") and 'fill="#000000"' in line)
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="22" viewBox="23 7 118 107">\n'
+           + flag.replace("#000000", "#ffffff") + "\n</svg>\n")
+    return art.port_picture("lobby/flag", [(svg, 24, 22)])
+
+
+def lobby_star(art):
+    frames = []
+    for fill in ("none", "#fff"):
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28">\n'
+               '  <path transform="translate(0 .5)" d="M14 2 L17.7 9.8 L26 10.9 L20 16.8 L21.5 25 L14 21 L6.5 25 L8 16.8 L2 10.9 L10.3 9.8 Z"\n'
+               f'    stroke="#fff" stroke-width="2.6" stroke-linejoin="round" fill="{fill}"/>\n</svg>\n')
+        frames.append((svg, 28, 28))
+    return art.port_picture("lobby/star", frames)
+
+
+def lobby_highlight(art):
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="152" height="34">\n'
+           '  <defs><filter id="glow" filterUnits="userSpaceOnUse" x="0" y="0" width="152" height="34">\n'
+           '    <feGaussianBlur stdDeviation="5.5 4.2"/>\n'
+           '  </filter></defs>\n'
+           '  <rect x="16" y="13" width="120" height="8" rx="4" fill="#fff" filter="url(#glow)"/>\n</svg>\n')
+    return art.port_picture("lobby/highlight", [(svg, 152, 34)])
+
+
 def pause_art(art):
     lines = []
     for piece in ("left", "center", "right"):
@@ -552,20 +726,46 @@ def pause_art(art):
         lines.append(art.port_picture(f"pause/pausebox_{piece}", [
             (port_settings.pause_box_svg(piece, height), 4 if piece == "center" else 16, 256) for height in heights]))
     for piece in ("left", "center", "right"):
+        name = f"pause/teambox_{piece}"
+        width = 4 if piece == "center" else 16
+        frames = [((MENUS / "port_svg" / f"{name}__{index}.svg").read_text(), width, 256)
+                  for index in range(2)]
+        lines.append(art.port_picture(name, frames))
+    for piece in ("left", "center", "right"):
         lines.append(art.port_picture(f"pause/objectives_{piece}", [
-            (port_settings.pause_box_svg(piece, 195, header=True), 4 if piece == "center" else 16, 256)]))
+            (port_settings.pause_box_svg(piece, height, header=True), 4 if piece == "center" else 16, 256)
+            for height in port_settings.PAUSE_BOX_EXTRA_HEIGHTS]))
     return lines
+
+
+def regenerate_settings():
+    """Write port-owned settings and register any new screens for embedding."""
+    screens = {**port_settings.settings_files(), **port_settings.multiplayer_files()}
+    for name, lines in screens.items():
+        (CE / name).write_text("\n".join(lines))
+    from mcc_menu_patches import regenerate
+    regenerate(CE)
+    manifest = MENUS / "menus.json"
+    data = json.loads(manifest.read_text())
+    files = set(data["files"]) | {"ce/" + name for name in screens} | {write_lan_direct_background()}
+    data["files"] = sorted(name for name in files if name.endswith(".xml")) + sorted(
+        name for name in files if not name.endswith(".xml"))
+    manifest.write_text(json.dumps(data, indent=1) + "\n")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--tags", type=Path, required=True)
-    parser.add_argument("--definitions", type=Path, required=True)
-    parser.add_argument("--redraws", type=Path, required=True)
-    parser.add_argument("--placeholder", type=Path, required=True, help="the picture for frames with no redraw")
+    parser.add_argument("--settings-only", action="store_true", help="regenerate port-owned settings screens and their manifest")
+    parser.add_argument("--tags", type=Path, required="--settings-only" not in sys.argv)
+    parser.add_argument("--definitions", type=Path, required="--settings-only" not in sys.argv)
+    parser.add_argument("--redraws", type=Path, required="--settings-only" not in sys.argv)
+    parser.add_argument("--placeholder", type=Path, required="--settings-only" not in sys.argv, help="the picture for frames with no redraw")
     parser.add_argument("--pictures", type=Path,
                         help="the PC version's pictures, as PNGs by tag path: only where each is, to place its placeholder")
     arguments = parser.parse_args()
+    if arguments.settings_only:
+        regenerate_settings()
+        return
     tags = Tags(arguments.tags, arguments.definitions)
     # (the names of the Xbox's own as the game has them, which the tags' own
     # names give a little differently: "create&edit", "NULL")
@@ -592,6 +792,7 @@ def main() -> None:
                 shown[widget[f"list {kind} bitmap"]].append((right - left, bottom - top) if any(widget[f"{kind} bounds"])
                                                             else size)
     art = Art(tags, arguments.redraws, arguments.placeholder, shown, arguments.pictures)
+    art.pngs.append(write_lan_direct_background())
     fonts = Counter()
     # the widgets, a file for each folder of their tags
     folders = defaultdict(list)
@@ -618,18 +819,9 @@ def main() -> None:
     for name, lines in [*port_settings.settings_files().items(), *port_settings.multiplayer_files().items()]:
         (CE / name).write_text("\n".join(lines))
     # their strings
-    lines = ['<?xml version="1.0" encoding="UTF-8"?>',
-             "<!-- The PC version's menus' text (tools/ce_menus.py) -->", "<menus>"]
-    for tag in sorted(string_lists):
-        strings = [text_value(item["string"]) for item in tags.load(tag, "unicode_string_list")["strings"]]
-        strings = port_settings.STRING_OVERRIDES.get(our_name(tag), strings)
-        for index, texts in port_settings.STRING_INSERTS.get(our_name(tag), []):
-            strings = strings[:index] + texts + strings[index:]
-        lines.append(f"\t<strings{attributes([('name', our_name(tag))])}>")
-        lines += [f"\t\t<string{attributes([('text', text)])}/>" for text in strings]
-        lines.append("\t</strings>")
-    lines.append("</menus>")
-    (CE / "strings.xml").write_text("\n".join(lines) + "\n")
+    (CE / "strings.xml").write_text(strings_xml({
+        tag: [text_value(item["string"]) for item in tags.load(tag, "unicode_string_list")["strings"]]
+        for tag in string_lists}))
     # their bitmaps
     lines = ['<?xml version="1.0" encoding="UTF-8"?>',
              "<!-- The PC version's menus' bitmaps, drawn from the redraws, else the PC version's own pictures"
@@ -649,6 +841,9 @@ def main() -> None:
     lines.append(art.port_picture("mods/status", port_settings.mod_status_frames(ROOT / "port/assets/icons/lucide")))
     lines.append(art.port_picture("mods/status_small",
                                   port_settings.mod_status_frames(ROOT / "port/assets/icons/lucide", 16)))
+    lines.append(lobby_flag(art))
+    lines.append(lobby_highlight(art))
+    lines.append(lobby_star(art))
     # (nothing: what a game map draws for a frame of ui.map's it has not,
     # menu_tags.c)
     lines.append(art.port_picture("blank", [

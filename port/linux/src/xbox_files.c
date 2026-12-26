@@ -6,8 +6,8 @@ Win32 file API for the Linux build, over POSIX descriptors.
 Xbox paths are translated below two roots. d:\ is the data root, the
 directory holding the game's maps/ folder: paths.data (port_config.c), else the current
 directory when it has maps/, else assets/ in the current directory or two
-levels above the executable (the repository root for build/linux/halo).
-h:\ is the Halo Custom Edition install paths.custom_edition names, if any
+levels above the executable (the repository root for build/linux/opence).
+h:\ is the configured or detected Halo Custom Edition install, if any
 (its maps folder holds the resource maps Custom Edition maps need, and more
 maps).
 Every other drive letter X:\ is the subdirectory X/ of the save root (z:\ holds the persistent cache and saves,
@@ -19,6 +19,9 @@ matched case-insensitively, like the Xbox's FATX volumes.
 #include "platform.h"
 #include "posix.h"
 #include "port_config.h"
+#include "server_mode.h"
+#include "steam_workshop.h"
+#include "mcc_local_package.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -97,7 +100,7 @@ const char *platform_data_root(void)
 			}
 			else if (length > 0)
 			{
-				/* <repository>/build/linux/halo -> <repository>/assets */
+				/* <repository>/build/linux/opence -> <repository>/assets */
 				char *slash;
 				int level;
 
@@ -112,7 +115,10 @@ const char *platform_data_root(void)
 				}
 			}
 #if !defined(HALO_ANDROID) && !defined(HALO_WEB)
-			if (!has_maps(root) && executable_directory[0] && platform_offer_game_data(executable_directory) &&
+			/* (a dedicated server asks nobody: it says what is missing and
+			stops, server_mode.c) */
+			if (!has_maps(root) && executable_directory[0] && !halo_server_mode() &&
+				platform_offer_game_data(executable_directory) &&
 				has_maps(executable_directory))
 			{
 				snprintf(root, sizeof(root), "%s", executable_directory);
@@ -122,6 +128,9 @@ const char *platform_data_root(void)
 				platform_log("no maps/ folder found; set paths.data in config.toml to the folder that holds maps/");
 		}
 		trim_separators(root);
+#if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+		posix_mcc_share_set_maps(mcc_local_maps_override());
+#endif
 		platform_log("data root: %s (the game's log: debug.txt there)", root);
 	}
 	return root;
@@ -179,6 +188,99 @@ const char *platform_save_root(void)
 	return root;
 }
 
+/* append a component with its on-disk spelling (Wine preserves case) */
+static int custom_edition_child(char *path, const char *name, int directory)
+{
+	struct posix_file_information information;
+	char entry[256];
+	size_t length = strlen(path);
+
+	if (!posix_find_entry_case_insensitive(path, name, entry, sizeof(entry)) ||
+		length + 1 + strlen(entry) >= MAX_PATH)
+		return 0;
+	path[length] = '/';
+	strcpy(path + length + 1, entry);
+	if (posix_stat(path, &information))
+		return 0;
+	return ((information.flags & _posix_file_is_directory) != 0) == directory;
+}
+
+static int custom_edition_install(const char *root, int automatic)
+{
+	char path[MAX_PATH];
+
+	if (!root[0] || strlen(root) >= sizeof(path))
+		return 0;
+	/* An explicit path can name a maps-only installation. */
+	if (automatic)
+	{
+		strcpy(path, root);
+		if (!custom_edition_child(path, "haloce.exe", 0))
+			return 0;
+	}
+	strcpy(path, root);
+	return custom_edition_child(path, "maps", 1);
+}
+
+#if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+static int custom_edition_in_program_files(char *root)
+{
+	return custom_edition_child(root, "Microsoft Games", 1) &&
+		custom_edition_child(root, "Halo Custom Edition", 1) && custom_edition_install(root, 1);
+}
+
+#ifdef _WIN32
+static int custom_edition_absolute_path(const char *path)
+{
+	return path && isalpha((unsigned char)path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
+}
+#endif
+
+static int custom_edition_discover(char *root)
+{
+#ifdef _WIN32
+	const char *programs[] = { getenv("ProgramFiles(x86)"), getenv("ProgramFiles"), getenv("ProgramW6432") };
+	int view;
+	size_t index;
+
+	for (view = 32; view <= 64; view += 32)
+	{
+		if (win32_custom_edition_root(view, root, MAX_PATH) && custom_edition_absolute_path(root) &&
+			custom_edition_install(root, 1))
+			return 1;
+	}
+	for (index = 0; index < sizeof(programs) / sizeof(programs[0]); index++)
+	{
+		if (!custom_edition_absolute_path(programs[index]) || strlen(programs[index]) >= MAX_PATH)
+			continue;
+		strcpy(root, programs[index]);
+		if (custom_edition_in_program_files(root))
+			return 1;
+	}
+#else
+	const char *prefixes[] = { getenv("WINEPREFIX"), getenv("HOME") };
+	const char *programs[] = { "Program Files (x86)", "Program Files" };
+	size_t prefix, index;
+
+	for (prefix = 0; prefix < sizeof(prefixes) / sizeof(prefixes[0]); prefix++)
+	{
+		if (!prefixes[prefix] || prefixes[prefix][0] != '/' || strlen(prefixes[prefix]) >= MAX_PATH)
+			continue;
+		for (index = 0; index < sizeof(programs) / sizeof(programs[0]); index++)
+		{
+			strcpy(root, prefixes[prefix]);
+			trim_separators(root);
+			if ((!prefix || custom_edition_child(root, ".wine", 1)) &&
+				custom_edition_child(root, "drive_c", 1) && custom_edition_child(root, programs[index], 1) &&
+				custom_edition_in_program_files(root))
+				return 1;
+		}
+	}
+#endif
+	return 0;
+}
+#endif
+
 const char *platform_custom_edition_root(void)
 {
 	static char root[MAX_PATH];
@@ -186,22 +288,151 @@ const char *platform_custom_edition_root(void)
 
 	if (!found)
 	{
-		char maps[MAX_PATH + 8];
-		struct posix_file_information information;
+		const char *setting = config_string("paths.custom_edition");
 
-		found = 1;
-		snprintf(root, sizeof(root), "%s", config_string("paths.custom_edition"));
-		trim_separators(root);
-		snprintf(maps, sizeof(maps), "%s/maps", root);
-		if (root[0] && posix_stat(maps, &information) != 0)
+		if (setting[0])
 		{
-			platform_log("Halo Custom Edition: %s has no maps folder; not using it", root);
-			root[0] = 0;
+			if (custom_edition_install(setting, 0))
+				strcpy(root, setting);
+			else
+				platform_log("Halo Custom Edition: cannot find a maps folder in paths.custom_edition (%s)", setting);
 		}
+#if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+		else if (config_boolean("game.custom_edition") && config_boolean("game.custom_edition_discovery"))
+		{
+			char candidate[MAX_PATH];
+
+			if (custom_edition_discover(candidate))
+				strcpy(root, candidate);
+		}
+#endif
+		trim_separators(root);
+		found = 1;
 		if (root[0])
 			platform_log("Halo Custom Edition: using the install at %s", root);
 	}
 	return root;
+}
+
+/* whether the first length characters of a and b match, ignoring case
+(the Windows build has no strings.h); a shorter string matches only up to
+its end, which must come at the same place in both */
+static BOOL names_match(const char *a, const char *b, unsigned long length)
+{
+	unsigned long index;
+
+	for (index = 0; index < length; index++)
+	{
+		if (tolower((unsigned char)a[index]) != tolower((unsigned char)b[index]))
+			return FALSE;
+		if (!a[index])
+			return TRUE;
+	}
+	return TRUE;
+}
+
+/* Local packages take precedence over Steam, including when the maps
+folder is somewhere else. Both Xbox paths and drive-less fopen use this. */
+static int translate_workshop(const char *cursor, char *resolved, unsigned long size, const char **rest)
+{
+	char id[STEAM_WORKSHOP_ID_SIZE], package[1024], data_folder[1100], local_name[256];
+	const char *maps;
+	unsigned long length = 0;
+	int staging, redirected;
+
+	while (*cursor == '\\' || *cursor == '/')
+		cursor++;
+	staging = names_match(cursor, "mcc_staging", 11) && (!cursor[11] || cursor[11] == '\\' || cursor[11] == '/');
+	if (!staging && (!names_match(cursor, "mcc_maps", 8) || (cursor[8] && cursor[8] != '\\' && cursor[8] != '/')))
+		return 0;
+	maps = mcc_local_maps_override();
+	redirected = maps[0] != 0;
+	cursor += staging ? 11 : 8;
+	if (redirected)
+	{
+		/* Publication renames the complete directory without replacement.
+		Keep staging on the same volume even when the data root is elsewhere. */
+		if (strlen(maps) + strlen(cursor) + (staging ? sizeof("/.mcc_staging") : 1) > size)
+		{
+			resolved[0] = 0;
+			*rest = cursor + strlen(cursor);
+			return 1;
+		}
+		strcpy(resolved, maps);
+		trim_separators(resolved);
+		*rest = cursor;
+		if (staging)
+			strcat(resolved, "/.mcc_staging");
+		if (staging || !*cursor)
+			return 1;
+	}
+	else
+	{
+		if (staging || !*cursor)
+			return 0;
+		if (!posix_find_entry_case_insensitive(platform_data_root(), "mcc_maps", local_name, sizeof(local_name)))
+			strcpy(local_name, "mcc_maps");
+		snprintf(data_folder, sizeof(data_folder), "%s/%s", platform_data_root(), local_name);
+		maps = data_folder;
+	}
+	cursor++;
+	if (mcc_local_package_path(cursor, maps, resolved, size) ||
+		steam_workshop_resource_path(cursor, maps, resolved, size))
+	{
+		*rest = cursor + strlen(cursor);
+		return 1;
+	}
+	while (cursor[length] >= '0' && cursor[length] <= '9' && length + 1 < sizeof(id))
+	{
+		id[length] = cursor[length];
+		length++;
+	}
+	id[length] = 0;
+	if (!length || (cursor[length] && cursor[length] != '\\' && cursor[length] != '/'))
+		return redirected;
+	if (posix_find_entry_case_insensitive(maps, id, local_name, sizeof(local_name)) ||
+		!steam_workshop_package_folder(id, package, sizeof(package)) || strlen(package) >= size)
+		return redirected;
+	snprintf(resolved, size, "%s", package);
+	trim_separators(resolved);
+	*rest = cursor + length;
+	return 1;
+}
+
+/* the data root's files and folders kept elsewhere when the settings say
+(paths.logs, paths.custom_maps): a read-only data root, a dedicated
+server's maps mounted so. The rest of the path after them in rest */
+static int translate_elsewhere(const char *cursor, char *resolved, unsigned long size, const char **rest)
+{
+	static const char *const logs[] = { "debug.txt", "bans.txt", "cheaters.txt", "ops.txt" };
+	const char *logs_folder = config_string("paths.logs");
+	const char *custom_maps = config_string("paths.custom_maps");
+	unsigned long index;
+
+	while (*cursor == '\\' || *cursor == '/')
+		cursor++;
+	if (translate_workshop(cursor, resolved, size, rest))
+		return 1;
+	for (index = 0; logs_folder[0] && index < sizeof(logs) / sizeof(logs[0]); index++)
+	{
+		if (names_match(cursor, logs[index], strlen(logs[index]) + 1))
+		{
+			make_directories(logs_folder);
+			snprintf(resolved, size, "%s", logs_folder);
+			trim_separators(resolved);
+			*rest = cursor;
+			return 1;
+		}
+	}
+	if (custom_maps[0] && names_match(cursor, "custom_maps", 11) && (!cursor[11] || cursor[11] == '\\' ||
+		cursor[11] == '/'))
+	{
+		snprintf(resolved, size, "%s", custom_maps);
+		trim_separators(resolved);
+		*rest = cursor + 11;
+		return 1;
+	}
+	return 0;
 }
 
 void platform_translate_path(const char *xbox_path, char *host_path, unsigned long host_path_size)
@@ -219,6 +450,10 @@ void platform_translate_path(const char *xbox_path, char *host_path, unsigned lo
 		{
 			snprintf(resolved, sizeof(resolved), "%s", platform_custom_edition_root());
 		}
+		else if (drive == 'd' && translate_elsewhere(cursor + 2, resolved, sizeof(resolved), &cursor))
+		{
+			cursor -= 2;
+		}
 		else if (drive != 'd')
 		{
 			struct posix_file_information information;
@@ -229,6 +464,11 @@ void platform_translate_path(const char *xbox_path, char *host_path, unsigned lo
 				posix_make_directory(resolved);
 		}
 		cursor += 2;
+	}
+	else
+	{
+		/* (a path without a drive, as the package resources are named) */
+		translate_workshop(cursor, resolved, sizeof(resolved), &cursor);
 	}
 
 	while (*cursor)

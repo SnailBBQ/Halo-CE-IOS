@@ -13,19 +13,19 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.118</string>
+	<string>0.2.126</string>
 	<key>CFBundleVersion</key>
-	<string>2718</string>
+	<string>2726</string>
 	<key>HaloSourceMilestone</key>
-	<string>M2.6.118</string>
+	<string>M2.6.126</string>
 	<key>HaloOpenCERelease</key>
-	<string>build-244</string>
+	<string>build-695</string>
 	<key>HaloOpenCECommit</key>
-	<string>6ec42856d73e258e5a8c7e9cd19161f46d89d0e4</string>
+	<string>782de2ec65e393d5fcdf0ff855ef57c92af48e56</string>
 	<key>HaloNetworkVersion</key>
-	<integer>32</integer>
+	<integer>46</integer>
 	<key>HaloGameStateBytes</key>
-	<integer>20971520</integer>
+	<integer>23068672</integer>
 	<key>HaloGuestABI</key>
 	<string>OpenCE arm64_32</string>
 	<key>HaloGuestArchitecture</key>

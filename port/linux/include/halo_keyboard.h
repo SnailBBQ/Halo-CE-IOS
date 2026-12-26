@@ -42,6 +42,13 @@ enum halo_keyboard_action
 	everyone, or to the team: port/linux/game/network_chat.c) */
 	HALO_KEYBOARD_CHAT,
 	HALO_KEYBOARD_TEAM_CHAT,
+	/* (the players' votes', yes and no in the vote running: port/linux/game/
+	network_votekick.c, read with the chat's keys) */
+	HALO_KEYBOARD_VOTE_YES,
+	HALO_KEYBOARD_VOTE_NO,
+	/* (hides and shows teammates' names above their heads:
+	source/interface/hud.c) */
+	HALO_KEYBOARD_TEAMMATE_NAMES,
 	NUMBER_OF_HALO_KEYBOARD_ACTIONS
 };
 
@@ -49,6 +56,19 @@ enum halo_keyboard_action
 (a bit for each halo_keyboard_action): theirs is the first's; none while a
 menu or the console is up, or a chat line is typed */
 unsigned long halo_keyboard_actions(short controller_index);
+int halo_teammate_names_shown(void);
+/* ... and in the menus (the carnage report's among them), the text chat's
+keys alone (HALO_KEYBOARD_CHAT and HALO_KEYBOARD_TEAM_CHAT): none while a
+text field or the on-screen keyboard types, the console is up, or a chat
+line is typed (port/linux/game/network_chat.c, between a network game's
+rounds) */
+unsigned long halo_keyboard_menu_chat_actions(void);
+/* whether a menu's text field or the game's on-screen keyboard types (the
+keys go to it): the text chat hides meanwhile between a network game's
+rounds */
+int halo_menu_text_typing(void);
+/* Current binding label, slot 0/1; zero and empty for unbound or invalid inputs. */
+int halo_keyboard_binding_label(int action, int slot, char *shown, unsigned int size);
 /* whether voice chat's push to talk is held (controls.push_to_talk), in the
 game and in the menus alike */
 int halo_push_to_talk_held(void);
@@ -77,6 +97,12 @@ enum halo_chat_pad_button
 };
 
 unsigned long halo_chat_pad_buttons(void);
+/* whether the first player last used a controller (a button pressed, a
+stick moved) rather than the keyboard and mouse: the vote's box shows the
+D-pad's keys then (port/linux/game/network_votekick.c) */
+int halo_gamepad_last_used(void);
+/* Raw physical snapshot: suppress the button which opened controller chat. */
+unsigned long halo_chat_pad_buttons_for_port(short port);
 /* the taps on the touchscreen outside the menus since the last call while
 that keyboard is up, and where the latest was (0 to 1 across and down the
 window) */
@@ -85,5 +111,35 @@ int halo_chat_taps(float *x, float *y);
 then goes at the top left: on Android, and in a browser once its touch
 controls have been used */
 int halo_chat_touch_layout(void);
+/* a chat line begun on the touch controls typed on the system's keyboard
+(Android's, where the touch controls show) instead of the chat's own: it is
+brought up (show) or let go, and whether it came; FALSE elsewhere */
+int halo_chat_system_keyboard(int show);
+/* whether that keyboard went while the line was still typed (closed with
+back) or never came: the line is let go */
+int halo_chat_system_keyboard_lost(void);
+/* the mouse wheel's notches turned while a chat line is typed, since the
+last call (up positive): they scroll the lines, not the weapons */
+int halo_chat_wheel_steps(void);
+
+#ifdef HALO_WINDOWS
+enum halo_chat_ime_action
+{
+	_chat_ime_text,
+	_chat_ime_cancel,
+	_chat_ime_submit,
+	_chat_ime_channel,
+	_chat_ime_delete,
+	_chat_ime_older,
+	_chat_ime_newer,
+	_chat_ime_paste,
+};
+
+/* SDL text and editing keys share a queue so rapid typing and deletion
+reach the line in the same order. The preview belongs to the input method. */
+int platform_chat_ime_set(int show);
+int platform_chat_ime_next(enum halo_chat_ime_action *action, char *text, int size);
+void platform_chat_ime_preview(char *text, int size);
+#endif
 
 #endif

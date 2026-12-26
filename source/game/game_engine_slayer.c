@@ -261,6 +261,12 @@ static boolean slayer_engine_allow_pick_up(
 	return TRUE;
 }
 
+/* port: the team keeps its score when its last player leaves. */
+long slayer_get_team_score(long team_index)
+{
+	return slayer_globals.team_score[team_index];
+}
+
 static long slayer_get_score(
 	long player_index,
 	enum get_score_type score_type)
@@ -268,7 +274,7 @@ static long slayer_get_score(
 	struct player_datum *player = player_get(player_index);
 
 	if (score_type == _get_score_team)
-		return slayer_globals.team_score[player->team_index];
+		return slayer_get_team_score(player->team_index);
 
 	return slayer_globals.individual_score[
 		DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)];
@@ -400,6 +406,14 @@ static void slayer_engine_adjust_score(
 		DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)] += score_delta;
 
 	return;
+}
+
+/* port: slayer_engine_adjust_score, for port/linux/game/gun_game.c */
+void game_engine_slayer_adjust_score(
+	long player_index,
+	long score_delta)
+{
+	slayer_engine_adjust_score(player_index, score_delta);
 }
 
 static void find_next_target(

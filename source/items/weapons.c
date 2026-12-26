@@ -218,8 +218,13 @@ symbols in this file:
 #include "effects/effect_definitions.h"
 #include "effects/effects.h"
 #include "game/cheats.h"
+#include "mcc_script_effects.h" /* port: MCC host-approved ammunition prediction */
+#include "muzzle_lighting.h" /* port: port/linux/game/muzzle_lighting.c */
+#include "mcc_campaign.h" /* port: MCC host-approved reserve/battery prediction */
 #include "game/game.h"
 #include "game/game_engine.h"
+#include "infection.h" /* port: port/linux/game/infection.c */
+#include "headhunter.h" /* port: port/linux/game/headhunter.c */
 #include "game/players.h"
 #include "game/aim_assist.h" /* port: the reticle's read-only shot direction */
 #include "interface/first_person_weapons.h"
@@ -231,6 +236,7 @@ symbols in this file:
 #include "sound/sound_definitions.h"
 #include "units/unit_definitions.h"
 #include "units/units.h"
+#include "mcc_projectiles.h" /* port: port/linux/game/mcc_projectiles.c */
 
 #ifdef HALO_PORT_MAXIMUM_NETWORK_PLAYERS
 #include "bitmaps/bitmap_group.h"
@@ -914,12 +920,18 @@ void weapon_set_total_rounds(
 void weapon_delete(
 	long weapon_index)
 {
+	/* port: release MCC first-person references before the object disappears. */
+	mcc_first_person_weapon_deleted(weapon_index);
 	/* (port: but a flag or ball a client of the distributed netcode deletes,
 	on the host's word or as one the host has not told it of: objects.c's
 	object_delete_initial_recursive) */
 	if (game_engine_running() && !network_objects_client_deleting())
 	{
-		match_assert("c:\\halo\\SOURCE\\items\\weapons.c", 234, !weapon_is_flag(weapon_index));
+		/* port: (but an Infection zombie's skull: infection.c, or a
+		Headhunter skull on the ground: headhunter.c) */
+		match_assert("c:\\halo\\SOURCE\\items\\weapons.c", 234,
+			!weapon_is_flag(weapon_index) || infection_can_delete_skull(weapon_index) ||
+			headhunter_can_delete_skull(weapon_index));
 	}
 
 	return;
@@ -1552,10 +1564,11 @@ static void weapon_magazine_finish_reload(
 	if (rounds_loaded>magazine_definition->rounds_loaded_maximum)
 		rounds_loaded = magazine_definition->rounds_loaded_maximum;
 
+	/* port: MCC clients mirror the host's reserve ammunition rule. */
 #ifdef HALO_IOS_GUEST
-	if (!ios_cheat_applies(cheat.infinite_ammo, weapon_get_owner_object_index(weapon_index)) && TEST_FLAG(weapon->item.flags, 1))
+	if (!(ios_cheat_applies(cheat.infinite_ammo, weapon_get_owner_object_index(weapon_index)) || mcc_campaign_unlimited_ammo()) && TEST_FLAG(weapon->item.flags, 1))
 #else
-	if (!cheat.infinite_ammo && TEST_FLAG(weapon->item.flags, 1))
+	if (!(cheat.infinite_ammo || mcc_campaign_unlimited_ammo()) && TEST_FLAG(weapon->item.flags, 1))
 #endif
 		magazine->rounds_total = magazine->rounds_total-rounds_loaded+magazine->rounds_loaded;
 
@@ -2399,6 +2412,7 @@ boolean weapon_get_projectile_ray(long weapon_index, short trigger_index, real_p
 	struct weapon_trigger_definition *trigger;
 	struct object_marker marker;
 	real velocity = 0.0f;
+	long target_index; /* port: read-only MCC ray query */
 
 	if (!unit || unit->unit.player_index == NONE || trigger_index < 0 ||
 		trigger_index >= definition->weapon.triggers.count)
@@ -2406,6 +2420,9 @@ boolean weapon_get_projectile_ray(long weapon_index, short trigger_index, real_p
 	trigger = TAG_BLOCK_GET_ELEMENT(&definition->weapon.triggers, trigger_index, struct weapon_trigger_definition);
 	if (trigger->projectile.index == NONE)
 		return FALSE;
+	/* port: use the same pre-spread MCC ray as firing. */
+	if (mcc_projectile_ray(weapon_index, owner_index, trigger_index, FALSE, origin, forward, &velocity, &target_index))
+		return TRUE;
 	object_get_marker_by_name(weapon_get_effect_object_index(weapon_index),
 		trigger_index == 0 ? "primary trigger" : "secondary trigger", &marker, 1);
 	*origin = marker.matrix.position;
@@ -2476,7 +2493,11 @@ static void trigger_create_projectiles(
 		long projectile_definition_index;
 		short projectile_count;
 
-		if (!TEST_FLAG(trigger_definition->flags, _weapon_trigger_projectiles_cannot_be_aimed_bit) &&
+		/* port: MCC owns camera-relative placement and the pre-creation cover check. */
+		boolean mcc_ray = mcc_projectile_ray(weapon_index, owner_object_index, trigger_index, TRUE,
+			&origin, &forward, &velocity, &target_object_index);
+
+		if (!mcc_ray && !TEST_FLAG(trigger_definition->flags, _weapon_trigger_projectiles_cannot_be_aimed_bit) &&
 			unit &&
 			!TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
 		{
@@ -2634,12 +2655,15 @@ static void trigger_create_projectiles(
 				projectile_object_index= object_new(&data);
 				if (projectile_object_index!=NONE)
 				{
+					/* port: associate the optional firing light with its launching weapon. */
+					muzzle_lighting_projectile_created(projectile_object_index, weapon_index);
 					if (inside_bsp)
 					{
 						real_point3d camera_position;
 
 						unit_get_camera_position(owner_object_index, &camera_position);
-						object_force_inside_bsp(projectile_object_index, &camera_position);
+						/* port: MCC already checks cover before attachments emit their first point. */
+						if (!mcc_ray) object_force_inside_bsp(projectile_object_index, &camera_position);
 					}
 					if (target_object_index!=NONE)
 					{
@@ -2702,10 +2726,11 @@ static void weapon_trigger_fire(
 				!(TEST_FLAG(weapon_definition->weapon.flags, _weapon_cannot_fire_at_maximum_age_bit) && weapon->weapon.age>=1.0f) &&
 				(magazine->rounds_loaded>=trigger_definition->minimum_rounds_loaded_per_shot || !TEST_FLAG(trigger->flags, _weapon_trigger_released_since_last_shot_bit)))
 			{
+				/* port: keep MCC predicted ammunition consistent with the host. */
 #ifdef HALO_IOS_GUEST
-				if (!ios_cheat_applies(cheat.bottomless_clip, owner_object_index) && (magazine->rounds_loaded-= trigger_definition->rounds_per_shot)<=0)
+				if (!(ios_cheat_applies(cheat.bottomless_clip, owner_object_index) || mcc_script_effect_enabled(MCC_EFFECT_BOTTOMLESS_CLIP)) && (magazine->rounds_loaded-= trigger_definition->rounds_per_shot)<=0)
 #else
-				if (!cheat.bottomless_clip && (magazine->rounds_loaded-= trigger_definition->rounds_per_shot)<=0)
+				if (!(cheat.bottomless_clip || mcc_script_effect_enabled(MCC_EFFECT_BOTTOMLESS_CLIP)) && (magazine->rounds_loaded-= trigger_definition->rounds_per_shot)<=0)
 #endif
 				{
 					magazine->rounds_loaded= 0;
@@ -2725,10 +2750,11 @@ static void weapon_trigger_fire(
 		fired= TRUE;
 	}
 
+	/* port: MCC host-approved prediction, without enabling native client cheats. */
 #ifdef HALO_IOS_GUEST
-	if (ios_cheat_applies(cheat.bottomless_clip, owner_object_index))
+	if (ios_cheat_applies(cheat.bottomless_clip, owner_object_index) || mcc_script_effect_enabled(MCC_EFFECT_BOTTOMLESS_CLIP))
 #else
-	if (cheat.bottomless_clip)
+	if (cheat.bottomless_clip || mcc_script_effect_enabled(MCC_EFFECT_BOTTOMLESS_CLIP))
 #endif
 	{
 		fired= TRUE;
@@ -2853,10 +2879,11 @@ static void weapon_trigger_fire(
 			trigger->illumination= 1.0f;
 		}
 
+		/* port: MCC's replicated bottomless clip leaves heat unchanged too. */
 #ifdef HALO_IOS_GUEST
-		if (!ios_cheat_applies(cheat.bottomless_clip, owner_object_index))
+		if (!(ios_cheat_applies(cheat.bottomless_clip, owner_object_index) || mcc_script_effect_enabled(MCC_EFFECT_BOTTOMLESS_CLIP)))
 #else
-		if (!cheat.bottomless_clip)
+		if (!(cheat.bottomless_clip || mcc_script_effect_enabled(MCC_EFFECT_BOTTOMLESS_CLIP)))
 #endif
 		{
 			weapon->weapon.heat+= trigger_definition->heat_generated_per_round;
@@ -2871,10 +2898,11 @@ static void weapon_trigger_fire(
 			weapon->weapon.heat= 1.0f;
 		}
 
+		/* port: MCC clients mirror the host's battery consumption rule. */
 #ifdef HALO_IOS_GUEST
-		if (TEST_FLAG(weapon->item.flags, _item_belongs_to_player_bit) && !ios_cheat_applies(cheat.infinite_ammo, owner_object_index))
+		if (TEST_FLAG(weapon->item.flags, _item_belongs_to_player_bit) && !(ios_cheat_applies(cheat.infinite_ammo, owner_object_index) || mcc_campaign_unlimited_ammo()))
 #else
-		if (TEST_FLAG(weapon->item.flags, _item_belongs_to_player_bit) && !cheat.infinite_ammo)
+		if (TEST_FLAG(weapon->item.flags, _item_belongs_to_player_bit) && !(cheat.infinite_ammo || mcc_campaign_unlimited_ammo()))
 #endif
 		{
 			weapon->weapon.age+= trigger_definition->age_generated_per_round;
@@ -2895,6 +2923,7 @@ static void weapon_trigger_fire(
 			else
 			{
 				trigger_create_projectiles(weapon_index, trigger_index);
+				muzzle_lighting_shot(weapon_index, trigger_index); /* port: successful shot only */
 				ai_handle_unit_effect(owner_object_index, _ai_unit_effect_shooting, trigger_definition->firing_noise);
 			}
 		}

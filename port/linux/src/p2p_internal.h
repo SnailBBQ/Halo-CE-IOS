@@ -23,8 +23,8 @@ enum
 	P2P_KEY_HASH_SIZE = 16,
 	/* an invite's secret */
 	P2P_TOKEN_SIZE = 16,
-	/* the addresses a machine offers to be reached at */
-	P2P_MAXIMUM_CANDIDATES = 4,
+	/* the addresses a machine offers to be reached at (IPv4 and IPv6) */
+	P2P_MAXIMUM_CANDIDATES = 6,
 	/* an invite link's text: "halo://join/", the host's key hash and the
 	token in hexadecimal, and a terminator */
 	P2P_LINK_SIZE = 12 + 2 * (P2P_KEY_HASH_SIZE + P2P_TOKEN_SIZE) + 1,
@@ -67,10 +67,22 @@ extern pthread_mutex_t p2p_lock;
 
 struct p2p_candidate
 {
-	/* network byte order */
+	/* network byte order: an IPv4 address (0 for an IPv6 one) */
 	unsigned long address;
 	unsigned short port;
+	/* nonzero: an IPv6 address, address6 (first byte first), not address.
+	Make a candidate with p2p_candidate_ipv4 or p2p_candidate_ipv6, never
+	field by field */
+	unsigned char ipv6;
+	unsigned char address6[16];
 };
+
+/* ---------- p2p.c: candidates */
+
+void p2p_candidate_ipv4(struct p2p_candidate *candidate, unsigned long address, unsigned short port);
+void p2p_candidate_ipv6(struct p2p_candidate *candidate, const unsigned char *address, unsigned short port);
+/* whether two are the same address and port */
+int p2p_candidate_equal(const struct p2p_candidate *a, const struct p2p_candidate *b);
 
 /* ---------- p2p.c: what the signalling side calls back */
 
@@ -132,6 +144,10 @@ void p2p_invite_received(const char *text);
 server browser (going private: those who saw it must not get in); under
 p2p_lock */
 void p2p_new_invite_if_listed(void);
+/* the token of the game hosted was listed elsewhere than the brokers (a
+master server's listing: p2p_lobby_host_listing), so going private makes a
+new invite too; under p2p_lock */
+void p2p_token_listed(const unsigned char *token);
 
 /* ---------- p2p_signal.c: signalling through public MQTT brokers */
 
@@ -176,8 +192,9 @@ void p2p_signal_lobby_topics(int listed, int browsing);
 on each broker that connects later; closing: a tombstone, after which the
 slot is cleared and nothing is published again */
 void p2p_signal_lobby_publish(const unsigned char *listing, int size, int closing);
-/* asks the hosts to publish again */
-void p2p_signal_lobby_query(void);
+/* asks the hosts to publish again: 0 if no broker carries the slots to ask
+through */
+int p2p_signal_lobby_query(void);
 /* the game is quitting: the tombstone published (p2p_signal_lobby_publish)
 and the slot cleared on every ready broker now, whatever their buckets, and
 the connections closed cleanly */
@@ -351,7 +368,7 @@ int p2p_probe_start(const unsigned char *host_hash, const unsigned char *token);
 
 /* the p2p thread's pass: the token of the game hosted for the internet
 (NULL if none) and its player counts */
-void p2p_lobby_update(const unsigned char *token, int player_count, int maximum_player_count);
+void p2p_lobby_update(const unsigned char *token, int player_count, int maximum_player_count, int bot_count);
 /* whether the game hosted is listed now, and whether the browser is open */
 int p2p_lobby_listed(void);
 int p2p_lobby_browsing(void);
@@ -360,6 +377,8 @@ slot's retained copy, sent on subscribing */
 void p2p_lobby_slot_heard(const char *hash_text, const unsigned char *payload, int size, int retained);
 /* a query was heard */
 void p2p_lobby_query_heard(void);
+/* a query was published to a broker; under p2p_lock */
+void p2p_lobby_query_sent(void);
 /* a probe of a host (its identifier) ended: its ping in milliseconds, -1 if
 it was not reached; under p2p_lock */
 void p2p_lobby_probed(const unsigned char *identifier, int ping);
@@ -379,5 +398,38 @@ void p2p_discord_user(char *id, int id_size, char *name, int name_size);
 /* what to show: hosting with an invite link's secret and player counts, or
 not (secret NULL) */
 void p2p_discord_set_hosting(const char *secret, int player_count, int maximum_player_count);
+/* the game's presence (p2p_set_presence), its timer as Unix time from now
+(seconds); under p2p_lock */
+void p2p_discord_set_presence(const char *details, const char *state, int show_server, int player_count,
+	int maximum_player_count, long timer_seconds, int counting_down, unsigned long long now);
+
+enum
+{
+	P2P_DISCORD_SECRET_SIZE = 128,
+	P2P_DISCORD_SESSION_ID_SIZE = 8, /* XNKID, advertised by the host */
+};
+
+/* an activity as Discord's SET_ACTIVITY takes it */
+struct p2p_discord_activity
+{
+	/* its lines (UTF-8 of whole characters; one shorter than 2 characters
+	is left out, as Discord refuses it) */
+	char details[P2P_PRESENCE_TEXT_SIZE];
+	char state[P2P_PRESENCE_TEXT_SIZE];
+	/* the party: the registered session identifier as hex, its players and the most
+	it takes (none shown unless 1 <= count <= maximum), and a hosted game's
+	join secret (empty: none) */
+	char party[2 * P2P_DISCORD_SESSION_ID_SIZE + 1];
+	int player_count;
+	int maximum_player_count;
+	char secret[P2P_DISCORD_SECRET_SIZE];
+	/* the timer's Unix time (seconds): when it started, or with counting_down
+	when it ends; 0: none */
+	unsigned long long timer_time;
+	int counting_down;
+};
+/* the SET_ACTIVITY command's JSON: its length, or 0 if it does not fit */
+int p2p_discord_activity_json(char *json, int size, unsigned long nonce, unsigned long process_id,
+	const struct p2p_discord_activity *activity);
 
 #endif

@@ -71,6 +71,7 @@ extern void host_frame_phase(int,int);
 #include "render_particles.h"
 #include "objects.h"
 #include "render_sprite.h"
+#include "shield_look.h" /* port: port/linux/game/shield_look.c */
 #include "scenario.h"
 #include "structure_bsp_definitions.h"
 #include "effects/player_effects.h"
@@ -95,6 +96,7 @@ extern void host_frame_phase(int,int);
 /* port: static transparent part links for the newly loaded model tags. */
 #include "models/models.h"
 #include "structure_culling.h" /* port: port/linux/game/structure_culling.c */
+#include "network_chat.h" /* port: port/linux/game/network_chat.c */
 
 /* ---------- constants */
 
@@ -229,6 +231,8 @@ static void render_nonplayer_frame(
 	case 1:
 		halo_screen_ui_offset(TRUE);
 		game_engine_nonplayer_post_rasterize();
+		/* port: a network game's text chat over its carnage report */
+		network_chat_draw_screen();
 		halo_screen_ui_offset(FALSE);
 		break;
 
@@ -269,6 +273,8 @@ void render_frame_pregame(
 
 	halo_screen_ui_offset(TRUE);
 	render_ui_widgets(0, &window->rasterizer_camera.viewport_bounds);
+	/* port: a network game's text chat over its lobby's menus */
+	network_chat_draw_screen();
 	halo_screen_ui_offset(FALSE);
 	bink_playback_render();
 
@@ -325,11 +331,13 @@ static void render_window(
 
 	profile_render_window_start(TRUE);
 	render.scene_index++;
+	render.first_person_legs_unit_index = NONE; /* port: a new view, including mirrors and split screen */
 	memset(&parameters, 0, sizeof(parameters));
 
 	render.local_player_index = local_player_index;
 	render.camera = *camera;
 	render.frustum = *frustum;
+	object_functions_set_for_render(TRUE);
 	parameters.camera = *rasterizer_camera;
 	parameters.frustum = *rasterizer_frustum;
 	parameters.rasterizer_target = rasterizer_target;
@@ -355,6 +363,9 @@ static void render_window(
 #else
 		lights_preprocess_scene();
 #endif
+		/* port: feature-owned depth maps after submission, before lighting.
+		The original Classic shadow passes remain unchanged. */
+		modern_shadows_prepare(rasterizer_target == _render_target_primary);
 #ifdef HALO_IOS_GUEST
 		IOS_SCENE_PHASE(13,render_objects());
 #else
@@ -365,11 +376,14 @@ static void render_window(
 #else
 		structure_render_preprocess();
 #endif
+		/* port: identify world receivers without modifying model lighting. */
+		modern_shadows_environment_receivers(rasterizer_target == _render_target_primary);
 #ifdef HALO_IOS_GUEST
 		IOS_SCENE_PHASE(14,structure_render_lightmaps());
 #else
 		structure_render_lightmaps();
 #endif
+		modern_shadows_environment_receivers(FALSE);
 		rasterizer_lens_flares_submit_occlusion_tests();
 #ifdef HALO_IOS_GUEST
 		IOS_SCENE_PHASE(13,render_object_shadows());
@@ -516,6 +530,12 @@ static void render_window(
 		(display.anti_aliasing), before the HUD and menus are drawn over it */
 		if (rasterizer_target == _render_target_primary)
 		{
+			/* port: bloom on the world's highlights before drawing the HUD */
+			halo_screen_bloom(
+				rasterizer_camera->viewport_bounds.x0,
+				rasterizer_camera->viewport_bounds.y0,
+				rasterizer_camera->viewport_bounds.x1,
+				rasterizer_camera->viewport_bounds.y1);
 			halo_screen_tone_map(
 				rasterizer_camera->viewport_bounds.x0,
 				rasterizer_camera->viewport_bounds.y0,
@@ -533,12 +553,15 @@ static void render_window(
 		interface_draw_screen();
 #endif
 		rasterizer_screen_flash();
-		halo_screen_ui_offset(TRUE);
+		/* port: the view's menus centred in it (a quarter's are 320 wide) */
+		halo_screen_ui_offset_view(rasterizer_camera->viewport_bounds.x1 - rasterizer_camera->viewport_bounds.x0);
 #ifdef HALO_IOS_GUEST
 		IOS_SCENE_PHASE(17,render_ui_widgets(local_player_index, &rasterizer_camera->viewport_bounds));
 #else
 		render_ui_widgets(local_player_index, &rasterizer_camera->viewport_bounds);
 #endif
+		/* port: a network game's text chat over its lobby's menus */
+		network_chat_draw_screen();
 		halo_screen_ui_offset(FALSE);
 	}
 
@@ -549,6 +572,7 @@ static void render_window(
 	rasterizer_debug_draw();
 	rasterizer_window_end();
 	profile_render_window_end();
+	object_functions_set_for_render(FALSE);
 
 	return;
 }
@@ -723,6 +747,7 @@ void render_frame(
 	/* continuous between ticks (render_interpolation.c) */
 	parameters.game_time_sec = render_interpolation_game_time_sec(game_time_get());
 	rasterizer_frame_begin(&parameters);
+	shield_look_update(); /* port: one shield policy for all views in the frame */
 	rasterizer_windows_begin();
 
 	for (window_index = 0; window_index < window_count; window_index++)

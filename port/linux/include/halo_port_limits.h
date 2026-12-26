@@ -46,10 +46,10 @@ machines, 16 players) are 0x226 and 0x434. */
 #define HALO_PORT_NETWORK_GAME_PLAYERS_END \
 	(HALO_PORT_NETWORK_GAME_PLAYERS_OFFSET + HALO_PORT_MAXIMUM_NETWORK_PLAYERS * HALO_PORT_NETWORK_PLAYER_SIZE)
 #define HALO_PORT_NETWORK_GAME_RANDOM_SEED_OFFSET (HALO_PORT_NETWORK_GAME_PLAYERS_END + 2)
-/* (then the gametype's PC options, struct game_variant_options: 0x1C bytes) */
+/* (then the gametype's PC options, struct game_variant_options: 0x2C bytes) */
 #define HALO_PORT_NETWORK_GAME_VARIANT_OPTIONS_OFFSET (HALO_PORT_NETWORK_GAME_PLAYERS_END + 0xA)
-#define HALO_PORT_NETWORK_GAME_LOCAL_DATA_OFFSET (HALO_PORT_NETWORK_GAME_PLAYERS_END + 0x26)
-#define HALO_PORT_NETWORK_GAME_SIZE (HALO_PORT_NETWORK_GAME_PLAYERS_END + 0x2A)
+#define HALO_PORT_NETWORK_GAME_LOCAL_DATA_OFFSET (HALO_PORT_NETWORK_GAME_PLAYERS_END + 0x36)
+#define HALO_PORT_NETWORK_GAME_SIZE (HALO_PORT_NETWORK_GAME_PLAYERS_END + 0x3A + 64) /* MCC content and metadata SHA-256 */
 
 /* ---------- system link protocol
 
@@ -60,23 +60,85 @@ protocol version and never see the Xbox game's, or it theirs. */
 #define HALO_PORT_NETWORK_GAME_MESSAGE_VERSION 2
 
 /* The native builds' network code has a version of its own (an unsigned
-16-bit number): machines of different versions cannot play together, and a
-client does not join a host of another version, but tells the player which
-is newer (network_client_manager.c). A host advertises it, with its netcode,
-in its game's advertisement's reserved bytes (network_server_message_handler.c),
-which hosts built before there was a version send as zeros: version 0.
-Raise it with any change to what the machines send each other. */
-#define HALO_PORT_NETWORK_VERSION 32
+16-bit number). A host advertises a version, with its netcode, in its game's
+advertisement's reserved bytes (network_server_message_handler.c), which
+hosts built before there was a version send as zeros: version 0. A client
+joins a host of a version this build plays with
+(HALO_PORT_NETWORK_VERSION_PLAYS), and otherwise tells the player which is
+newer (network_client_manager.c); a host takes a client of one.
+Raise it when peers can no longer read each other's messages or must
+agree on a new rule to play correctly. Compatible optional additions
+can keep the version (port/linux/NETCODE.md, Versions). */
+/* Version 42 integrates MCC admission/sharing and shared checkpoint, boat,
+clock and scripted-pose agreement. Every map family uses the same version.
+Version 43: an MCC map's damage impulses follow the damage's direction, a
+vehicle on its side throws its riders, chat marks the host's lines, a co-op
+cutscene's sound carries how far the host has played it, and a machine's
+MCC conversion holds a round's start out of an allowance; a player standing
+on a vehicle rides it (a unit's state carries the deck it stands on, the map's
+riding choice has its own message: port/linux/NETCODE.md).
+Version 44: MCC package offers are automatic under Map Sharing, and a joiner
+may satisfy omitted base resources with its own validated local files.
+Version 45: hosts announce support for optional features in the join.
+Version 46: optional roster previews, lobby status, ballot level names
+and separate bot counts in signed browser listings. */
+#define HALO_PORT_NETWORK_VERSION 46
+/* The oldest network version this build plays with. A version raised for a
+change that machines of the version before it still play with (what they
+send each other laid out as before, and nothing either side does that the
+other's game needs to know) leaves it where it is; a change that older
+machines cannot play with raises it to the new version. 43 plays with 44:
+44 changed MCC package sharing alone (port/linux/network_format.txt is the
+same; NETCODE.md, "Versions"), so a build of 44 joins a host of 43 and takes
+its machines, but not on an MCC map: a host of 44 leaves out of a package
+the base resources a machine of 43 cannot find on its own, so an MCC game
+takes no machine older than HALO_PORT_NETWORK_VERSION_OLDEST_MCC. */
+#define HALO_PORT_NETWORK_VERSION_OLDEST 43
+#define HALO_PORT_NETWORK_VERSION_OLDEST_MCC 44
+/* The version a host advertises when network.advertise_version chooses no
+other (p2p_lobby.c's network_version_advertised). A build released before
+there was a range joins only a host that advertises its own version, so
+while a newer version plays with an older one, keep this at the version the
+builds players have are of: theirs still join, and this build's join a host
+of either. */
+#define HALO_PORT_NETWORK_VERSION_ADVERTISED 44
+/* whether a machine of network version theirs plays with this one (mcc: in
+a game on an MCC map) */
+#define HALO_PORT_NETWORK_VERSION_PLAYS(theirs, mcc) \
+	((unsigned int)(theirs) >= ((mcc) ? HALO_PORT_NETWORK_VERSION_OLDEST_MCC : HALO_PORT_NETWORK_VERSION_OLDEST) && \
+	(unsigned int)(theirs) <= HALO_PORT_NETWORK_VERSION)
 /* ... the advertisement's reserved bytes: the version (a little-endian word),
-then flags */
+then flags, then the game's kind (an OpenCE gametype's mode, and Hardcore:
+port/linux/game/game_modes.h's game_modes_kind), for the server browser */
 #define HALO_PORT_ADVERTISED_VERSION_OFFSET 0
 #define HALO_PORT_ADVERTISED_FLAGS_OFFSET 2
+#define HALO_PORT_ADVERTISED_KIND_OFFSET 3
 /* ... the host plays the distributed netcode (always, since the lockstep
 netcode was removed; hosts of version 4 built before then may not) */
 #define HALO_PORT_ADVERTISED_DISTRIBUTED_FLAG 0x01
 /* ... the game is under way (loading, playing or over), not in its lobby:
 the menus show it before joining it (hosts built before then never set it) */
 #define HALO_PORT_ADVERTISED_IN_PROGRESS_FLAG 0x02
+/* ... the host is a dedicated server, with no player of its own (halo
+--server: port/linux/src/server_mode.c): the menus say so (from version 39) */
+#define HALO_PORT_ADVERTISED_DEDICATED_FLAG 0x04
+/* Only hosts setting this flag understand the high bits of the join word.
+A plain version promises no extensions. */
+#define HALO_PORT_ADVERTISED_CAPABILITIES_FLAG 0x08
+/* A host of version 46 can list as 44. Only this flag together with
+capabilities distinguishes it from a version 45 host listing the same way. */
+#define HALO_PORT_ADVERTISED_PREVIEW_FLAG 0x10
+#define HALO_PORT_JOIN_UTF8 0x4000
+#define HALO_PORT_CHAT_CAPABILITIES HALO_PORT_JOIN_UTF8
+
+#define HALO_PORT_JOIN_ENEMY_ENTRY 0x8000
+#define HALO_PORT_VEHICLE_CAPABILITIES HALO_PORT_JOIN_ENEMY_ENTRY
+
+#define HALO_PORT_JOIN_FEATURES (HALO_PORT_CHAT_CAPABILITIES | HALO_PORT_VEHICLE_CAPABILITIES)
+#define HALO_PORT_JOIN_LOBBY 0x2000
+#define HALO_PORT_JOIN_MASK (HALO_PORT_JOIN_UTF8 | HALO_PORT_JOIN_ENEMY_ENTRY | HALO_PORT_JOIN_LOBBY)
+#define HALO_PORT_JOIN_VERSION(value) (((value) & ~HALO_PORT_JOIN_MASK) == 46 ? 46 : \
+	((value) & ~(HALO_PORT_JOIN_UTF8 | HALO_PORT_JOIN_ENEMY_ENTRY)) == 45 ? 45 : (value))
 
 /* a message header's 12-bit length allows messages of up to 0xFFF bytes,
 header included; the per-tick update of 128 players is 3,857 */
@@ -86,7 +148,7 @@ header included; the per-tick update of 128 players is 3,857 */
 update of 128 players decodes to 0x1010 bytes */
 #define HALO_PORT_NETWORK_PACKET_SIZE 0x1100
 
-/* the game settings record (HALO_PORT_NETWORK_GAME_SIZE, 13,120 bytes at 128
+/* the game settings record (HALO_PORT_NETWORK_GAME_SIZE, 13,200 bytes at 128
 machines and players) does not fit one message; it is sent in pieces of
 this many bytes (4 pieces), each 3,594 bytes on the wire */
 #define HALO_PORT_NETWORK_GAME_SETTINGS_FRAGMENT_SIZE 0xE00

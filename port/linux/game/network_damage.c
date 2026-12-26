@@ -34,13 +34,23 @@ being hit looks and feels like on the clients).
 - The damage to a unit goes to the machines of the players it concerns
   (the unit's, its riders', the damage's owner's) and those sent the
   unit's player this tick, which see it; a killing blow to all.
-- Scenery and devices that can be destroyed (lights, panels) are the
-  map's, at the same index on every machine. A client reports its hits on
-  them like any other, and every client deals the host's damage to its own
-  copy, which breaks and plays its effects as the host's did.
+- Scenery and devices that can be destroyed (lights, panels), or whose
+  shields can be broken (energy shields, a map's tripmines), are the map's,
+  at the same index on every machine. A client reports its hits on them like
+  any other, and every client deals the host's damage to its own copy, which
+  breaks and plays its effects as the host's did. Their shields' stun and
+  recharge each machine runs itself (damage.c's objects_update_shields), as
+  the host sends no state of them: the same damage, and the same recharge.
+  What one of them deals itself, its shield or body breaking (a tripmine
+  going off), the host deals whoever owns it, and no client reports: a
+  client's player's tripmine is set off where the host has it. One made in
+  the game (a tripmine a grenade's effect places) is at an index of its own
+  on each machine: a machine given another's index of one takes its own
+  nearest where the other had it (static_target_near).
 */
 
 #include "cseries.h"
+#include "infection.h"
 #include "cseries/errors.h"
 #include "game/game.h"
 #include "game/game_globals.h"
@@ -51,11 +61,14 @@ being hit looks and feels like on the clients).
 #include "objects/damage_effect_definitions.h"
 #include "effects/effect_definitions.h"
 #include "physics/collision_model_definitions.h"
+#include "physics/collisions.h"
 #include "items/weapon_definitions.h"
 #include "items/projectile_definitions.h"
 #include "scenario/scenario.h"
 #include "units/units.h"
 #include "network_distributed.h"
+#include "mcc_damage.h"
+#include "mcc_grenades.h"
 
 #include <math.h>
 
@@ -69,9 +82,9 @@ void damage_replay_kill(long object_index, struct damage_data *damage, short nod
 	short material_index);
 /* network_distributed.c's */
 void distributed_set_death(short dead_player_index, byte killing_player_index, boolean friendly_fire,
-	boolean killed_by_vehicle);
+	boolean killed_by_vehicle, boolean killed_by_biped);
 boolean distributed_get_death(short dead_player_index, byte *killing_player_index, boolean *friendly_fire,
-	boolean *killed_by_vehicle);
+	boolean *killed_by_vehicle, boolean *killed_by_biped);
 /* cache_files.c's */
 boolean tag_index_is_group(long tag_index, long group_tag);
 /* game_engine.c's */
@@ -115,6 +128,9 @@ enum
 	DAMAGE_RATE_CACHE_SIZE = 1024,
 	/* the damage events kept for killing blows */
 	RESERVED_KILL_EVENTS = 64,
+	/* Two pushes per local driver per tick, for up to two seconds of delay. */
+	PREDICTED_PUSH_TICKS = 2 * TICKS_PER_SECOND,
+	MAXIMUM_PREDICTED_PUSHES = 2 * MAXIMUM_LOCAL_PLAYERS * PREDICTED_PUSH_TICKS,
 	/* tags within tags followed looking for a damage effect */
 	MAXIMUM_TAG_DEPTH = 4,
 	/* the ticks of where players' units and vehicles were, a power of two
@@ -141,7 +157,33 @@ enum
 	PLAYER_TRAIL_REPORT_SLACK_TICKS = TICKS_PER_SECOND,
 	PLAYER_TRAIL_POINTS = 128,
 	PLAYER_TRAIL_TICKS = PLAYER_TRAIL_INTERVAL_TICKS * PLAYER_TRAIL_POINTS,
+	REPORT_LINE_OF_SIGHT_TICKS = 2 * TICKS_PER_SECOND,
+	REPORT_LINE_OF_SIGHT_POINTS = REPORT_LINE_OF_SIGHT_TICKS / PLAYER_TRAIL_INTERVAL_TICKS,
+	MAXIMUM_STUCK_PROJECTILES = 16,
+	STUCK_PROJECTILE_TICKS = REPORT_MAXIMUM_AGE_TICKS + 2 * TICKS_PER_SECOND,
+	/* how long a player's fire origin holds after the last came (a network
+	that delivers in bursts) */
+	FIRE_ORIGIN_FRESH_TICKS = TICKS_PER_SECOND,
 };
+
+/* a fire origin's offset from the unit's camera: in 1/4096 of a world unit,
+no further from it than a player leaning out and an arm reach (1.2 m) */
+#define FIRE_ORIGIN_SCALE 4096.0f
+#define FIRE_ORIGIN_REACH 0.4f
+/* ... and, for the line of sight, where a hand that fires at the target can
+be: no more than this behind the eye along the line to the target (0.15 m),
+this to its side (0.6 m: a lean and a hand held out), and this above the eye
+(0.3 m), so that a client cannot claim a hand far past a corner to shoot
+around it unseen */
+#define FIRE_ORIGIN_BEHIND 0.05f
+#define FIRE_ORIGIN_SIDEWAYS 0.2f
+#define FIRE_ORIGIN_ABOVE 0.1f
+/* how often a client sends an unchanged fire origin (ticks): well within
+FIRE_ORIGIN_FRESH_TICKS, over a lost one or two */
+#define FIRE_ORIGIN_RESEND_TICKS 8
+
+int config_boolean(char const *name);
+unsigned long config_changes(void);
 
 enum
 {
@@ -172,15 +214,20 @@ enum
 	/* the vehicle they drive running into a unit: at the unit (the origin),
 	from the vehicle (the epicenter), area damage (physics.c) */
 	_damage_source_collision_bit,
+	_damage_source_attached_bit,
 };
 
-/* struct distributed_damage_event kill flags */
+/* struct distributed_damage_event kill_flags */
 enum
 {
 	_damage_event_friendly_fire_bit = 0,
 	_damage_event_killed_by_vehicle_bit,
 	/* a telefrag (players_update_after_game): its message to the player */
 	_damage_event_telefragged_bit,
+	/* by a biped that is no player's, an actor (an older build ignores it) */
+	_damage_event_killed_by_biped_bit,
+	/* Only on aftermath events. Older clients read flags only on kills. */
+	_damage_event_vehicle_push_bit,
 };
 
 /* what damage.c and projectiles.c have their tags' flags and choices as */
@@ -216,6 +263,10 @@ from the target */
 #define REPORT_TARGET_TOLERANCE 3.0f
 #define REPORT_TARGET_LEAD_TICKS 15.0f
 #define REPORT_IMPACT_TOLERANCE 2.0f
+/* ... and how far beyond its size a static target made in the game may be
+from where another machine had its own copy (a tripmine: the same grenade's
+landing on each machine, static_target_near) */
+#define STATIC_TARGET_MATCH_TOLERANCE 1.0f
 /* ... and from where the host had a player's unit or vehicle then (with how
 far it moves in a few ticks: a client's copy runs a little ahead of the
 host's word on it), and further for a vehicle's (its size, and as far as a
@@ -315,6 +366,23 @@ typedef char distributed_hit_report_size_assert[sizeof(struct distributed_hit_re
 typedef char distributed_hit_report_host_time_offset_assert[
 	offsetof(struct distributed_hit_report, host_time) == 0x68 ? 1 : -1];
 
+/* where a client's player's shots leave from, from their unit's camera
+(_distributed_message_fire_origins) */
+struct distributed_fire_origin
+{
+	byte player_index;
+	byte pad;
+	struct distributed_vector offset;
+};
+
+typedef char distributed_fire_origin_size_assert[sizeof(struct distributed_fire_origin) == 8 ? 1 : -1];
+
+struct distributed_fire_origin_message
+{
+	struct distributed_message_header header;
+	struct distributed_fire_origin origins[MAXIMUM_LOCAL_PLAYERS];
+};
+
 struct distributed_damage_event_message
 {
 	struct distributed_message_header header;
@@ -358,6 +426,15 @@ static short damage_event_count;
 /* ... dealing a client's report */
 static boolean damage_dealing_report;
 /* ... each player's weapons of late, and hits left */
+struct damage_stuck_projectile
+{
+	long projectile_index;
+	long object_index;
+	long damage_index;
+	long time;
+	boolean spent;
+};
+
 static struct
 {
 	long definition_indices[MAXIMUM_RECENT_WEAPONS];
@@ -365,6 +442,7 @@ static struct
 	/* (the grenades thrown, not yet gone off: NONE for none) */
 	long throw_times[MAXIMUM_GRENADE_THROWS];
 	short throw_types[MAXIMUM_GRENADE_THROWS];
+	struct damage_stuck_projectile stuck[MAXIMUM_STUCK_PROJECTILES];
 	long driven_time;
 	/* (the blow of the player's unit with no weapon: units.c's
 	unit_unarmed_melee_damage) */
@@ -408,7 +486,29 @@ static struct damage_trail_point
 	real_point3d position;
 	real speed;
 	real radius;
+	real eye;
+	boolean mounted;
+	/* (the muzzle the player's machine said: a hand, not a vehicle's gun) */
+	boolean hand;
+	real_point3d muzzle;
 } damage_trails[MAXIMUM_TRACKED_PLAYERS][PLAYER_TRAIL_POINTS];
+/* ... and where each player's shots leave from when their machine says it
+is not their unit's camera (NONE for no time: from the camera) */
+static struct damage_fire_origin
+{
+	long time;
+	real_vector3d offset;
+} damage_fire_origins[MAXIMUM_TRACKED_PLAYERS];
+/* a client: where its players' shots leave from (NULL: their cameras), and
+what it last sent of each local player's, when */
+static network_damage_fire_origin_source damage_fire_origin_source;
+static struct
+{
+	long time;
+	struct distributed_vector offset;
+} damage_fire_origins_sent[MAXIMUM_LOCAL_PLAYERS];
+/* the host: the clients' hits only a hand's line of sight let through */
+static long damage_hand_reports;
 /* ... what each weapon or grenade deals, as the tags have it (their walk
 is long): the hits a second of a damage effect from it, how it deals it
 (the _damage_source flags), and how far from its firer */
@@ -448,8 +548,18 @@ static long damage_replaying_killer_score;
 word network_damage_entry_size(
 	byte type)
 {
+	if (type == _distributed_message_fire_origins)
+		return sizeof(struct distributed_fire_origin);
 	return type == _distributed_message_damage_events ?
 		sizeof(struct distributed_damage_event) : sizeof(struct distributed_hit_report);
+}
+
+/* (FALSE: no further from the camera than a player reaches) */
+static boolean distributed_fire_origin_within_reach(
+	real_vector3d const *offset)
+{
+	return offset->i * offset->i + offset->j * offset->j + offset->k * offset->k <=
+		FIRE_ORIGIN_REACH * FIRE_ORIGIN_REACH;
 }
 
 static void distributed_damage_from_data(
@@ -499,12 +609,31 @@ static boolean distributed_damage_to_data(
 	return TRUE;
 }
 
-/* whether the object is scenery or a device that damage can destroy */
+/* whether the object is scenery or a device that damage can destroy, or
+whose shield it can break (a shield that is all the object is: Rat Race's
+energy shields, a map's tripmines) */
 static boolean static_target(
 	long object_index)
 {
 	return object_try_and_get_and_verify_type(object_index, STATIC_TARGET_TYPES) &&
-		object_get_maximum_body_vitality(object_index, TRUE) > 0.0f;
+		(object_get_maximum_body_vitality(object_index, TRUE) > 0.0f ||
+			object_get_maximum_shield_vitality(object_index, TRUE) > 0.0f);
+}
+
+boolean network_damage_static_target(
+	long object_index)
+{
+	return static_target(object_index);
+}
+
+/* whether the damage is a static target's own (an effect of its shield or
+body breaking: a map's tripmine going off), which the host deals whoever its
+owner is: a client's player's tripmine is set off where the host has it (a
+vehicle running over it), so their machine has no hit of it to report */
+static boolean static_target_damage(
+	struct damage_data const *damage)
+{
+	return damage->owner_object_index != NONE && static_target(damage->owner_object_index);
 }
 
 /* ---------- object_cause_damage (damage.c) */
@@ -620,6 +749,129 @@ static void distributed_damage_material(
 	}
 }
 
+/* A boost turns the vehicle as well as pushing it. Replaying that turn a
+round trip late can tip it over. Predict only after the host has identified
+a push, so an older host's unmarked pushes are never applied twice. */
+static struct damage_data const *vehicle_effect_damage;
+static boolean host_marks_vehicle_pushes;
+static short next_predicted_push;
+static struct predicted_push
+{
+	long vehicle_index;
+	long driver_index;
+	long definition_index;
+	long time;
+} damage_predicted_pushes[MAXIMUM_PREDICTED_PUSHES];
+
+/* An attachment is made only once, often before the driver joins. */
+boolean network_damage_vehicle_effect(
+	long object_index,
+	long owner_object_index,
+	long definition_index)
+{
+	struct object_datum *vehicle;
+	struct object_definition *definition;
+
+	if (object_index == NONE || object_index != owner_object_index)
+		return FALSE;
+	vehicle = object_try_and_get_and_verify_type(object_index, _object_mask_vehicle);
+	if (!vehicle || vehicle->object.owner_player_index != NONE)
+		return FALSE;
+	definition = object_definition_get(vehicle->definition_index);
+	return definition->object.physics.index != NONE && definition->object.acceleration_scale > _real_epsilon &&
+		damage_effect_definition_get(definition_index)->damage.instantaneous_acceleration > _real_epsilon;
+}
+
+/* An explosion triggered by the effect may deal its own damage here. */
+void network_damage_from_effect(
+	struct damage_data *damage,
+	long attached_object_index)
+{
+	struct damage_data const *previous = vehicle_effect_damage;
+
+	vehicle_effect_damage = network_damage_vehicle_effect(attached_object_index, damage->owner_object_index,
+		damage->definition_index) ? damage : NULL;
+	area_of_effect_cause_damage(damage, NONE);
+	vehicle_effect_damage = previous;
+}
+
+static boolean distributed_vehicle_push(
+	struct damage_data const *damage,
+	long object_index)
+{
+	return damage == vehicle_effect_damage && damage->owner_object_index == object_index &&
+		damage->owner_player_index == NONE && !TEST_FLAG(unit_get(object_index)->unit.flags, _unit_impervious_bit);
+}
+
+static long distributed_push_driver(
+	struct damage_data const *damage,
+	long object_index)
+{
+	struct unit_datum *vehicle;
+	struct unit_datum *driver;
+
+	if (damage->owner_player_index != NONE || damage->owner_object_index != object_index)
+		return NONE;
+	vehicle = (struct unit_datum *)object_try_and_get_and_verify_type(object_index, _object_mask_vehicle);
+	if (!vehicle || vehicle->unit.driver_object_index == NONE)
+		return NONE;
+	driver = (struct unit_datum *)object_try_and_get_and_verify_type(vehicle->unit.driver_object_index,
+		_object_mask_unit);
+	if (!driver || driver->unit.player_index == NONE || !distributed_player_is_local(driver->unit.player_index))
+		return NONE;
+	return vehicle->unit.driver_object_index;
+}
+
+static void distributed_push_predict(
+	struct damage_data const *damage,
+	long object_index)
+{
+	struct predicted_push *push;
+	struct damage_data own;
+	long driver_index;
+
+	if (!host_marks_vehicle_pushes || !distributed_vehicle_push(damage, object_index))
+		return;
+	driver_index = distributed_push_driver(damage, object_index);
+	if (driver_index == NONE)
+		return;
+	push = &damage_predicted_pushes[next_predicted_push];
+	next_predicted_push = (next_predicted_push + 1) % MAXIMUM_PREDICTED_PUSHES;
+	push->vehicle_index = object_index;
+	push->driver_index = driver_index;
+	push->definition_index = damage->definition_index;
+	push->time = game_time_get();
+	own = *damage;
+	damage_replay_aftermath(object_index, &own, 0, 0.0f, 0.0f, 1.0f, NONE);
+}
+
+/* Consume one prediction per marked echo, oldest first. Unrelated damage
+may use the very same tag while the driver is boosting. */
+static boolean distributed_push_was_predicted(
+	struct damage_data const *damage,
+	long object_index)
+{
+	long driver_index = distributed_push_driver(damage, object_index);
+	long now = game_time_get();
+	short index;
+
+	host_marks_vehicle_pushes = TRUE;
+	if (driver_index == NONE)
+		return FALSE;
+	for (index = 0; index < MAXIMUM_PREDICTED_PUSHES; index++)
+	{
+		struct predicted_push *push = &damage_predicted_pushes[(next_predicted_push + index) % MAXIMUM_PREDICTED_PUSHES];
+
+		if (push->vehicle_index == object_index && push->driver_index == driver_index &&
+			push->definition_index == damage->definition_index && now - push->time <= PREDICTED_PUSH_TICKS)
+		{
+			push->vehicle_index = NONE;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 /* whether this machine deals the damage: a client none (it reports its own
 players' hits instead), the host all but its clients' players' (but for
 their reports); authorized: a client carrying out the host's word. Where it
@@ -652,8 +904,10 @@ boolean network_damage_deals(
 
 			damage_replay_player_effect(unit->unit.player_index, &effect, 0.0f);
 		}
-		/* a hit of this machine's own player's, on the host's object */
-		if (distributed_player_is_local(damage->owner_player_index) &&
+		distributed_push_predict(damage, object_index);
+		/* a hit of this machine's own player's, on the host's object (not a
+		static target's own damage, which the host deals: static_target_damage) */
+		if (distributed_player_is_local(damage->owner_player_index) && !static_target_damage(damage) &&
 			(network_objects_client_has(object_index) || static_target(object_index)) &&
 			damage_report_count < MAXIMUM_HIT_REPORTS_PER_TICK)
 		{
@@ -678,9 +932,11 @@ boolean network_damage_deals(
 		return FALSE;
 	}
 	/* (a client's player's, whose machine reports it; but one whose machine
-	has left deals it here: their grenades and rockets still in flight) */
+	has left deals it here: their grenades and rockets still in flight; and
+	a static target's own, which no machine reports: static_target_damage) */
 	if (game_connection() == _game_connection_network_server && !damage_dealing_report &&
-		damage->owner_player_index != NONE && !distributed_player_is_local(damage->owner_player_index))
+		damage->owner_player_index != NONE && !distributed_player_is_local(damage->owner_player_index) &&
+		!static_target_damage(damage))
 	{
 		struct player_datum *owner = player_try_and_get(damage->owner_player_index);
 
@@ -785,6 +1041,7 @@ void network_damage_aftermath(
 	struct distributed_damage_event *event;
 	struct unit_datum *unit;
 	boolean kill;
+	boolean push;
 
 	if (game_connection() != _game_connection_network_server)
 		return;
@@ -806,10 +1063,15 @@ void network_damage_aftermath(
 		(victim_player_index != NONE ||
 			(TEST_FLAG(_object_mask_biped, unit->object.type) &&
 				!TEST_FLAG(being_damaged_flags, _object_being_damaged_body_destroyed_bit)));
+	/* Only the host's own admitted damage can raise the speed limit. */
+	push = !kill && distributed_vehicle_push(damage, object_index);
+	if (push)
+		network_objects_note_own_push(object_index);
 	event = damage_event_new(_damage_event_aftermath, object_index, damage, node_index, region_index, material_index,
 		kill);
 	if (!event)
 		return;
+	SET_FLAG(event->kill_flags, _damage_event_vehicle_push_bit, push);
 	event->being_damaged_flags = being_damaged_flags;
 	event->shield_damage = shield_damage;
 	event->body_damage = body_damage;
@@ -820,20 +1082,23 @@ void network_damage_aftermath(
 	{
 		boolean friendly_fire = FALSE;
 		boolean killed_by_vehicle = FALSE;
+		boolean killed_by_biped = FALSE;
 
 		event->kind = _damage_event_kill;
 		/* (no killer when the game noted none: a death it did not score, or
 		no player's) */
 		if (victim_player_index == NONE ||
 			!distributed_get_death((short)DATUM_INDEX_TO_ABSOLUTE_INDEX(victim_player_index),
-				&event->player_index, &friendly_fire, &killed_by_vehicle))
+				&event->player_index, &friendly_fire, &killed_by_vehicle, &killed_by_biped))
 		{
 			event->player_index = NO_PLAYER;
 			friendly_fire = FALSE;
 			killed_by_vehicle = FALSE;
+			killed_by_biped = FALSE;
 		}
 		SET_FLAG(event->kill_flags, _damage_event_friendly_fire_bit, friendly_fire);
 		SET_FLAG(event->kill_flags, _damage_event_killed_by_vehicle_bit, killed_by_vehicle);
+		SET_FLAG(event->kill_flags, _damage_event_killed_by_biped_bit, killed_by_biped);
 		SET_FLAG(event->kill_flags, _damage_event_telefragged_bit,
 			victim_player_index != NONE && player_get(victim_player_index)->telefrag_timeout >= 90);
 		if (event->player_index != NO_PLAYER)
@@ -985,6 +1250,8 @@ static byte distributed_projectile_deals(
 	{
 		SET_FLAG(kinds, _damage_source_impact_bit, TRUE);
 	}
+	if (projectile->projectile.attached_detonation_damage.index == damage_index)
+		SET_FLAG(kinds, _damage_source_attached_bit, TRUE);
 	kinds |= distributed_effect_deals(projectile->projectile.effect.index, damage_index, depth + 1, &from_here);
 	kinds |= distributed_effect_deals(projectile->projectile.super_detonation.index, damage_index, depth + 1,
 		&from_here);
@@ -1202,6 +1469,8 @@ than one damage), the vehicle they drove lately; 0 when none of them deals
 it; how they deal it (the _damage_source flags); how far from them what
 they fire deals it; and the type of grenade when nothing but a grenade of
 theirs deals it, else NONE */
+#include "mcc_network_damage.inc"
+
 static real distributed_player_deals(
 	short player_index,
 	long damage_index,
@@ -1283,6 +1552,7 @@ static real distributed_player_deals(
 			*kinds |= this_kinds;
 		}
 	}
+	mcc_network_extra_grenade_damage(player_index, damage_index, kinds, reach, grenade_type, &grenade_rate);
 	if (rate > 0.0f)
 		*grenade_type = NONE;
 	rate = MAX(rate, grenade_rate);
@@ -1299,6 +1569,75 @@ static real distributed_distance_squared(
 	real dz = a->z - b->z;
 
 	return dx * dx + dy * dy + dz * dz;
+}
+
+/* this machine's static target nearest the point where another machine had
+one, within its size and the reach of the point, else NONE. A static target
+made in the game (a tripmine a grenade's effect places) is at an index of
+its own on each machine, as the map's are not, so another machine's index of
+it names no such object here */
+static long static_target_near(
+	real_point3d const *point,
+	real reach)
+{
+	struct object_iterator iterator;
+	long nearest = NONE;
+	real nearest_distance = 0.0f;
+
+	object_iterator_new(&iterator, STATIC_TARGET_TYPES, 0);
+	while (object_iterator_next(&iterator))
+	{
+		real_point3d origin;
+		real distance;
+		real limit;
+
+		if (!static_target(iterator.index))
+			continue;
+		object_get_origin(iterator.index, &origin);
+		distance = distributed_distance_squared(point, &origin);
+		limit = object_get(iterator.index)->object.bounding_sphere_radius + reach;
+		if (distance <= limit * limit && (nearest == NONE || distance < nearest_distance))
+		{
+			nearest = iterator.index;
+			nearest_distance = distance;
+		}
+	}
+
+	return nearest;
+}
+
+static boolean distributed_vehicle_muzzle(
+	long vehicle_index,
+	real_point3d *muzzle)
+{
+	struct unit_datum *vehicle = unit_get(vehicle_index);
+	struct object_datum *weapon;
+	struct object_marker marker;
+	long weapon_index = NONE;
+	short slot = vehicle->unit.current_weapon_index;
+	short index;
+
+	if (slot >= 0 && slot < MAXIMUM_WEAPONS_PER_UNIT && vehicle->unit.weapon_object_indices[slot] != NONE &&
+		object_try_and_get(vehicle->unit.weapon_object_indices[slot]))
+	{
+		weapon_index = vehicle->unit.weapon_object_indices[slot];
+	}
+	for (index = 0; weapon_index == NONE && index < MAXIMUM_WEAPONS_PER_UNIT; index++)
+	{
+		if (vehicle->unit.weapon_object_indices[index] != NONE &&
+			object_try_and_get(vehicle->unit.weapon_object_indices[index]))
+		{
+			weapon_index = vehicle->unit.weapon_object_indices[index];
+		}
+	}
+	if (weapon_index == NONE)
+		return FALSE;
+	weapon = object_get(weapon_index);
+	object_get_marker_by_name(TEST_FLAG(weapon->object.flags, _object_invisible_bit) &&
+		weapon->object.parent_object_index != NONE ? weapon->object.parent_object_index : weapon_index,
+		"primary trigger", &marker, 1);
+	*muzzle = marker.matrix.position;
+	return TRUE;
 }
 
 /* where each player's unit and vehicle are this tick (and whether they
@@ -1340,25 +1679,140 @@ static void distributed_note_targets(
 
 			tick->objects[player_index][1].driving = vehicle && vehicle->unit.driver_object_index == unit_index;
 		}
-		if (game_time_get() % PLAYER_TRAIL_INTERVAL_TICKS == 0)
 		{
-			struct damage_trail_point *point =
-				&damage_trails[player_index][(game_time_get() / PLAYER_TRAIL_INTERVAL_TICKS) & (PLAYER_TRAIL_POINTS - 1)];
+			struct damage_history_tick const *last =
+				&damage_history[(game_time_get() - 1) & (TARGET_HISTORY_TICKS - 1)];
+			boolean appeared = unit_index != NONE &&
+				(last->time != game_time_get() - 1 || last->objects[player_index][0].object_index == NONE);
 
-			point->time = unit_index != NONE ? game_time_get() : NONE;
-			if (unit_index != NONE)
+			if (game_time_get() % PLAYER_TRAIL_INTERVAL_TICKS == 0 || appeared)
 			{
-				point->position = tick->objects[player_index][0].position;
-				point->speed = tick->objects[player_index][0].speed;
-				point->radius = 0.0f;
-				if (tick->objects[player_index][1].object_index != NONE)
+				struct damage_trail_point *point =
+					&damage_trails[player_index][(game_time_get() / PLAYER_TRAIL_INTERVAL_TICKS) & (PLAYER_TRAIL_POINTS - 1)];
+
+				point->time = unit_index != NONE ? game_time_get() : NONE;
+				if (unit_index != NONE)
 				{
-					point->speed = MAX(point->speed, tick->objects[player_index][1].speed);
-					point->radius = object_get(tick->objects[player_index][1].object_index)->object.bounding_sphere_radius;
+					real_point3d camera;
+
+					point->position = tick->objects[player_index][0].position;
+					point->speed = tick->objects[player_index][0].speed;
+					point->radius = 0.0f;
+					unit_get_camera_position(unit_index, &camera);
+					point->eye = camera.z - point->position.z;
+					point->mounted = FALSE;
+					point->hand = FALSE;
+					if (tick->objects[player_index][1].object_index != NONE)
+					{
+						long vehicle_index = tick->objects[player_index][1].object_index;
+						struct unit_datum *vehicle = (struct unit_datum *)object_try_and_get_and_verify_type(
+							vehicle_index, _object_mask_vehicle);
+
+						point->speed = MAX(point->speed, tick->objects[player_index][1].speed);
+						point->radius = object_get(vehicle_index)->object.bounding_sphere_radius;
+						if (vehicle && (vehicle->unit.driver_object_index == unit_index ||
+							vehicle->unit.gunner_object_index == unit_index))
+						{
+							point->mounted = distributed_vehicle_muzzle(vehicle_index, &point->muzzle);
+						}
+					}
+					/* on foot, shots that leave from elsewhere than the
+					camera (a VR player's hand, which may be past a corner
+					the camera is behind): from there as from a vehicle's
+					gun, the line from the eye to it clear */
+					else if (damage_fire_origins[player_index].time != NONE &&
+						game_time_get() >= damage_fire_origins[player_index].time &&
+						game_time_get() - damage_fire_origins[player_index].time <= FIRE_ORIGIN_FRESH_TICKS)
+					{
+						point_from_line3d(&camera, &damage_fire_origins[player_index].offset, 1.0f,
+							&point->muzzle);
+						point->mounted = TRUE;
+						point->hand = TRUE;
+					}
 				}
 			}
 		}
 	}
+}
+
+static void distributed_note_stuck_projectiles(
+	void)
+{
+	struct object_iterator iterator;
+	struct object_datum *projectile;
+
+	object_iterator_new(&iterator, _object_mask_projectile, 0);
+	while ((projectile = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+	{
+		struct damage_stuck_projectile *stuck;
+		long damage_index;
+		short player_index;
+		short index;
+		short slot = NONE;
+		short slot_rank = 0;
+		boolean found = FALSE;
+
+		if (projectile->object.parent_object_index == NONE ||
+			projectile->object.parent_object_index == projectile->object.owner_object_index ||
+			projectile->object.owner_player_index == NONE || !player_try_and_get(projectile->object.owner_player_index))
+		{
+			continue;
+		}
+		player_index = (short)DATUM_INDEX_TO_ABSOLUTE_INDEX(projectile->object.owner_player_index);
+		damage_index = projectile_definition_get(projectile->definition_index)->projectile.attached_detonation_damage.index;
+		if (player_index >= MAXIMUM_TRACKED_PLAYERS || damage_index == NONE)
+			continue;
+		for (index = 0; index < MAXIMUM_STUCK_PROJECTILES; index++)
+		{
+			struct damage_stuck_projectile const *note = &damage_players[player_index].stuck[index];
+			short rank;
+
+			if (note->time != NONE && note->projectile_index == iterator.index)
+			{
+				slot = index;
+				found = TRUE;
+				break;
+			}
+			rank = note->time == NONE || game_time_get() - note->time > STUCK_PROJECTILE_TICKS ? 0 : note->spent ? 1 : 2;
+			if (slot == NONE || rank < slot_rank ||
+				(rank == slot_rank && note->time < damage_players[player_index].stuck[slot].time))
+			{
+				slot = index;
+				slot_rank = rank;
+			}
+		}
+		stuck = &damage_players[player_index].stuck[slot];
+		if (!found)
+		{
+			stuck->projectile_index = iterator.index;
+			stuck->damage_index = damage_index;
+			stuck->spent = FALSE;
+		}
+		stuck->object_index = projectile->object.parent_object_index;
+		stuck->time = game_time_get();
+	}
+}
+
+static boolean distributed_stuck_detonation(
+	short player_index,
+	long object_index,
+	long damage_index)
+{
+	short index;
+
+	distributed_note_stuck_projectiles();
+	for (index = 0; index < MAXIMUM_STUCK_PROJECTILES; index++)
+	{
+		struct damage_stuck_projectile *stuck = &damage_players[player_index].stuck[index];
+
+		if (stuck->time != NONE && !stuck->spent && game_time_get() - stuck->time <= STUCK_PROJECTILE_TICKS &&
+			stuck->object_index == object_index && stuck->damage_index == damage_index)
+		{
+			stuck->spent = TRUE;
+			return TRUE;
+		}
+	}
+	return FALSE;
 }
 
 /* whether the host had the history's object within the tolerance of the
@@ -1382,9 +1836,12 @@ vehicle), unless it is not there. */
 static short distributed_target_seen(
 	long object_index,
 	real_point3d const *position,
-	long ticks)
+	long ticks,
+	real_point3d *seen_position)
 {
 	boolean latest = FALSE;
+	boolean seen = FALSE;
+	real seen_distance = 0.0f;
 	short column_player_index = NONE;
 	short column_slot = 0;
 	long back;
@@ -1393,6 +1850,8 @@ static short distributed_target_seen(
 	{
 		long time = game_time_get() - back;
 		struct damage_history_tick const *tick = &damage_history[time & (TARGET_HISTORY_TICKS - 1)];
+		real reach;
+		real distance;
 
 		if (tick->time != time)
 			break;
@@ -1422,12 +1881,18 @@ static short distributed_target_seen(
 		}
 		if (back == 0)
 			latest = TRUE;
-		if (distributed_history_near(&tick->objects[column_player_index][column_slot].position,
-			tick->objects[column_player_index][column_slot].speed, position, REPORT_HISTORY_TOLERANCE))
+		reach = REPORT_HISTORY_TOLERANCE +
+			REPORT_HISTORY_LEAD_TICKS * tick->objects[column_player_index][column_slot].speed;
+		distance = distributed_distance_squared(position, &tick->objects[column_player_index][column_slot].position);
+		if (distance <= reach * reach && (!seen || distance < seen_distance))
 		{
-			return TRUE;
+			seen = TRUE;
+			seen_distance = distance;
+			*seen_position = tick->objects[column_player_index][column_slot].position;
 		}
 	}
+	if (seen)
+		return TRUE;
 	/* (one that was a player's, a body, a vehicle left: where it is now) */
 	return latest ? FALSE : NONE;
 }
@@ -1730,6 +2195,138 @@ static boolean distributed_report_paid(
 	return TRUE;
 }
 
+static boolean distributed_report_sight_clear(
+	unsigned long flags,
+	real_point3d const *from,
+	real_point3d const *impact,
+	real_point3d const *centre)
+{
+	struct collision_result collision;
+
+	return !collision_test_line(flags, from, centre, NONE, &collision) ||
+		(!collision_test_line(flags, from, impact, NONE, &collision) &&
+			!collision_test_line(flags, impact, centre, NONE, &collision));
+}
+
+/* the host's network.fire_origins: whether a hand its client says a player
+fires from may give the line of sight (read again when a setting changes) */
+static boolean distributed_fire_origins_accepted(
+	void)
+{
+	static unsigned long read_at = (unsigned long)-1;
+	static boolean accepted;
+
+	if (read_at != config_changes())
+	{
+		read_at = config_changes();
+		accepted = config_boolean("network.fire_origins") != 0;
+	}
+	return accepted;
+}
+
+/* whether a hand is where one that fires at the target can be, from the
+eye: not behind it along the line to the target, nor far to its side or
+above it (FIRE_ORIGIN_BEHIND, _SIDEWAYS, _ABOVE) */
+static boolean distributed_fire_origin_shape(
+	real_point3d const *eye,
+	real_point3d const *hand,
+	real_point3d const *target)
+{
+	real_vector3d offset, line;
+	real length, along, sideways_squared;
+
+	offset.i = hand->x - eye->x;
+	offset.j = hand->y - eye->y;
+	offset.k = hand->z - eye->z;
+	line.i = target->x - eye->x;
+	line.j = target->y - eye->y;
+	line.k = target->z - eye->z;
+	length = (real)sqrt(line.i * line.i + line.j * line.j + line.k * line.k);
+	if (length <= 0.0f || offset.k > FIRE_ORIGIN_ABOVE)
+		return FALSE;
+	along = (offset.i * line.i + offset.j * line.j + offset.k * line.k) / length;
+	sideways_squared = offset.i * offset.i + offset.j * offset.j + offset.k * offset.k - along * along;
+	return along >= -FIRE_ORIGIN_BEHIND && sideways_squared <= FIRE_ORIGIN_SIDEWAYS * FIRE_ORIGIN_SIDEWAYS;
+}
+
+/* whether the structure left the shooter a line to the target from the
+newest of their living trail points in the window (none: not alive to fire
+it, refused). The eye and the target position are matched over windows, not
+to one moment: deliberate, the lag compensation the other checks allow. */
+static boolean distributed_report_line_of_sight(
+	long machine_index,
+	short player_index,
+	real_point3d const *impact_point,
+	real_point3d const *centre,
+	real radius,
+	struct damage_reach const *reach,
+	long host_time)
+{
+	unsigned long flags = FLAG(_collision_test_structure_bit) |
+		FLAG(_collision_test_front_facing_surfaces_bit) |
+		FLAG(_collision_test_ignore_invisible_surfaces_bit) | FLAG(_collision_test_ignore_breakable_surfaces_bit) |
+		FLAG(_collision_test_ignore_two_sided_surfaces_bit);
+	real ticks = reach->ticks > 0.0f ? MIN(reach->ticks, (real)PLAYER_TRAIL_TICKS) : (real)REPORT_LINE_OF_SIGHT_TICKS;
+	long latest_made = game_time_get() - (long)distributed_machine_round_trip_ticks(machine_index) -
+		PLAYER_TRAIL_REPORT_SLACK_TICKS;
+	long newest = game_time_get() / PLAYER_TRAIL_INTERVAL_TICKS;
+	long earliest;
+	long bucket;
+	short traced;
+	short pass;
+	real_point3d impact = *impact_point;
+	struct collision_result collision;
+
+	{
+		real distance = (real)sqrt(distributed_distance_squared(centre, impact_point));
+
+		if (distance > radius && distance > 0.0f)
+		{
+			real scale = radius / distance;
+
+			impact.x = centre->x + (impact_point->x - centre->x) * scale;
+			impact.y = centre->y + (impact_point->y - centre->y) * scale;
+			impact.z = centre->z + (impact_point->z - centre->z) * scale;
+		}
+	}
+	if (host_time < latest_made)
+		host_time = latest_made;
+	earliest = host_time - (long)ticks - TARGET_HISTORY_SLACK_TICKS - PLAYER_TRAIL_INTERVAL_TICKS;
+	/* (first from the eyes and the vehicles' guns, the host's own; then,
+	only if none saw it, from the hands the player's machine said, counted) */
+	for (pass = 0; pass < 2; pass++)
+	{
+		if (pass == 1 && !distributed_fire_origins_accepted())
+			break;
+		traced = 0;
+		for (bucket = newest; bucket >= 0 && newest - bucket < PLAYER_TRAIL_POINTS &&
+			(bucket + 1) * PLAYER_TRAIL_INTERVAL_TICKS > earliest && traced < REPORT_LINE_OF_SIGHT_POINTS; bucket--)
+		{
+			struct damage_trail_point const *trail_point =
+				&damage_trails[player_index][bucket & (PLAYER_TRAIL_POINTS - 1)];
+			real_point3d eye;
+
+			if (trail_point->time == NONE || trail_point->time / PLAYER_TRAIL_INTERVAL_TICKS != bucket)
+				continue;
+			traced++;
+			eye = trail_point->position;
+			eye.z += trail_point->eye;
+			if (pass == 0 && distributed_report_sight_clear(flags, &eye, &impact, centre))
+				return TRUE;
+			if (trail_point->mounted && trail_point->hand == (pass == 1) &&
+				(pass == 0 || distributed_fire_origin_shape(&eye, &trail_point->muzzle, centre)) &&
+				!collision_test_line(flags, &eye, &trail_point->muzzle, NONE, &collision) &&
+				distributed_report_sight_clear(flags, &trail_point->muzzle, &impact, centre))
+			{
+				if (pass == 1)
+					damage_hand_reports++;
+				return TRUE;
+			}
+		}
+	}
+	return FALSE;
+}
+
 /* whether the host takes the report, which it makes the damage as the
 host deals it (the cheaper checks first, and the report paid for before the
 history is looked through: a flood of reports costs its sender no more than
@@ -1763,6 +2360,7 @@ static boolean distributed_report_valid(
 	real reach;
 	struct damage_reach fired_reach;
 	short seen;
+	real_point3d seen_position;
 	short grenade_type;
 	short throw_index = NONE;
 
@@ -1837,6 +2435,9 @@ static boolean distributed_report_valid(
 		return FALSE;
 	/* the origin at the target (an explosion's within its reach) */
 	definition = damage_effect_definition_get(report->damage.definition_index);
+	/* reported hits bypass area_of_effect_cause_damage_to_object */
+	if (area && !melee && !collision && mcc_damage_spares_player(&definition->damage, report->object_index))
+		return FALSE;
 	reach = target->object.bounding_sphere_radius + REPORT_IMPACT_TOLERANCE;
 	if (area)
 		reach += definition->cutoff_radius;
@@ -1870,14 +2471,21 @@ static boolean distributed_report_valid(
 	{
 		return FALSE;
 	}
+	/* an Infection zombie's blow at a rider (not the vehicle, as the game's
+	melee has it) only past the host's own line to them (infection.c) */
+	if (melee && infection_unit_is_zombie(distributed_living_unit(player)) && target->object.type == _object_type_biped &&
+		target->object.parent_object_index != NONE &&
+		!infection_melee_rider_visible(distributed_living_unit(player), report->object_index, &report->damage.direction))
+	{
+		return FALSE;
+	}
 	if (collision && !distributed_player_drove_into(player_index, &report->damage.epicenter, &report->target_position,
 		target->object.bounding_sphere_radius, ticks))
 	{
 		return FALSE;
 	}
 	/* what hits at a point (a shot, an explosion) within its reach of where
-	the host had the player since it was fired, where the tags bound that
-	(no line of sight: a wall between is not looked for) */
+	the host had the player since it was fired, where the tags bound that */
 	if (!melee && !collision && fired_reach.distance >= 0.0f &&
 		!distributed_player_could_fire(machine_index, player_index, &report->damage.origin, &fired_reach,
 			report->host_time))
@@ -1887,7 +2495,7 @@ static boolean distributed_report_valid(
 	/* the target about where the host had it when the shooter saw it: a
 	player's unit or vehicle as far back as the report was made, else (what
 	no player has) about where it is */
-	seen = distributed_target_seen(report->object_index, &report->target_position, ticks);
+	seen = distributed_target_seen(report->object_index, &report->target_position, ticks, &seen_position);
 	if (seen == FALSE)
 		return FALSE;
 	if (seen == NONE)
@@ -1903,6 +2511,25 @@ static boolean distributed_report_valid(
 			(real)sqrt(velocity.i * velocity.i + velocity.j * velocity.j + velocity.k * velocity.k);
 		if (!(distributed_distance_squared(&report->target_position, &origin) <= tolerance * tolerance))
 			return FALSE;
+		seen_position = origin;
+	}
+	/* a point hit needs a line to the target, unless it is the detonation of
+	a projectile the host has had stuck to it: that flew there, no line now */
+	if (!melee && !collision && !area &&
+		!(TEST_FLAG(kinds, _damage_source_attached_bit) &&
+			distributed_stuck_detonation(player_index, report->object_index, report->damage.definition_index)))
+	{
+		real_point3d centre, target_origin;
+
+		object_get_origin(report->object_index, &target_origin);
+		centre.x = seen_position.x + target->object.bounding_sphere_center.x - target_origin.x;
+		centre.y = seen_position.y + target->object.bounding_sphere_center.y - target_origin.y;
+		centre.z = seen_position.z + target->object.bounding_sphere_center.z - target_origin.z;
+		if (!distributed_report_line_of_sight(machine_index, player_index, &report->damage.origin, &centre,
+			target->object.bounding_sphere_radius, &fired_reach, report->host_time))
+		{
+			return FALSE;
+		}
 	}
 	/* the damage as the host deals it: what a client's hit can be, from the
 	player's own */
@@ -1941,7 +2568,8 @@ static boolean distributed_report_valid(
 	{
 		normalize3d(&damage->direction);
 	}
-	damage->multiplier = 1.0f;
+	/* (an Infection zombie's skull's blow: its multiplier the host's own) */
+	damage->multiplier = melee ? infection_melee_multiplier(distributed_living_unit(player)) : 1.0f;
 	damage->owner_player_index = DATUM_INDEX_NEW(player_index, player->identifier);
 	damage->owner_team_index = (short)player->team_index;
 	/* (the players' traits' multipliers go by the object) */
@@ -1962,8 +2590,26 @@ void network_damage_handle_reports(
 	for (index = 0; index < count; index++)
 	{
 		struct distributed_hit_report const *report = &reports[index];
+		struct distributed_hit_report found;
 		struct damage_data damage;
 
+		/* (a hit on the client's copy of a static target made in the game,
+		at an index of its own there: the host's where the client had it) */
+		if (distributed_object_index_valid(report->object_index) &&
+			distributed_point_valid(&report->target_position, REPORT_WORLD_BOUND) &&
+			!object_try_and_get_and_verify_type(report->object_index,
+				_object_mask_biped | _object_mask_vehicle | _object_mask_weapon | _object_mask_equipment) &&
+			!static_target(report->object_index))
+		{
+			long object_index = static_target_near(&report->target_position, STATIC_TARGET_MATCH_TOLERANCE);
+
+			if (object_index != NONE)
+			{
+				found = *report;
+				found.object_index = object_index;
+				report = &found;
+			}
+		}
 		if (!distributed_report_valid(machine_index, report, &damage))
 		{
 			damage_rejected_reports++;
@@ -2092,14 +2738,20 @@ static void distributed_log_reports(
 {
 	static long logged_dealt;
 	static long logged_rejected;
+	static long logged_hand;
 
-	if (game_time_get() % REPORT_LOG_TICKS != 0 || damage_rejected_reports == logged_rejected)
+	if (game_time_get() % REPORT_LOG_TICKS != 0 ||
+		(damage_rejected_reports == logged_rejected && damage_hand_reports == logged_hand))
+	{
 		return;
-	error(_error_silent, "damage: clients' hits in the last %d seconds: %ld dealt, %ld refused",
+	}
+	error(_error_silent, "damage: clients' hits in the last %d seconds: %ld dealt, %ld refused, "
+		"%ld seen only from a hand its client said (network.fire_origins)",
 		REPORT_LOG_TICKS / TICKS_PER_SECOND, damage_dealt_reports - logged_dealt,
-		damage_rejected_reports - logged_rejected);
+		damage_rejected_reports - logged_rejected, damage_hand_reports - logged_hand);
 	logged_dealt = damage_dealt_reports;
 	logged_rejected = damage_rejected_reports;
+	logged_hand = damage_hand_reports;
 }
 
 /* the tick's killing blows once more, reliably, to every client: sent with
@@ -2147,6 +2799,7 @@ void network_damage_host_tick(
 	distributed_log_reports();
 	distributed_note_weapons();
 	distributed_note_targets();
+	distributed_note_stuck_projectiles();
 	distributed_note_event_destinations();
 	for (machine_number = 0; machine_number < machine_count; machine_number++)
 	{
@@ -2209,7 +2862,9 @@ void network_damage_handle_events(
 		}
 		case _damage_event_aftermath:
 			if (network_objects_client_has(event->object_index) &&
-				object_try_and_get_and_verify_type(event->object_index, _object_mask_unit))
+				object_try_and_get_and_verify_type(event->object_index, _object_mask_unit) &&
+				(!TEST_FLAG(event->kill_flags, _damage_event_vehicle_push_bit) ||
+					!distributed_push_was_predicted(&damage, event->object_index)))
 			{
 				/* (what harm it did the units' states bring: no death from here) */
 				damage_replay_aftermath(event->object_index, &damage,
@@ -2234,7 +2889,8 @@ void network_damage_handle_events(
 				{
 					distributed_set_death((short)DATUM_INDEX_TO_ABSOLUTE_INDEX(unit->unit.player_index),
 						event->player_index, TEST_FLAG(event->kill_flags, _damage_event_friendly_fire_bit),
-						TEST_FLAG(event->kill_flags, _damage_event_killed_by_vehicle_bit));
+						TEST_FLAG(event->kill_flags, _damage_event_killed_by_vehicle_bit),
+						TEST_FLAG(event->kill_flags, _damage_event_killed_by_biped_bit));
 				}
 				/* (no player's, an actor's: nothing of it counted here, the
 				host's statistics come as they are) */
@@ -2255,15 +2911,113 @@ void network_damage_handle_events(
 			}
 			break;
 		case _damage_event_static:
-			if (distributed_object_index_valid(event->object_index) && static_target(event->object_index) &&
-				distributed_damage_indices_valid(event->object_index, event->node_index, event->region_index,
+		{
+			long object_index = event->object_index;
+
+			/* (one made in the game, at an index of its own here: this machine's
+			copy at the damage, within its reach, an explosion's its radius) */
+			if (distributed_object_index_valid(object_index) && !static_target(object_index) &&
+				!object_try_and_get_and_verify_type(object_index, _object_mask_all))
+			{
+				real reach = REPORT_IMPACT_TOLERANCE;
+
+				if (TEST_FLAG(damage.flags, _damage_area_of_effect_bit) &&
+					tag_index_is_group(damage.definition_index, DAMAGE_EFFECT_DEFINITION_TAG))
+				{
+					reach += damage_effect_definition_get(damage.definition_index)->cutoff_radius;
+				}
+				object_index = static_target_near(&damage.origin, reach);
+			}
+			if (distributed_object_index_valid(object_index) && static_target(object_index) &&
+				distributed_damage_indices_valid(object_index, event->node_index, event->region_index,
 					event->material_index))
 			{
-				damage_replay_static(event->object_index, &damage, event->node_index, event->region_index,
+				damage_replay_static(object_index, &damage, event->node_index, event->region_index,
 					event->material_index);
 			}
 			break;
 		}
+		}
+	}
+}
+
+/* the host: where a client's players' shots leave from (checked: its own
+players', no further than they reach) */
+void network_damage_handle_fire_origins(
+	long machine_index,
+	void const *entries,
+	short count)
+{
+	short index;
+
+	for (index = 0; index < count; index++)
+	{
+		struct distributed_fire_origin origin;
+		real_vector3d offset;
+
+		csmemcpy(&origin, (byte const *)entries + index * sizeof(origin), sizeof(origin));
+		if (origin.player_index >= MAXIMUM_TRACKED_PLAYERS || !distributed_player(origin.player_index) ||
+			!distributed_machine_has_player(machine_index, origin.player_index))
+		{
+			continue;
+		}
+		distributed_vector_unpack(&origin.offset, FIRE_ORIGIN_SCALE, &offset);
+		if (!distributed_fire_origin_within_reach(&offset))
+			continue;
+		damage_fire_origins[origin.player_index].offset = offset;
+		damage_fire_origins[origin.player_index].time = game_time_get();
+	}
+}
+
+void network_damage_set_fire_origin_source(
+	network_damage_fire_origin_source source)
+{
+	damage_fire_origin_source = source;
+}
+
+/* a client: where its players' shots leave from, when not from their
+cameras, to the host every tick (unreliably: a lost one is followed by the
+next) */
+static void distributed_send_fire_origins(
+	void)
+{
+	struct distributed_fire_origin_message message;
+	short local_player_index;
+	short count = 0;
+
+	if (!damage_fire_origin_source)
+		return;
+	for (local_player_index = 0; local_player_index < MAXIMUM_LOCAL_PLAYERS; local_player_index++)
+	{
+		long player_index = local_player_get_player_index(local_player_index);
+		real_vector3d offset;
+
+		if (player_index == NONE || !damage_fire_origin_source(local_player_index, &offset) ||
+			!distributed_fire_origin_within_reach(&offset))
+		{
+			damage_fire_origins_sent[local_player_index].time = NONE;
+			continue;
+		}
+		csmemset(&message.origins[count], 0, sizeof(message.origins[count]));
+		message.origins[count].player_index = distributed_player_to_byte(player_index);
+		distributed_vector_pack(&offset, FIRE_ORIGIN_SCALE, &message.origins[count].offset);
+		/* (when it changes, else every few ticks) */
+		if (damage_fire_origins_sent[local_player_index].time != NONE &&
+			game_time_get() >= damage_fire_origins_sent[local_player_index].time &&
+			game_time_get() - damage_fire_origins_sent[local_player_index].time < FIRE_ORIGIN_RESEND_TICKS &&
+			!csmemcmp(&damage_fire_origins_sent[local_player_index].offset, &message.origins[count].offset,
+				sizeof(struct distributed_vector)))
+		{
+			continue;
+		}
+		damage_fire_origins_sent[local_player_index].time = game_time_get();
+		damage_fire_origins_sent[local_player_index].offset = message.origins[count].offset;
+		count++;
+	}
+	if (count)
+	{
+		distributed_send(&message, _distributed_message_fire_origins, count,
+			(word)(sizeof(message.header) + count * sizeof(struct distributed_fire_origin)), _distributed_to_host);
 	}
 }
 
@@ -2274,6 +3028,8 @@ void network_damage_client_tick(
 	short limit = MIN(MAXIMUM_ENTRIES_PER_MESSAGE, RELIABLE_ENTRIES(struct distributed_hit_report));
 	short index;
 	short count = 0;
+
+	distributed_send_fire_origins();
 
 	damage_sent_reports += damage_report_count;
 	for (index = 0; index < damage_report_count; index++)
@@ -2320,6 +3076,11 @@ void network_damage_note_grenade(
 	short index;
 	short slot = 0;
 
+	if (mcc_grenades_active() && grenade_type >= 2)
+	{
+		mcc_network_note_extra_grenade(unit_index, grenade_type);
+		return;
+	}
 	if (game_connection() != _game_connection_network_server || unit->unit.player_index == NONE ||
 		grenade_type < 0 || grenade_type >= NUMBER_OF_UNIT_GRENADE_TYPES)
 	{
@@ -2352,6 +3113,11 @@ void network_damage_new_game(
 	damage_report_count = 0;
 	damage_dealing_report = FALSE;
 	damage_replaying_kill = FALSE;
+	vehicle_effect_damage = NULL;
+	host_marks_vehicle_pushes = FALSE;
+	next_predicted_push = 0;
+	for (player_index = 0; player_index < MAXIMUM_PREDICTED_PUSHES; player_index++)
+		damage_predicted_pushes[player_index].vehicle_index = NONE;
 	csmemset(damage_players, 0, sizeof(damage_players));
 	for (player_index = 0; player_index < TARGET_HISTORY_TICKS; player_index++)
 		damage_history[player_index].time = NONE;
@@ -2364,13 +3130,18 @@ void network_damage_new_game(
 		damage_players[player_index].unarmed_melee_damage_index = NONE;
 		for (index = 0; index < MAXIMUM_GRENADE_THROWS; index++)
 			damage_players[player_index].throw_times[index] = NONE;
+		for (index = 0; index < MAXIMUM_STUCK_PROJECTILES; index++)
+			damage_players[player_index].stuck[index].time = NONE;
 		damage_players[player_index].driven_time = -RECENT_WEAPON_TICKS - 1;
 		damage_players[player_index].hit_seconds = HIT_REPORT_BURST_SECONDS;
 		damage_explosions[player_index].time = NONE;
 		damage_explosions[player_index].count = 0;
 		for (index = 0; index < PLAYER_TRAIL_POINTS; index++)
 			damage_trails[player_index][index].time = NONE;
+		damage_fire_origins[player_index].time = NONE;
 	}
+	for (player_index = 0; player_index < MAXIMUM_LOCAL_PLAYERS; player_index++)
+		damage_fire_origins_sent[player_index].time = NONE;
 	for (player_index = 0; player_index < DAMAGE_RATE_CACHE_SIZE; player_index++)
 		damage_rate_cache[player_index].source_index = NONE;
 }

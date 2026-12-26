@@ -93,6 +93,8 @@ enum
 	_object_has_collision_model_bit,
 	_object_force_baseline_update_bit,
 	_object_has_been_updated_from_network_bit,
+	/* port: object is in Forge Phased mode; skipped by standard collision tests */
+	_object_forge_phased_bit,
 	NUMBER_OF_OBJECT_DATA_FLAGS,
 };
 
@@ -370,6 +372,9 @@ long cluster_get_first_noncollideable_object(long *reference_index, short cluste
 long cluster_get_next_noncollideable_object(long *reference_index);
 long cluster_get_first_collideable_object(long *reference_index, short cluster_index);
 long cluster_get_next_collideable_object(long *reference_index);
+/* port: the changes to the cluster's list of collideable objects so far
+(object_bounds_cache.c) */
+unsigned long cluster_port_collideable_object_changes(short cluster_index);
 short object_get_next_cluster(struct object_cluster_iterator *iterator, long object_index);
 void *object_try_and_get_and_verify_type(long object_index, unsigned long valid_type_flags);
 void *object_get_and_verify_type(long object_index, unsigned long valid_type_flags);
@@ -385,6 +390,7 @@ void objects_information_get(struct objects_information *information);
 void object_pvs_set_object(long object_index);
 void object_pvs_set_camera_point(short camera_point_index);
 void object_pvs_clear(void);
+void objects_clear_activating_cluster(void); /* port: scenario_switch_structure_bsp */
 short objects_get_activating_cluster_index(void);
 /* port: makes a cluster active as object_pvs_activate would (NONE: back to
 the players' own), for a network co-op client following the host's
@@ -425,11 +431,21 @@ boolean object_has_node(long object_index, short node_index);
 void object_set_automatic_deactivation(long object_index, boolean automatic_deactivation);
 void object_set_visibility(long object_index, boolean visible_flag);
 void object_get_velocities(long object_index, real_vector3d *translational_velocity, real_vector3d *angular_velocity);
+/* port: for the sounds' Doppler effect (game_sound.c, sound_manager.c) */
+void object_get_point_velocity(long object_index, real_point3d const *point, real_vector3d *velocity);
 struct location *object_get_location(long object_index, struct location *location);
 void object_start_interpolation(long object_index, short frame_count);
 void object_offset_interpolation(long object_index, real_vector3d *offset);
 void object_permute_region(long object_index, char *permutation_name, short desired_region_index, boolean active_flag);
 boolean object_get_function_value(long object_index, short function_index, real *value_reference);
+/* port: the picture is drawn between ticks. While this is set, a function
+read for drawing is the tick's value moved forward by the fraction of the
+tick that has passed. */
+void object_functions_set_for_render(boolean for_render);
+void object_function_values_for_render(long object_index, real values[NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS]);
+/* port: forgets the inputs kept for the objects' pictures (objects.c's
+object_function_inputs), when a load puts the objects back or a map starts */
+void object_function_inputs_forget(void);
 short objects_in_clusters_by_indices(unsigned long class_flags, short cluster_count, short const *cluster_indices, short maximum_object_count, long *object_indices);
 long object_index_from_name_index(short name_index);
 /* port: this object takes a scenario name nobody holds, the way a placed
@@ -463,13 +479,17 @@ long object_new(struct object_placement_data *data);
 void object_attach_to_node(long parent_object_index, long child_object_index, short parent_node_index);
 boolean object_force_inside_bsp(long object_index, real_point3d const *known_good_point);
 void object_compute_node_matrices_recursive(long object_index);
-long object_new_from_scenario(struct scenario_object_datum *scenario_object, struct tag_block *palette);
+/* port: scenery_index identifies an automatic placement across BSP switches. */
+long object_new_from_scenario(struct scenario_object_datum *scenario_object, struct tag_block *palette, short scenery_index);
 void object_attach_to_marker(long parent_object_index, char const *parent_marker_name, long child_object_index, char const *child_marker_name);
 long object_new_by_name(short name_index);
 void objects_scripting_attach(long parent_object_index, char const *parent_marker_name, long child_object_index, char const *child_marker_name);
 void object_delete_immediately(long object_index);
 void objects_garbage_collection(void);
 void objects_update(void);
+/* port: an object's update count (vehicle_riding.c) */
+void object_count_update(long object_index);
+long object_update_count(long object_index);
 void objects_memory_compact(void);
 
 

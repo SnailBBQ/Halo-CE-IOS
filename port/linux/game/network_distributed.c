@@ -54,8 +54,10 @@ machine (their datum identifiers need not be).
 */
 
 #include "cseries.h"
+#include "mcc_cache.h"
 #include "cseries/errors.h"
 #include "cache/cache_files.h"
+#include "cutscene/cinematics.h"
 #include "devices/devices.h"
 #include "models/model_animation_definitions.h"
 #include "game/game.h"
@@ -74,13 +76,27 @@ machine (their datum identifiers need not be).
 #include "units/units.h"
 #include "units/biped_definitions.h"
 #include "units/bipeds.h"
+#include "vehicle_riding.h"
 #include "network_coop.h"
 #include "network_distributed.h"
+#include "network_link.h"
 #include "network_voice.h"
-#include "network_aim_assist.h"
+#include "mcc_network.h"
+#include "mcc_script_effects.h"
+#include "mcc_object_names_network.h"
+#include "mcc_game_speed.h"
+#include "network_chat.h"
+#include "network_host_policy.h"
 #include "map_share.h"
+#include "mcc_share.h"
+#include "mcc_admission.h"
+#include "mcc_load_network.h"
+#include "network_afk.h"
+#include "network_map_vote.h"
+#include "network_lobby.h"
 #include "latency_meter.h"
 #include "profile_sections.h"
+#include "server_director.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -111,17 +127,23 @@ void p2p_hardware_id_sanitize(char *destination, int size, const char *source);
 void p2p_discord_sanitize(char *destination, int size, const char *source, int name);
 void p2p_discord_identity(char *id, int id_size, char *name, int name_size);
 unsigned long p2p_peer_endpoint_address(unsigned long virtual_address);
+int p2p_peer_endpoint_text(unsigned long virtual_address, char *text, int size);
+int p2p_address_text_normal(const char *text, int length, char *normal, int size);
 /* network_connection.c's */
 boolean network_connection_last_read_was_unreliable(void);
 unsigned long system_milliseconds(void);
 void platform_log(char const *format, ...);
+/* main.c's and port_mods.c's: this build, and the mods it plays */
+void main_build_identity(long *number, char *flavor, size_t flavor_size, char *repository, size_t repository_size,
+	char *version, size_t version_size);
+int port_mods_list(char *text, unsigned long size);
 void console_warning(const char *format, ...);
 
 /* the host: a client's game run faster than its clock (a speed hack, which
 speeds up the machine's own clock: nothing on it can tell), found by its
 ticks, which its messages are stamped with, going by faster than the
 host's own clock's time, and ahead of the host's (a client's clock never
-is: it starts at the host's, and only ever jumps forward to it, when it is
+is: it starts at the host's, and recovers toward reliable host time only when
 behind; a host that stalled has every client ahead, their ticks going by as
 fast as time). Measured over each window this long (milliseconds)... */
 #define CLIENT_CLOCK_WINDOW_MILLISECONDS 2000
@@ -240,6 +262,10 @@ enum
 	/* (alive) the host has the unit where the client's own prediction had
 	it at the tick in predicted_time */
 	_distributed_unit_predicted_bit,
+	/* (dead) killed by a biped that is no player's, an actor: in the place of
+	a living player's shields. An older build ignores it, and says that they
+	died. */
+	_distributed_unit_killed_by_biped_bit = 4,
 };
 
 /* struct distributed_unit_state unit flags */
@@ -248,6 +274,7 @@ enum
 	/* (alive) camouflaged, and doubly so */
 	_distributed_unit_camouflaged_bit = 0,
 	_distributed_unit_super_camouflaged_bit,
+	_distributed_unit_suspended_bit,
 };
 
 /* a unit state's parts on the wire: which of those that are not always
@@ -266,6 +293,25 @@ enum
 	_distributed_unit_part_camouflage_bit,
 	/* (dead) who killed it, when anyone */
 	_distributed_unit_part_killer_bit,
+	/* (alive) host-controlled facing, aim and look while input is inhibited */
+	_distributed_unit_part_scripted_pose_bit,
+	/* (alive, placed) where on a vehicle's deck it is, in that vehicle's
+	window (vehicle_riding.h's struct vehicle_riding_deck) */
+	_distributed_unit_part_deck_bit,
+	NUMBER_OF_DISTRIBUTED_UNIT_PARTS
+};
+
+/* the parts are the bits of one byte on the wire: a ninth would be lost without a word */
+typedef char distributed_unit_parts_assert[NUMBER_OF_DISTRIBUTED_UNIT_PARTS <= 8 ? 1 : -1];
+
+enum
+{
+	_distributed_pose_facing,
+	_distributed_pose_aiming,
+	_distributed_pose_looking,
+	_distributed_pose_current_aiming,
+	_distributed_pose_current_looking,
+	NUMBER_OF_DISTRIBUTED_POSE_VECTORS
 };
 
 /* world units: how far apart the host's run of a client's player and the
@@ -354,6 +400,12 @@ struct distributed_unit_state
 	word recent_shield_damage;
 	/* the player's powerups: how long each has left */
 	short powerup_durations[NUMBER_OF_PLAYER_POWERUPS];
+	boolean scripted_pose;
+	struct distributed_vector pose[NUMBER_OF_DISTRIBUTED_POSE_VECTORS];
+	/* (alive, placed) its player in a vehicle's window: the deck part, when
+	deck_present (never on the wire: distributed_deck_put) */
+	boolean deck_present;
+	struct vehicle_riding_deck deck;
 };
 
 /* a client's player's input at one of its ticks, with the buttons of the
@@ -411,8 +463,10 @@ enum
 	most it has, and a relayed action's (past the update each message has
 	first) */
 	DISTRIBUTED_UNIT_STATE_MINIMUM_SIZE = 3,
-	DISTRIBUTED_UNIT_STATE_MAXIMUM_SIZE = 3 + 4 + (4 + 2) + (12 + 3 * 6) + 2 + 2 * 2 + 4 * 2 +
-		2 * NUMBER_OF_PLAYER_POWERUPS + 2 + 1,
+	/* (its vehicle, node, place, velocity, ticks, flags and peak) */
+	DISTRIBUTED_DECK_SIZE = 4 + 2 + 12 + 6 + 1 + 1 + 2,
+	DISTRIBUTED_UNIT_STATE_MAXIMUM_SIZE = 3 + 4 + (4 + 2) + (12 + 3 * 6) + DISTRIBUTED_DECK_SIZE + 2 + 2 * 2 + 4 * 2 +
+		2 * NUMBER_OF_PLAYER_POWERUPS + 2 + 1 + NUMBER_OF_DISTRIBUTED_POSE_VECTORS * 6,
 	DISTRIBUTED_RELAYED_ACTION_MINIMUM_SIZE = 14,
 	DISTRIBUTED_RELAYED_ACTION_MAXIMUM_SIZE = 14 + 2 * (DISTRIBUTED_INPUT_HISTORY - 1),
 };
@@ -527,6 +581,7 @@ static struct distributed_death
 	short killing_player_index;
 	boolean friendly_fire;
 	boolean killed_by_vehicle;
+	boolean killed_by_biped;
 	/* a client: when the host's states first said the player's living unit
 	here was dead (NONE: not), to wait for the killing blow
 	(DEATH_BLOW_WAIT_TICKS) */
@@ -556,7 +611,7 @@ static struct
 taken, a newer once a second: the next may be no further from it than the
 player moves in the client's ticks since), at which of the client's ticks
 and its own; and when it last took one, and where that left its unit */
-static struct
+static struct distributed_accepted_state
 {
 	boolean valid;
 	long unit_index;
@@ -565,7 +620,26 @@ static struct
 	real_point3d position;
 	long taken_host_time;
 	real_point3d taken_host_position;
+	long vehicle_index;
+	real_point3d place;
+	real_point3d taken_host_place;
+	boolean transition_sampled;
+	boolean transition_client_spent;
+	long transition_unit_index;
+	long transition_until;
+	short transition_host_ticks;
+	short transition_client_ticks;
+	long transition_host_vehicle;
+	long transition_client_vehicle;
+	long transition_leash_time;
+	long transition_board_vehicle;
+	long transition_board_until;
+	long taken_air_unit_index;
+	long taken_air_vehicle;
 } distributed_accepted[MAXIMUM_TRACKED_PLAYERS];
+/* fixed before either pass, since taking a word clears its valid bit;
+cleared as each player's rider pass begins */
+static boolean distributed_rider_pass[MAXIMUM_TRACKED_PLAYERS];
 /* ... what its own ticks did to its copy of each client's player's unit on
 foot, beyond the client's word it took (an explosion's throw, a jump): how
 fast they sent it, and how fast up, the most of this span of
@@ -584,8 +658,13 @@ static struct distributed_host_speed
 	real flight_rise;
 	long unit_index;
 	real_vector3d velocity;
+	real_vector3d frame_velocity;
+	boolean window;
+	long vehicle_index;
 	boolean grounded;
 	real ground_height;
+	real ground_frame_k;
+	real ground_place_height;
 	real top_height;
 	/* the last tick it had the unit on the ground (or where it started) */
 	long ground_time;
@@ -599,7 +678,14 @@ static struct distributed_own_position
 	real_point3d position;
 	/* local history only: NONE after jumping or walking off the platform */
 	long elevator_index;
+	boolean deck_present;
+	struct vehicle_riding_deck deck;
+	long window;
+	long air_episode;
+	boolean air_baseline_valid;
 } distributed_own_positions[MAXIMUM_LOCAL_PLAYERS][OWN_POSITION_TICKS];
+static long distributed_own_windows[MAXIMUM_LOCAL_PLAYERS];
+static long distributed_own_air_episodes[MAXIMUM_LOCAL_PLAYERS];
 static real distributed_own_round_trip;
 /* the host: the players each machine had when it last told the host that it
 had loaded (a machine new at its index has none of the old one's state) */
@@ -664,6 +750,12 @@ its clock for fast); a message over the sender's stream, which only it can
 send, is taken whatever its tick, and moves it
 (distributed_message_time_bounded) */
 static long distributed_sender_times[MAXIMUM_SENDERS];
+/* Outside saved game state. A restored handle may name a new life; packets
+from the world before the restore must not act on it. Zero means that a
+client is still waiting for the host's ordered boundary. */
+static unsigned long distributed_checkpoint_epoch;
+static unsigned long distributed_host_epoch;
+static boolean distributed_checkpoint_synchronized;
 /* the host: each client machine's clock, measured (CLIENT_CLOCK_WINDOW_MILLISECONDS):
 its latest tick, and its tick and the host's time as the window began
 (NONE: none begun); how many windows in a row it went fast, and whether
@@ -676,6 +768,11 @@ kept only of what is allowed (p2p_discord_sanitize) */
 static struct distributed_client_identity distributed_client_identities[HALO_PORT_MAXIMUM_NETWORK_MACHINES];
 /* a client: its Discord user as last sent this game, and whether it was */
 static struct distributed_client_identity distributed_sent_identity;
+/* the host: each client's build, as it told it, and whether it did; a
+client: whether it sent its own this game */
+static struct distributed_client_build distributed_client_builds[HALO_PORT_MAXIMUM_NETWORK_MACHINES];
+static boolean distributed_client_build_known[HALO_PORT_MAXIMUM_NETWORK_MACHINES];
+static boolean distributed_build_sent;
 static boolean distributed_identity_sent;
 static struct distributed_client_clock
 {
@@ -996,6 +1093,7 @@ static void distributed_batch_flush(
 	header->type = _distributed_message_batch;
 	header->count = 0;
 	header->game_time = game_time_get();
+	header->checkpoint_epoch = distributed_checkpoint_epoch;
 	header->header = 0;
 	build_message_header(&header->header, batch->size, 2, 0);
 	if (sender == HOST_SENDER)
@@ -1105,7 +1203,7 @@ static void distributed_batches_flush(
 		distributed_batch_flush((short)((first + step) % MAXIMUM_SENDERS));
 }
 
-static void distributed_fill_header(
+static boolean distributed_fill_header(
 	void *message,
 	byte type,
 	short count,
@@ -1113,12 +1211,19 @@ static void distributed_fill_header(
 {
 	struct distributed_message_header *header = (struct distributed_message_header *)message;
 
+	/* Until the ordered snapshot finishes, surviving local replicas are
+	still being replaced. They cannot supply new-world input or hit reports. */
+	if (game_in_progress() && game_connection() == _game_connection_network_client &&
+		!distributed_checkpoint_synchronized && type != _distributed_message_client_ready)
+		return FALSE;
 	header->type = type;
 	header->count = (byte)count;
 	header->game_time = game_time_get();
+	header->checkpoint_epoch = distributed_checkpoint_epoch;
 	header->header = 0;
 	build_message_header(&header->header, size, 2, 0);
 	distributed_statistics.sent++;
+	return TRUE;
 }
 
 /* the size of each of a message's entries, when they are alike, else 0 */
@@ -1140,7 +1245,8 @@ void distributed_send(
 	word size,
 	short destination)
 {
-	distributed_fill_header(message, type, count, size);
+	if (!distributed_fill_header(message, type, count, size))
+		return;
 	switch (destination)
 	{
 	case _distributed_to_clients:
@@ -1170,7 +1276,8 @@ void distributed_send_to_machine(
 {
 	if (machine_index < 0 || machine_index >= HALO_PORT_MAXIMUM_NETWORK_MACHINES)
 		return;
-	distributed_fill_header(message, type, count, size);
+	if (!distributed_fill_header(message, type, count, size))
+		return;
 	distributed_batch_add((short)machine_index, message, size, distributed_entry_size(count, size));
 }
 
@@ -1181,8 +1288,24 @@ void distributed_send_to_machine_reliably(
 	short count,
 	word size)
 {
-	distributed_fill_header(message, type, count, size);
+	if (!distributed_fill_header(message, type, count, size))
+		return;
 	network_distributed_server_send_to_machine_reliably(machine_index, message, size);
+}
+
+void distributed_checkpoint_to_machine(long machine_index)
+{
+	struct distributed_message_header message;
+
+	if (game_connection() != _game_connection_network_server ||
+		machine_index < 0 || machine_index >= HALO_PORT_MAXIMUM_NETWORK_MACHINES)
+		return;
+	distributed_send_to_machine_reliably(machine_index, &message, _distributed_message_checkpoint, 0, sizeof(message));
+}
+
+boolean distributed_checkpoint_ready(void)
+{
+	return distributed_checkpoint_synchronized;
 }
 
 /* a packer's messages of the type, to the machine (or the host), each
@@ -1212,8 +1335,8 @@ static void distributed_packer_flush(
 
 	if (!packer->count)
 		return;
-	distributed_fill_header(&packer->message, packer->type, packer->count, size);
-	distributed_batch_add(packer->sender, &packer->message, size, 0);
+	if (distributed_fill_header(&packer->message, packer->type, packer->count, size))
+		distributed_batch_add(packer->sender, &packer->message, size, 0);
 	packer->count = 0;
 	packer->size = packer->prefix_size;
 }
@@ -1399,6 +1522,8 @@ static boolean distributed_machine_loaded(
 	csmemset(&distributed_client_clocks[machine_index], 0, sizeof(distributed_client_clocks[machine_index]));
 	distributed_client_clocks[machine_index].window_tick = NONE;
 	csmemset(&distributed_client_identities[machine_index], 0, sizeof(distributed_client_identities[machine_index]));
+	csmemset(&distributed_client_builds[machine_index], 0, sizeof(distributed_client_builds[machine_index]));
+	distributed_client_build_known[machine_index] = FALSE;
 	for (player_index = 0; player_index < MAXIMUM_TRACKED_PLAYERS; player_index++)
 		distributed_seen[machine_index][player_index] = FALSE;
 	return TRUE;
@@ -1639,6 +1764,15 @@ static void distributed_refresh_pings(
 	}
 }
 
+/* before joining, the client has no simulation player indices */
+long distributed_machine_measured_ping(long machine_index)
+{
+	if (machine_index < 0 || machine_index >= HALO_PORT_MAXIMUM_NETWORK_MACHINES ||
+		!distributed_round_trips[machine_index].milliseconds_valid)
+		return NONE;
+	return (long)(distributed_round_trips[machine_index].milliseconds + 0.5f);
+}
+
 long distributed_player_measured_ping(
 	short player_index)
 {
@@ -1672,6 +1806,121 @@ boolean distributed_connection_problem(
 
 /* ---------- units */
 
+/* Relayed input does not describe a scripted pose. A late join can process
+input before the presentation disables it, and then retain that local aim
+indefinitely. Body orientation is not a substitute: the host's desired and
+current aim/look can differ from it and from each other. Ordinary input keeps
+its prediction path and sends none of these additional vectors. */
+static void distributed_scripted_pose_from_unit(struct unit_datum const *unit,
+	struct distributed_unit_state *state)
+{
+	if (game_connection() != _game_connection_network_server)
+		return;
+	SET_FLAG(state->unit_flags, _distributed_unit_suspended_bit,
+		TEST_FLAG(unit->unit.flags, _unit_suspended_bit));
+	state->scripted_pose = !player_input_enabled() || TEST_FLAG(unit->unit.flags, _unit_suspended_bit);
+	if (!state->scripted_pose)
+		return;
+	distributed_vector_pack(&unit->unit.desired_facing_vector, DISTRIBUTED_UNIT_SCALE, &state->pose[_distributed_pose_facing]);
+	distributed_vector_pack(&unit->unit.desired_aiming_vector, DISTRIBUTED_UNIT_SCALE, &state->pose[_distributed_pose_aiming]);
+	distributed_vector_pack(&unit->unit.desired_looking_vector, DISTRIBUTED_UNIT_SCALE, &state->pose[_distributed_pose_looking]);
+	distributed_vector_pack(&unit->unit.aiming_vector, DISTRIBUTED_UNIT_SCALE, &state->pose[_distributed_pose_current_aiming]);
+	distributed_vector_pack(&unit->unit.looking_vector, DISTRIBUTED_UNIT_SCALE, &state->pose[_distributed_pose_current_looking]);
+}
+
+static boolean distributed_scripted_pose_valid(struct distributed_unit_state const *state)
+{
+	short index;
+	for (index = 0; index < NUMBER_OF_DISTRIBUTED_POSE_VECTORS; index++)
+	{
+		real_vector3d vector;
+		real length_squared;
+		distributed_vector_unpack(&state->pose[index], DISTRIBUTED_UNIT_SCALE, &vector);
+		length_squared = vector.i * vector.i + vector.j * vector.j + vector.k * vector.k;
+		/* Unit normals quantized to signed 16-bit components; reject zero
+		and non-unit data before any of the decoded state is applied. */
+		if (length_squared < 0.99f || length_squared > 1.01f)
+			return FALSE;
+	}
+	return TRUE;
+}
+
+static void distributed_scripted_pose_apply(struct unit_datum *unit,
+	struct distributed_unit_state const *state)
+{
+	SET_FLAG(unit->unit.flags, _unit_suspended_bit,
+		TEST_FLAG(state->unit_flags, _distributed_unit_suspended_bit));
+	if (!state->scripted_pose)
+		return;
+	distributed_unit_vector_unpack(&state->pose[_distributed_pose_facing], &unit->unit.desired_facing_vector);
+	distributed_unit_vector_unpack(&state->pose[_distributed_pose_aiming], &unit->unit.desired_aiming_vector);
+	distributed_unit_vector_unpack(&state->pose[_distributed_pose_looking], &unit->unit.desired_looking_vector);
+	distributed_unit_vector_unpack(&state->pose[_distributed_pose_current_aiming], &unit->unit.aiming_vector);
+	distributed_unit_vector_unpack(&state->pose[_distributed_pose_current_looking], &unit->unit.looking_vector);
+}
+
+/* a deck part's bytes (DISTRIBUTED_DECK_SIZE): its vehicle, node and
+place, its velocity, ticks and flags, and its peak, the velocity and the
+peak at the velocity's scale */
+static byte *distributed_deck_put(
+	byte *cursor,
+	struct vehicle_riding_deck const *deck)
+{
+	struct distributed_vector velocity;
+	struct distributed_vector peak;
+	real_vector3d peak_vector;
+
+	distributed_vector_pack(&deck->velocity, DISTRIBUTED_VELOCITY_SCALE, &velocity);
+	peak_vector.i = deck->peak;
+	peak_vector.j = 0.0f;
+	peak_vector.k = 0.0f;
+	distributed_vector_pack(&peak_vector, DISTRIBUTED_VELOCITY_SCALE, &peak);
+	cursor = distributed_put(cursor, &deck->vehicle_index, sizeof(deck->vehicle_index));
+	cursor = distributed_put(cursor, &deck->node_index, sizeof(deck->node_index));
+	cursor = distributed_put(cursor, &deck->place, sizeof(deck->place));
+	cursor = distributed_put(cursor, &velocity, sizeof(velocity));
+	cursor = distributed_put(cursor, &deck->ticks, sizeof(deck->ticks));
+	cursor = distributed_put(cursor, &deck->flags, sizeof(deck->flags));
+	return distributed_put(cursor, &peak.i, sizeof(peak.i));
+}
+
+/* a deck part from the wire: FALSE when it is cut short; present only
+whole, its vehicle one this machine has by the salted lookup and every
+value one it can be (vehicle_riding_deck_valid), else absent and the
+deck left as it was */
+static boolean distributed_deck_take(
+	byte const **cursor,
+	byte const *end,
+	boolean *present,
+	struct vehicle_riding_deck *deck)
+{
+	struct vehicle_riding_deck taken;
+	struct distributed_vector velocity;
+	struct distributed_vector peak;
+	real_vector3d peak_vector;
+
+	csmemset(&taken, 0, sizeof(taken));
+	csmemset(&peak, 0, sizeof(peak));
+	if (!distributed_take(cursor, end, &taken.vehicle_index, sizeof(taken.vehicle_index)) ||
+		!distributed_take(cursor, end, &taken.node_index, sizeof(taken.node_index)) ||
+		!distributed_take(cursor, end, &taken.place, sizeof(taken.place)) ||
+		!distributed_take(cursor, end, &velocity, sizeof(velocity)) ||
+		!distributed_take(cursor, end, &taken.ticks, sizeof(taken.ticks)) ||
+		!distributed_take(cursor, end, &taken.flags, sizeof(taken.flags)) ||
+		!distributed_take(cursor, end, &peak.i, sizeof(peak.i)))
+	{
+		return FALSE;
+	}
+	distributed_vector_unpack(&velocity, DISTRIBUTED_VELOCITY_SCALE, &taken.velocity);
+	distributed_vector_unpack(&peak, DISTRIBUTED_VELOCITY_SCALE, &peak_vector);
+	taken.peak = peak_vector.i;
+	*present = vehicle_riding_deck_vehicle_named(taken.vehicle_index) &&
+		vehicle_riding_deck_valid(&taken, biped_riding_vehicle_node_count(taken.vehicle_index));
+	if (*present)
+		*deck = taken;
+	return TRUE;
+}
+
 static void distributed_state_from_player(
 	short player_index,
 	struct distributed_unit_state *state)
@@ -1702,6 +1951,9 @@ static void distributed_state_from_player(
 		distributed_vector_pack(&unit->object.translational_velocity, DISTRIBUTED_VELOCITY_SCALE, &state->velocity);
 		distributed_vector_pack(&unit->object.forward, DISTRIBUTED_UNIT_SCALE, &state->forward);
 		distributed_vector_pack(&unit->object.up, DISTRIBUTED_UNIT_SCALE, &state->up);
+		/* (in a vehicle's window: where on its deck, as it is now) */
+		state->deck_present = TEST_FLAG(state->flags, _distributed_unit_placed_bit) &&
+			biped_riding_deck(unit_index, &state->deck);
 		damage_get_network_state(unit_index, &damage);
 		SET_FLAG(state->flags, _distributed_unit_shield_depleted_bit, damage.shield_depleted);
 		SET_FLAG(state->flags, _distributed_unit_shield_charging_bit, damage.shield_charging);
@@ -1719,6 +1971,7 @@ static void distributed_state_from_player(
 			TEST_FLAG(unit->unit.flags, _unit_super_camouflaged_bit));
 		camouflage = camouflage > 1.0f ? 1.0f : camouflage < 0.0f ? 0.0f : camouflage;
 		state->active_camouflage = (byte)(long)floor(camouflage * 255.0f + 0.5f);
+		distributed_scripted_pose_from_unit(unit, state);
 		/* (the host) a client's player where the client had them: at which of
 		its ticks (with the ticks run since) */
 		if (game_connection() == _game_connection_network_server && player_index < MAXIMUM_TRACKED_PLAYERS &&
@@ -1739,16 +1992,17 @@ static void distributed_state_from_player(
 			state->killing_player_index = (byte)death->killing_player_index;
 		SET_FLAG(state->flags, _distributed_unit_friendly_fire_bit, death->friendly_fire);
 		SET_FLAG(state->flags, _distributed_unit_killed_by_vehicle_bit, death->killed_by_vehicle);
+		SET_FLAG(state->flags, _distributed_unit_killed_by_biped_bit, death->killed_by_biped);
 	}
 }
 
 /* the state's bytes on the wire (at most DISTRIBUTED_UNIT_STATE_MAXIMUM_SIZE):
 its player, flags and parts, then (alive) its unit, the vehicle and seat it
-rides, (placed) where it is, how fast it moves and which way it faces,
-(predicted) the client's tick, its shields and health, the damage they
-show, its powerups and camouflage, or (dead) who killed it; what is its
-default is left out (distributed_unit_state_read). The predicted tick is
-its own client's alone (own). */
+rides, (placed) where it is, how fast it moves and which way it faces, and
+where on a vehicle's deck, (predicted) the client's tick, its shields and
+health, the damage they show, its powerups and camouflage, or (dead) who
+killed it; what is its default is left out (distributed_unit_state_read). The
+predicted tick is its own client's alone (own). */
 static word distributed_unit_state_write(
 	struct distributed_unit_state const *state,
 	boolean own,
@@ -1778,6 +2032,12 @@ static word distributed_unit_state_write(
 			{
 				SET_FLAG(parts, _distributed_unit_part_up_bit, TRUE);
 				cursor = distributed_put(cursor, &state->up, sizeof(state->up));
+			}
+			/* (whole or not at all: never a value not finite) */
+			if (state->deck_present && vehicle_riding_deck_values_valid(&state->deck))
+			{
+				SET_FLAG(parts, _distributed_unit_part_deck_bit, TRUE);
+				cursor = distributed_deck_put(cursor, &state->deck);
 			}
 		}
 		if (TEST_FLAG(flags, _distributed_unit_predicted_bit))
@@ -1813,6 +2073,11 @@ static word distributed_unit_state_write(
 			cursor = distributed_put(cursor, &state->unit_flags, sizeof(state->unit_flags));
 			cursor = distributed_put(cursor, &state->active_camouflage, sizeof(state->active_camouflage));
 		}
+		if (state->scripted_pose)
+		{
+			SET_FLAG(parts, _distributed_unit_part_scripted_pose_bit, TRUE);
+			cursor = distributed_put(cursor, state->pose, sizeof(state->pose));
+		}
 	}
 	else if (state->killing_player_index != NO_PLAYER)
 	{
@@ -1847,6 +2112,16 @@ static word distributed_unit_state_read(
 	{
 		return 0;
 	}
+	if (TEST_FLAG(parts, _distributed_unit_part_scripted_pose_bit) &&
+		!TEST_FLAG(state->flags, _distributed_unit_alive_bit))
+		return 0;
+	/* (a deck part where no place is: the bytes after it cannot be read, so
+	neither can the state) */
+	if (TEST_FLAG(parts, _distributed_unit_part_deck_bit) &&
+		!(TEST_FLAG(state->flags, _distributed_unit_alive_bit) && TEST_FLAG(state->flags, _distributed_unit_placed_bit)))
+	{
+		return 0;
+	}
 	if (TEST_FLAG(state->flags, _distributed_unit_alive_bit))
 	{
 		if (!distributed_take(&cursor, end, &state->unit_index, sizeof(state->unit_index)))
@@ -1863,6 +2138,11 @@ static word distributed_unit_state_read(
 				!distributed_take(&cursor, end, &state->forward, sizeof(state->forward)) ||
 				(TEST_FLAG(parts, _distributed_unit_part_up_bit) &&
 					!distributed_take(&cursor, end, &state->up, sizeof(state->up)))))
+		{
+			return 0;
+		}
+		if (TEST_FLAG(parts, _distributed_unit_part_deck_bit) &&
+			!distributed_deck_take(&cursor, end, &state->deck_present, &state->deck))
 		{
 			return 0;
 		}
@@ -1895,6 +2175,15 @@ static word distributed_unit_state_read(
 		{
 			return 0;
 		}
+		if (TEST_FLAG(parts, _distributed_unit_part_scripted_pose_bit))
+		{
+			if (!distributed_take(&cursor, end, state->pose, sizeof(state->pose)))
+				return 0;
+			/* a pose that is not unit vectors (a unit's desired vectors are
+			not normalized, and may be zero) is left out: the unit's other
+			state, and the message's other units, are still taken */
+			state->scripted_pose = distributed_scripted_pose_valid(state);
+		}
 	}
 	else if (TEST_FLAG(parts, _distributed_unit_part_killer_bit) &&
 		!distributed_take(&cursor, end, &state->killing_player_index, sizeof(state->killing_player_index)))
@@ -1907,50 +2196,75 @@ static word distributed_unit_state_read(
 /* moves the unit toward the state (at position) if it is further than
 tolerance from it: within blend_distance part of the way, further all of it,
 no faster than maximum_speed across and up and maximum_fall_speed down (0
-for any); FALSE for a state that cannot be */
-static boolean distributed_apply_state(
+for any); a negative tolerance always reconciles; FALSE for a state that cannot be */
+static boolean distributed_apply_state_with_blend(
 	long unit_index,
 	struct distributed_unit_state const *state,
 	real_point3d const *position,
+	real_vector3d const *velocity,
 	real tolerance,
 	real blend_distance,
 	real maximum_speed,
-	real maximum_fall_speed)
+	real maximum_fall_speed,
+	boolean already_blended)
 {
 	struct object_datum *object = object_get(unit_index);
 	real_vector3d error;
-	real_vector3d velocity;
+	real_vector3d taken_velocity;
 	real_vector3d forward;
 	real_vector3d up;
 
-	distributed_vector_unpack(&state->velocity, DISTRIBUTED_VELOCITY_SCALE, &velocity);
+	if (velocity)
+		taken_velocity = *velocity;
+	else
+		distributed_vector_unpack(&state->velocity, DISTRIBUTED_VELOCITY_SCALE, &taken_velocity);
 	distributed_vector_unpack(&state->forward, DISTRIBUTED_UNIT_SCALE, &forward);
 	distributed_vector_unpack(&state->up, DISTRIBUTED_UNIT_SCALE, &up);
 	if (!distributed_point_valid(position, UNIT_WORLD_BOUND) || !distributed_axes_make_valid(&forward, &up))
 		return FALSE;
 	if (maximum_speed > 0.0f)
 	{
-		real rise = velocity.k > 0.0f ? velocity.k : 0.0f;
-		real speed = (real)sqrt(velocity.i * velocity.i + velocity.j * velocity.j + rise * rise);
+		real rise = taken_velocity.k > 0.0f ? taken_velocity.k : 0.0f;
+		real speed = (real)sqrt(taken_velocity.i * taken_velocity.i + taken_velocity.j * taken_velocity.j + rise * rise);
 
 		if (speed > maximum_speed)
 		{
-			velocity.i *= maximum_speed / speed;
-			velocity.j *= maximum_speed / speed;
-			if (velocity.k > 0.0f)
-				velocity.k *= maximum_speed / speed;
+			taken_velocity.i *= maximum_speed / speed;
+			taken_velocity.j *= maximum_speed / speed;
+			if (taken_velocity.k > 0.0f)
+				taken_velocity.k *= maximum_speed / speed;
 		}
-		if (maximum_fall_speed > 0.0f && velocity.k < -maximum_fall_speed)
-			velocity.k = -maximum_fall_speed;
+		if (maximum_fall_speed > 0.0f && taken_velocity.k < -maximum_fall_speed)
+			taken_velocity.k = -maximum_fall_speed;
 	}
+	/* (a deck-frame take also commits velocity when the position is exact) */
+	if (velocity)
+		object->object.translational_velocity = *velocity;
 	error.i = position->x - object->object.position.x;
 	error.j = position->y - object->object.position.y;
 	error.k = position->z - object->object.position.z;
-	if (error.i * error.i + error.j * error.j + error.k * error.k <= tolerance * tolerance)
+	/* A scripted player can turn without moving. Input prediction cannot
+	recover that orientation, even when position already agrees. */
+	if (tolerance >= 0.0f && !state->scripted_pose && error.i * error.i + error.j * error.j + error.k * error.k <= tolerance * tolerance)
 		return TRUE;
-	if (network_objects_reconcile(unit_index, position, &forward, &up, &velocity, NULL, blend_distance))
+	if (network_objects_reconcile(unit_index, position, &forward, &up, &taken_velocity, NULL, blend_distance, _network_vehicle_write_state) &&
+		!already_blended)
 		distributed_statistics.corrections++;
 	return TRUE;
+}
+
+static boolean distributed_apply_state(
+	long unit_index,
+	struct distributed_unit_state const *state,
+	real_point3d const *position,
+	real_vector3d const *velocity,
+	real tolerance,
+	real blend_distance,
+	real maximum_speed,
+	real maximum_fall_speed)
+{
+	return distributed_apply_state_with_blend(unit_index, state, position, velocity, tolerance, blend_distance,
+		maximum_speed, maximum_fall_speed, FALSE);
 }
 
 /* the elevator a unit stands on this tick, or NONE. A remembered elevator
@@ -1973,6 +2287,92 @@ static long distributed_supported_elevator(
 	return elevator ? biped->biped.elevator_object_index : NONE;
 }
 
+/* whether a state's deck part is whole here: its vehicle one this machine has, its node one of that vehicle's */
+static boolean distributed_deck_whole(
+	struct distributed_unit_state const *state)
+{
+	return state->deck_present &&
+		vehicle_riding_deck_valid(&state->deck, biped_riding_vehicle_node_count(state->deck.vehicle_index));
+}
+
+/* a remote rider's place belongs to this machine's copy of its deck */
+static void distributed_apply_remote_unit(
+	long unit_index,
+	struct distributed_unit_state const *state)
+{
+	struct vehicle_riding_deck const *deck = &state->deck;
+	real_point3d target;
+	real_point3d base;
+	real_point3d target_base;
+	real_vector3d frame;
+	real_vector3d velocity;
+	real height;
+	real width;
+
+	/* (the host's cabin verdict is taken before any branch below can return: a rider within tolerance carries it too) */
+	biped_riding_cabin_host(unit_index, distributed_deck_whole(state) ? deck : NULL, TRUE);
+	if (state->deck_present && deck->ticks == RIDING_TICKS &&
+		vehicle_riding_deck_valid(deck, biped_riding_vehicle_node_count(deck->vehicle_index)) &&
+		biped_riding_deck_position(unit_index, deck, &target))
+	{
+		biped_get_physics_pill(unit_index, &base, &height, &width);
+		/* (the frame speed is measured at the target pill base, not the object origin) */
+		target_base.x = target.x + base.x - object_get(unit_index)->object.position.x;
+		target_base.y = target.y + base.y - object_get(unit_index)->object.position.y;
+		target_base.z = target.z + base.z - object_get(unit_index)->object.position.z;
+		if (biped_riding_frame_velocity(unit_index, deck, &target_base, &frame))
+		{
+			struct vehicle_riding_state riding;
+			real_point3d before = object_get(unit_index)->object.position;
+			real tolerance = REMOTE_CORRECTION_TOLERANCE;
+			boolean same_window = biped_riding_get_state(unit_index, &riding) && riding.ticks > 0 &&
+				riding.object_index == deck->vehicle_index && riding.node_index == deck->node_index;
+
+			if (same_window)
+			{
+				real_point3d place;
+
+				/* (only the saved-frame error decides a correction in this window) */
+				tolerance = -1.0f;
+				/* (the base has not yet taken the motion since this snapshot) */
+				vehicle_riding_point_to_local(&riding.vehicle_position, &riding.vehicle_forward,
+					&riding.vehicle_up, &base, &place);
+				if (distance_squared3d(&place, &deck->place) <=
+					REMOTE_CORRECTION_TOLERANCE * REMOTE_CORRECTION_TOLERANCE)
+				{
+					target = before;
+					tolerance = 0.0f;
+				}
+			}
+			add_vectors3d(&deck->velocity, &frame, &velocity);
+			/* (an unchanged unit keeps the carry its current window has not taken yet) */
+			if (distributed_apply_state(unit_index, state, &target, &velocity, tolerance,
+				REMOTE_BLEND_DISTANCE, 0.0f, 0.0f) &&
+				(!same_window || tolerance < 0.0f))
+			{
+				biped_riding_take_deck(unit_index, deck);
+				/* (a window this word opened has no cabin yet: the verdict seeds it) */
+				biped_riding_cabin_host(unit_index, deck, TRUE);
+			}
+			return;
+		}
+	}
+	else if (state->deck_present && deck->ticks < RIDING_TICKS &&
+		vehicle_riding_deck_valid(deck, biped_riding_vehicle_node_count(deck->vehicle_index)))
+	{
+		/* (in the air the host's own place stands: the window's anchor is the body's, taken after) */
+		distributed_vector_unpack(&state->velocity, DISTRIBUTED_VELOCITY_SCALE, &velocity);
+		distributed_apply_state(unit_index, state, &state->position, &velocity, REMOTE_CORRECTION_TOLERANCE,
+			REMOTE_BLEND_DISTANCE, 0.0f, 0.0f);
+		biped_riding_take_deck(unit_index, deck);
+		biped_riding_cabin_host(unit_index, deck, TRUE);
+		return;
+	}
+	biped_riding_drop(unit_index);
+	distributed_apply_state(unit_index, state, &state->position, NULL, REMOTE_CORRECTION_TOLERANCE,
+		REMOTE_BLEND_DISTANCE, 0.0f, 0.0f);
+}
+
 /* (a client) where its own players' units are this tick, noted */
 static void distributed_note_own_positions(
 	void)
@@ -1986,6 +2386,9 @@ static void distributed_note_own_positions(
 		long unit_index = distributed_living_unit(player);
 		struct distributed_own_position *own =
 			&distributed_own_positions[local_player_index][game_time_get() & (OWN_POSITION_TICKS - 1)];
+		struct distributed_own_position const *previous =
+			&distributed_own_positions[local_player_index][(game_time_get() - 1) & (OWN_POSITION_TICKS - 1)];
+		boolean continued;
 
 		/* (not riding: a rider's position is its seat's) */
 		if (unit_index != NONE && object_get(unit_index)->object.parent_object_index != NONE)
@@ -1993,9 +2396,116 @@ static void distributed_note_own_positions(
 		own->time = game_time_get();
 		own->unit_index = unit_index;
 		own->elevator_index = unit_index != NONE ? distributed_supported_elevator(unit_index) : NONE;
+		own->deck_present = unit_index != NONE && biped_riding_deck(unit_index, &own->deck);
+		continued = previous->time == game_time_get() - 1 && previous->unit_index == unit_index &&
+			previous->deck_present && own->deck_present && previous->deck.vehicle_index == own->deck.vehicle_index;
+		if (own->deck_present && !continued)
+			distributed_own_windows[local_player_index]++;
+		if (own->deck_present && own->deck.ticks < RIDING_TICKS &&
+			(!continued || previous->deck.ticks == RIDING_TICKS))
+			distributed_own_air_episodes[local_player_index]++;
+		own->window = distributed_own_windows[local_player_index];
+		own->air_episode = distributed_own_air_episodes[local_player_index];
+		own->air_baseline_valid = TRUE;
 		if (unit_index != NONE)
 			own->position = object_get(unit_index)->object.position;
 	}
+}
+
+/* (a client) whether the tick a host's word of its own player answers (the
+echoed one) was in the window the player is in now: a word of an older window
+of the same vehicle says nothing of this one, nor does a jump's word of an
+older air episode; none without an echoed tick */
+static boolean distributed_own_window_current(
+	struct player_datum const *player,
+	long unit_index,
+	struct distributed_unit_state const *state)
+{
+	short local_player_index = player->local_player_index;
+	struct vehicle_riding_deck current_deck;
+	struct distributed_own_position const *own;
+	long now = game_time_get();
+	long time;
+
+	if (!TEST_FLAG(state->flags, _distributed_unit_predicted_bit) ||
+		local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS)
+		return FALSE;
+	time = now - (long)(word)((word)now - (word)state->predicted_time);
+	own = &distributed_own_positions[local_player_index][time & (OWN_POSITION_TICKS - 1)];
+	if (own->time != time || own->unit_index != unit_index)
+		return FALSE;
+	return !own->deck_present || (own->window == distributed_own_windows[local_player_index] &&
+		(state->deck.ticks >= RIDING_TICKS ||
+		own->air_episode == distributed_own_air_episodes[local_player_index]) &&
+		biped_riding_deck(unit_index, &current_deck) && current_deck.vehicle_index == own->deck.vehicle_index);
+}
+
+/* an airborne word needs an actual deck capture, never the pre-acquisition shortcut */
+static boolean distributed_own_episode_current(
+	struct player_datum const *player,
+	long unit_index,
+	struct distributed_unit_state const *state)
+{
+	short local_player_index = player->local_player_index;
+	struct distributed_own_position const *own;
+	long now = game_time_get();
+	long time;
+
+	if (!state->deck_present || !distributed_own_window_current(player, unit_index, state))
+		return FALSE;
+	time = now - (long)(word)((word)now - (word)state->predicted_time);
+	own = &distributed_own_positions[local_player_index][time & (OWN_POSITION_TICKS - 1)];
+	return own->deck_present && own->deck.vehicle_index == state->deck.vehicle_index;
+}
+
+/* (a client) its own riding player's unit, where the host has it on the deck
+this machine has it riding too, when the state carries no tick of this
+machine's own to compare with: judged by its place on the deck, never by the
+world places of two copies of a moving vehicle, which a round trip's lag
+holds apart by more than the tolerance. False when the unit or the state is
+not of one deck (the world correction is then what is left) */
+static boolean distributed_correct_own_unechoed_rider(
+	long unit_index,
+	struct distributed_unit_state const *state)
+{
+	struct vehicle_riding_state riding;
+	struct vehicle_riding_deck current_deck;
+	struct vehicle_riding_deck target_deck;
+	struct object_datum *object = object_get(unit_index);
+	real_vector3d deck_error;
+	real_vector3d frame;
+	real_vector3d velocity;
+	real_point3d before = object->object.position;
+	real_point3d position;
+	real_point3d base;
+	real height;
+	real width;
+
+	if (!distributed_deck_whole(state) || state->deck.ticks != RIDING_TICKS ||
+		!biped_riding_get_state(unit_index, &riding) || !vehicle_riding_is_riding(&riding) ||
+		!biped_riding_deck(unit_index, &current_deck) || current_deck.ticks != RIDING_TICKS ||
+		current_deck.vehicle_index != state->deck.vehicle_index || current_deck.node_index != state->deck.node_index)
+		return FALSE;
+	vector_from_points3d(&current_deck.place, &state->deck.place, &deck_error);
+	if (!(magnitude_squared3d(&deck_error) > LOCAL_CORRECTION_TOLERANCE * LOCAL_CORRECTION_TOLERANCE))
+		return TRUE;
+	target_deck = current_deck;
+	target_deck.place.x += deck_error.i;
+	target_deck.place.y += deck_error.j;
+	target_deck.place.z += deck_error.k;
+	if (!biped_riding_deck_position(unit_index, &target_deck, &position))
+		return TRUE;
+	biped_get_physics_pill(unit_index, &base, &height, &width);
+	base.x += position.x - before.x;
+	base.y += position.y - before.y;
+	base.z += position.z - before.z;
+	if (!biped_riding_frame_velocity(unit_index, &target_deck, &base, &frame))
+		return TRUE;
+	add_vectors3d(&state->deck.velocity, &frame, &velocity);
+	if (!distributed_apply_state(unit_index, state, &position, &velocity, LOCAL_CORRECTION_TOLERANCE, 0.0f, 0.0f, 0.0f))
+		return TRUE;
+	biped_riding_rebase(unit_index);
+	return TRUE;
 }
 
 /* (a client) its own player's unit where the host has it, if that is
@@ -2010,16 +2520,44 @@ static void distributed_correct_own_unit(
 {
 	short local_player_index = player->local_player_index;
 	real_point3d position = state->position;
+	struct vehicle_riding_claim *claim = vehicle_riding_player_claim(state->player_index);
+	long host_vehicle = state->deck_present ? state->deck.vehicle_index : NONE;
+	short host_node = state->deck_present ? state->deck.node_index : NONE;
+	boolean current_episode = distributed_own_episode_current(player, unit_index, state);
+
+	/* (the host's cabin verdict is taken before any branch below can return: an echo within tolerance carries it too) */
+	biped_riding_cabin_host(unit_index, distributed_deck_whole(state) ? &state->deck : NULL,
+		state->deck_present && state->deck.ticks < RIDING_TICKS &&
+		!TEST_FLAG(state->deck.flags, _vehicle_riding_deck_cabin_bit) ? current_episode :
+		distributed_own_window_current(player, unit_index, state));
+	biped_riding_air_verdict_host(unit_index, distributed_deck_whole(state) ? &state->deck : NULL, current_episode);
+	/* (the host ended this claim, even when no standing-history branch will run) */
+	if (claim && claim->taken && (claim->vehicle_index != host_vehicle || claim->node_index != host_node))
+	{
+		claim->taken = FALSE;
+		claim->disagreement = 0;
+	}
 
 	/* (co-op: the host has its player in a BSP this machine hasn't loaded
 	yet, the switch still on its way. Moved there, it would fall with no
-	floor under it, so it stays on the floor it has until the BSP loads.) */
-	if (network_coop_active() && scenario_leaf_index_from_point(&state->position) == NONE &&
-		scenario_leaf_index_from_point(&object_get(unit_index)->object.position) != NONE)
+	floor under it, so it stays on the floor it has until the BSP loads.
+	Tested at the unit's middle, not its feet: a teleport can leave the feet
+	a hair below the floor's plane, which is outside the BSP.) */
+	if (network_coop_active())
 	{
-		return;
+		struct object_datum *object = object_get(unit_index);
+		real_point3d host_middle;
+
+		host_middle.x = state->position.x + object->object.bounding_sphere_center.x - object->object.position.x;
+		host_middle.y = state->position.y + object->object.bounding_sphere_center.y - object->object.position.y;
+		host_middle.z = state->position.z + object->object.bounding_sphere_center.z - object->object.position.z;
+		if (scenario_leaf_index_from_point(&host_middle) == NONE &&
+			scenario_leaf_index_from_point(&object->object.bounding_sphere_center) != NONE)
+		{
+			return;
+		}
 	}
-	if (TEST_FLAG(state->flags, _distributed_unit_predicted_bit) &&
+	if (!state->scripted_pose && TEST_FLAG(state->flags, _distributed_unit_predicted_bit) &&
 		local_player_index >= 0 && local_player_index < MAXIMUM_LOCAL_PLAYERS)
 	{
 		long now = game_time_get();
@@ -2032,6 +2570,16 @@ static void distributed_correct_own_unit(
 			struct object_datum *object = object_get(unit_index);
 			real_vector3d error;
 			short index;
+			struct vehicle_riding_deck current_deck;
+			boolean current_present = biped_riding_deck(unit_index, &current_deck);
+			boolean own_riding = own->deck_present && own->deck.ticks == RIDING_TICKS;
+			boolean host_riding = state->deck_present && state->deck.ticks == RIDING_TICKS;
+			boolean host_air = state->deck_present && state->deck.ticks > 0 && state->deck.ticks < RIDING_TICKS &&
+				vehicle_riding_deck_valid(&state->deck, biped_riding_vehicle_node_count(host_vehicle));
+			boolean dropping = FALSE;
+			boolean air_claim = FALSE;
+			boolean stale_window = own->deck_present && (own->window != distributed_own_windows[local_player_index] ||
+				!current_present || current_deck.vehicle_index != own->deck.vehicle_index);
 
 			/* (how long the host takes to have this machine's players, as
 			the round trip is smoothed on the host) */
@@ -2040,6 +2588,149 @@ static void distributed_correct_own_unit(
 			else
 				distributed_own_round_trip += ((real)(now - time) - distributed_own_round_trip) / 8.0f;
 			distributed_note_own_round_trip(time);
+			if (host_air && current_present && current_deck.ticks == RIDING_TICKS &&
+				current_episode && current_deck.vehicle_index == host_vehicle && claim && !claim->taken)
+			{
+				short grace = (short)MAX(SEAT_DISAGREEMENT_TICKS,
+					(short)ceil(distributed_own_round_trip) + SEAT_DISAGREEMENT_SLACK_TICKS);
+				struct vehicle_riding_claim pending;
+
+				pending = *claim;
+				/* (standing is not an air claim, even on the same vehicle and body node) */
+				air_claim = vehicle_riding_claim_grace(&pending, NONE, NONE, host_vehicle, host_node, grace);
+				if (air_claim)
+				{
+					pending.taken = FALSE;
+					pending.disagreement = grace;
+				}
+				*claim = pending;
+				if (!air_claim)
+					return;
+			}
+			if ((own_riding || host_riding) && !host_air)
+			{
+				struct vehicle_riding_state riding;
+				long own_vehicle = own->deck_present ? own->deck.vehicle_index : NONE;
+				short own_node = own->deck_present ? own->deck.node_index : NONE;
+				short grace = (short)MAX(SEAT_DISAGREEMENT_TICKS,
+					(short)ceil(distributed_own_round_trip) + SEAT_DISAGREEMENT_SLACK_TICKS);
+
+				/* (dead or seated units take no deck transaction) */
+				if (!biped_riding_get_state(unit_index, &riding))
+					return;
+				/* (an old window can judge only the claim held now, never its historical place) */
+				if (stale_window)
+				{
+					own_vehicle = current_present ? current_deck.vehicle_index : NONE;
+					own_node = current_present ? current_deck.node_index : NONE;
+					if (own_vehicle == host_vehicle && own_node == host_node)
+						vehicle_riding_claim_grace(claim, own_vehicle, own_node, host_vehicle, host_node, grace);
+				}
+				if (host_riding && (host_vehicle != own_vehicle || host_node != own_node))
+				{
+					real_point3d target;
+					real_point3d base;
+					real_vector3d frame;
+					real_vector3d velocity;
+					real height;
+					real width;
+					struct vehicle_riding_claim pending;
+					boolean taking;
+
+					/* (crossing claims are never distances between two world frames) */
+					if (!claim)
+						return;
+					pending = *claim;
+					taking = vehicle_riding_claim_grace(&pending, own_vehicle, own_node, host_vehicle, host_node, grace);
+					if (taking)
+					{
+						/* (expiry stays pending until both the position and riding state take) */
+						pending.taken = FALSE;
+						pending.disagreement = grace;
+					}
+					*claim = pending;
+					if (taking &&
+						vehicle_riding_deck_valid(&state->deck, biped_riding_vehicle_node_count(host_vehicle)) &&
+						biped_riding_deck_position(unit_index, &state->deck, &target))
+					{
+						biped_get_physics_pill(unit_index, &base, &height, &width);
+						base.x += target.x - object->object.position.x;
+						base.y += target.y - object->object.position.y;
+						base.z += target.z - object->object.position.z;
+						if (biped_riding_frame_velocity(unit_index, &state->deck, &base, &frame))
+						{
+							add_vectors3d(&state->deck.velocity, &frame, &velocity);
+							if (distributed_apply_state(unit_index, state, &target, &velocity, 0.0f, 0.0f, 0.0f, 0.0f) &&
+								biped_riding_take_deck(unit_index, &state->deck))
+							{
+								pending.taken = TRUE;
+								pending.disagreement = 0;
+								*claim = pending;
+							}
+						}
+					}
+					return;
+				}
+				/* (an old acquisition cannot move or seed the current window) */
+				if (stale_window)
+					return;
+				if (own_riding && host_riding && own_node == host_node)
+				{
+					struct vehicle_riding_deck target_deck = current_deck;
+					real_vector3d deck_error;
+					real_vector3d frame;
+					real_vector3d velocity;
+					real_point3d before = object->object.position;
+					real_point3d base;
+					real height;
+					real width;
+
+					vehicle_riding_claim_grace(claim, own_vehicle, own_node, host_vehicle, host_node, grace);
+					if (current_deck.ticks != RIDING_TICKS || current_deck.node_index != own_node)
+						return;
+					vector_from_points3d(&own->deck.place, &state->deck.place, &deck_error);
+					if (!(magnitude_squared3d(&deck_error) > LOCAL_CORRECTION_TOLERANCE * LOCAL_CORRECTION_TOLERANCE))
+						return;
+					target_deck.place.x += deck_error.i;
+					target_deck.place.y += deck_error.j;
+					target_deck.place.z += deck_error.k;
+					if (!biped_riding_deck_position(unit_index, &target_deck, &position))
+						return;
+					biped_get_physics_pill(unit_index, &base, &height, &width);
+					base.x += position.x - before.x;
+					base.y += position.y - before.y;
+					base.z += position.z - before.z;
+					if (!biped_riding_frame_velocity(unit_index, &target_deck, &base, &frame))
+						return;
+					add_vectors3d(&state->deck.velocity, &frame, &velocity);
+					if (!distributed_apply_state(unit_index, state, &position, &velocity, LOCAL_CORRECTION_TOLERANCE, 0.0f, 0.0f, 0.0f))
+						return;
+					biped_riding_rebase(unit_index);
+					vector_from_points3d(&before, &object->object.position, &error);
+					/* (both histories moved by this take, including ticks echoed later) */
+					for (index = 0; index < OWN_POSITION_TICKS; index++)
+					{
+						struct distributed_own_position *noted = &distributed_own_positions[local_player_index][index];
+						if (noted->unit_index != unit_index)
+							continue;
+						noted->position.x += error.i;
+						noted->position.y += error.j;
+						noted->position.z += error.k;
+						if (noted->deck_present && noted->window == own->window && noted->deck.vehicle_index == own_vehicle)
+						{
+							noted->deck.place.x += deck_error.i;
+							noted->deck.place.y += deck_error.j;
+							noted->deck.place.z += deck_error.k;
+						}
+					}
+					return;
+				}
+				if (own_riding && !state->deck_present)
+				{
+					biped_riding_drop(unit_index);
+					dropping = TRUE;
+				}
+			}
 			error.i = state->position.x - own->position.x;
 			error.j = state->position.y - own->position.y;
 			error.k = state->position.z - own->position.z;
@@ -2048,24 +2739,78 @@ static void distributed_correct_own_unit(
 			lag, not player motion. Keep local floor contact; teleports across,
 			a height error past the lag, a jump, a different platform and
 			unpredicted states correct normally. */
-			if (own->elevator_index != NONE &&
+			if (!dropping && !air_claim && own->elevator_index != NONE &&
 				own->elevator_index == distributed_supported_elevator(unit_index) &&
 				error.i * error.i + error.j * error.j <=
 					LOCAL_CORRECTION_TOLERANCE * LOCAL_CORRECTION_TOLERANCE &&
 				error.k >= -ELEVATOR_PHASE_TOLERANCE && error.k <= ELEVATOR_PHASE_TOLERANCE)
 				error.k = 0.0f;
-			if (!(error.i * error.i + error.j * error.j + error.k * error.k >
+			if (!dropping && !air_claim && !(error.i * error.i + error.j * error.j + error.k * error.k >
 				LOCAL_CORRECTION_TOLERANCE * LOCAL_CORRECTION_TOLERANCE))
 			{
 				return;
 			}
 			{
 				real_point3d before = object->object.position;
+				real_vector3d air_difference;
+				real_vector3d world_velocity = object->object.translational_velocity;
+				boolean air_rebased = FALSE;
+				boolean air_taken = FALSE;
 
 				position.x = before.x + error.i;
 				position.y = before.y + error.j;
 				position.z = before.z + error.k;
-				distributed_apply_state(unit_index, state, &position, LOCAL_CORRECTION_TOLERANCE, 0.0f, 0.0f, 0.0f);
+				if (dropping && current_present)
+				{
+					struct vehicle_riding_vehicle vehicle;
+					real_point3d base;
+					real height;
+					real width;
+					struct vehicle_riding_deck target_deck = current_deck;
+
+					if (biped_riding_vehicle(current_deck.vehicle_index, current_deck.node_index, &vehicle))
+					{
+						biped_get_physics_pill(unit_index, &base, &height, &width);
+						base.x += position.x - before.x;
+						base.y += position.y - before.y;
+						base.z += position.z - before.z;
+						vehicle_riding_point_to_local(&vehicle.position, &vehicle.forward, &vehicle.up, &base, &target_deck.place);
+						/* (a late drop cannot put the pill through a rising floor) */
+						if (target_deck.place.z < current_deck.place.z)
+							target_deck.place.z = current_deck.place.z;
+						biped_riding_deck_position(unit_index, &target_deck, &position);
+					}
+				}
+				if (!distributed_apply_state(unit_index, state, &position, host_air ? &world_velocity : NULL,
+					(dropping || air_claim) ? 0.0f : LOCAL_CORRECTION_TOLERANCE, 0.0f, 0.0f, 0.0f))
+					return;
+				if (air_claim)
+				{
+					/* (the host ends standing and supplies the whole air frame in one take) */
+					if (!biped_riding_air_take(unit_index, &state->deck))
+						return;
+					biped_riding_drop(unit_index);
+					if (!biped_riding_take_deck(unit_index, &state->deck))
+						return;
+					air_taken = TRUE;
+					claim->taken = TRUE;
+					claim->disagreement = 0;
+				}
+				else if (host_air)
+				{
+					/* (only one jump's airborne echo is a frame velocity, never a standing relative velocity) */
+					if (own->deck_present && own->deck.ticks > 0 && own->deck.ticks < RIDING_TICKS &&
+						own->air_baseline_valid &&
+						!stale_window && own->air_episode == distributed_own_air_episodes[local_player_index] &&
+						own->deck.vehicle_index == host_vehicle)
+					{
+						subtract_vectors3d(&state->deck.velocity, &own->deck.velocity, &air_difference);
+						air_rebased = biped_riding_air_correct(unit_index, &air_difference, state->deck.peak,
+							(short)((state->deck.flags >> VEHICLE_RIDING_DECK_VERDICT_SHIFT) & VEHICLE_RIDING_DECK_VERDICT_MASK));
+					}
+					else
+						air_taken = biped_riding_air_take(unit_index, &state->deck);
+				}
 				/* (the ticks noted since moved as it was, not corrected again) */
 				error.i = object->object.position.x - before.x;
 				error.j = object->object.position.y - before.y;
@@ -2079,13 +2824,29 @@ static void distributed_correct_own_unit(
 						noted->position.x += error.i;
 						noted->position.y += error.j;
 						noted->position.z += error.k;
+						if (air_rebased && noted->deck_present && noted->deck.ticks > 0 && noted->deck.ticks < RIDING_TICKS &&
+							noted->window == own->window && noted->air_episode == own->air_episode &&
+							noted->deck.vehicle_index == host_vehicle)
+							add_vectors3d(&noted->deck.velocity, &air_difference, &noted->deck.velocity);
+						/* (a whole take supersedes this jump's old differences, not its stored frame values) */
+						if (air_taken && current_present && noted->deck_present &&
+							(air_claim || (noted->deck.ticks > 0 && noted->deck.ticks < RIDING_TICKS)) &&
+							noted->window == distributed_own_windows[local_player_index] &&
+							noted->air_episode == distributed_own_air_episodes[local_player_index] &&
+							noted->deck.vehicle_index == current_deck.vehicle_index)
+							noted->air_baseline_valid = FALSE;
 					}
 				}
+				if (air_claim)
+					distributed_own_windows[local_player_index]++;
 				return;
 			}
 		}
 	}
-	distributed_apply_state(unit_index, state, &position, LOCAL_CORRECTION_TOLERANCE, 0.0f, 0.0f, 0.0f);
+	/* (no echoed tick to judge by: a rider is judged on its deck all the same) */
+	if (distributed_correct_own_unechoed_rider(unit_index, state))
+		return;
+	distributed_apply_state(unit_index, state, &position, NULL, LOCAL_CORRECTION_TOLERANCE, 0.0f, 0.0f, 0.0f);
 }
 
 /* (a client) its own players' units, to the host */
@@ -2134,8 +2895,11 @@ static void distributed_handle_predictions(
 		if (!size)
 			break;
 		data += size;
+		/* Scripted poses and suspension belong to the host, never predictions. */
 		if (state.player_index >= MAXIMUM_TRACKED_PLAYERS ||
 			!distributed_machine_has_player(machine_index, state.player_index) ||
+			state.scripted_pose ||
+			TEST_FLAG(state.unit_flags, _distributed_unit_suspended_bit) ||
 			!TEST_FLAG(state.flags, _distributed_unit_alive_bit) ||
 			!TEST_FLAG(state.flags, _distributed_unit_placed_bit))
 		{
@@ -2153,6 +2917,7 @@ struct distributed_on_foot_bound
 {
 	/* across and up (world units a tick) */
 	real speed;
+	real frame_speed;
 	/* the highest the host has had it since it last had it on the ground,
 	and how far above where it had it then it may be (world units) */
 	real top_height;
@@ -2180,9 +2945,12 @@ than the player goes of their own, and up what its tick added to that, but
 a jump's: a client that says it goes faster than that gains nothing by it
 (its gravity on a copy said to hover and fall, its turn at a wall), nor
 any height. */
+static void distributed_riding_transition(short player_index, long unit_index, struct vehicle_riding_state const *host);
+
 static void distributed_on_foot_bound(
 	short player_index,
 	long unit_index,
+	real_vector3d const *frame_velocity,
 	struct distributed_on_foot_bound *bound)
 {
 	struct distributed_host_speed *noted = &distributed_host_speeds[player_index];
@@ -2193,16 +2961,29 @@ static void distributed_on_foot_bound(
 	struct game_globals *globals = scenario_get_game_globals();
 	long now = game_time_get();
 	real_vector3d const *velocity = &object->object.translational_velocity;
-	real host_speed = (real)sqrt(velocity->i * velocity->i + velocity->j * velocity->j + velocity->k * velocity->k);
-	real taken_speed = (real)sqrt(noted->velocity.i * noted->velocity.i + noted->velocity.j * noted->velocity.j +
-		noted->velocity.k * noted->velocity.k);
-	real run_speed = 0.0f;
+	real_vector3d relative;
+	real_vector3d taken_relative;
+	struct vehicle_riding_state riding;
+	boolean riding_applies = biped_riding_get_state(unit_index, &riding);
+	boolean window = riding_applies && riding.ticks > 0;
+	long vehicle_index = window ? riding.object_index : NONE;
+	real host_speed;
+	real taken_speed;
+	struct game_globals_player_information *information = NULL;
+	real run_speed;
 	real jump_speed = 0.0f;
 	real crouch_rise = 0.0f;
 	real base_speed;
 	real added_rise;
 	real rise_speed;
 
+	/* (the host's transitions count even when a client's words stop) */
+	if (riding_applies)
+		distributed_riding_transition(player_index, unit_index, &riding);
+	subtract_vectors3d(velocity, frame_velocity, &relative);
+	subtract_vectors3d(&noted->velocity, &noted->frame_velocity, &taken_relative);
+	host_speed = magnitude3d(&relative);
+	taken_speed = magnitude3d(&taken_relative);
 	/* (a unit new on foot, a new life or a ride's end: all its speed its
 	ticks', from where it is) */
 	if (noted->unit_index != unit_index)
@@ -2211,14 +2992,31 @@ static void distributed_on_foot_bound(
 		noted->velocity.i = 0.0f;
 		noted->velocity.j = 0.0f;
 		noted->velocity.k = 0.0f;
+		noted->frame_velocity.i = 0.0f;
+		noted->frame_velocity.j = 0.0f;
+		noted->frame_velocity.k = 0.0f;
+		taken_relative = noted->velocity;
+		noted->window = FALSE;
+		noted->vehicle_index = NONE;
 		noted->grounded = FALSE;
 		noted->flight_speed = 0.0f;
 		noted->flight_rise = 0.0f;
 		noted->ground_height = object->object.position.z;
+		noted->ground_frame_k = frame_velocity->k;
 		noted->top_height = object->object.position.z;
 		noted->ground_time = now;
 		taken_speed = 0.0f;
 	}
+	/* (a boarding or a window's end is not a throw in either frame) */
+	if (noted->window != window || (window && noted->vehicle_index != vehicle_index))
+	{
+		noted->velocity = *velocity;
+		noted->frame_velocity = *frame_velocity;
+		taken_relative = relative;
+		taken_speed = host_speed;
+	}
+	noted->window = window;
+	noted->vehicle_index = vehicle_index;
 	/* (the most of each span) */
 	if (now < noted->time || now - noted->time >= 2 * PREDICTION_SPEED_TICKS)
 	{
@@ -2236,20 +3034,11 @@ static void distributed_on_foot_bound(
 		noted->rises[1] = noted->rises[0];
 		noted->rises[0] = 0.0f;
 	}
-	/* (as bipeds.c moves a player: forward or back and sideways at once) */
 	if (globals && globals->player_information.count > 0)
 	{
-		struct game_globals_player_information *information = TAG_BLOCK_GET_ELEMENT(&globals->player_information, 0,
+		information = TAG_BLOCK_GET_ELEMENT(&globals->player_information, 0,
 			struct game_globals_player_information);
-		real forward = MAX(information->run_forward_speed, information->run_backward_speed);
-		real sideways = information->run_sideways_speed;
-
-		run_speed = (real)sqrt(forward * forward + sideways * sideways) / TICKS_PER_SECOND;
-		if (game_players_are_double_speed() && information->double_speed_multiplier > 1.0f)
-			run_speed *= information->double_speed_multiplier;
 	}
-	if (player && player->speed_multiplier > 1.0f)
-		run_speed *= player->speed_multiplier;
 	if (biped)
 	{
 		struct biped_definition *definition = biped_definition_get(biped->definition_index);
@@ -2257,7 +3046,15 @@ static void distributed_on_foot_bound(
 		jump_speed = definition->biped.jump_velocity;
 		crouch_rise = definition->biped.collision_height_standing - definition->biped.collision_height_crouching;
 	}
-	base_speed = PREDICTED_ON_FOOT_SPEED_SCALE * (real)sqrt(run_speed * run_speed + jump_speed * jump_speed);
+	/* (the run alone is also the rise allowed up a slope) */
+	run_speed = vehicle_riding_run_jump_speed(information != NULL,
+		information ? information->run_forward_speed : 0.f, information ? information->run_backward_speed : 0.f,
+		information ? information->run_sideways_speed : 0.f, game_players_are_double_speed(),
+		information ? information->double_speed_multiplier : 1.f, player ? player->speed_multiplier : 1.f, 0.f);
+	base_speed = PREDICTED_ON_FOOT_SPEED_SCALE * vehicle_riding_run_jump_speed(information != NULL,
+		information ? information->run_forward_speed : 0.f, information ? information->run_backward_speed : 0.f,
+		information ? information->run_sideways_speed : 0.f, game_players_are_double_speed(),
+		information ? information->double_speed_multiplier : 1.f, player ? player->speed_multiplier : 1.f, jump_speed);
 	/* (so written that a tag's speed not a number is none) */
 	if (!(base_speed >= 0.0f))
 		base_speed = 0.0f;
@@ -2269,7 +3066,7 @@ static void distributed_on_foot_bound(
 	is none) */
 	if (taken_speed > base_speed)
 		host_speed -= taken_speed - base_speed;
-	added_rise = MAX(velocity->k, 0.0f) - MAX(noted->velocity.k, 0.0f);
+	added_rise = MAX(relative.k, 0.0f) - MAX(taken_relative.k, 0.0f);
 	if (noted->grounded)
 		added_rise -= jump_speed;
 	if (host_speed > noted->speeds[0])
@@ -2282,7 +3079,18 @@ static void distributed_on_foot_bound(
 	if (noted->grounded)
 	{
 		noted->ground_height = object->object.position.z;
+		/* (the falling frame can change in flight; the takeoff ground cannot) */
+		noted->ground_frame_k = frame_velocity->k;
 		noted->ground_time = now;
+		if (window && vehicle_riding_is_riding(&riding))
+		{
+			real_point3d base, place;
+			real height, width;
+
+			biped_get_physics_pill(unit_index, &base, &height, &width);
+			vehicle_riding_point_to_local(&riding.body_position, &riding.body_forward, &riding.body_up, &base, &place);
+			noted->ground_place_height = place.z;
+		}
 	}
 	if (noted->grounded || object->object.position.z > noted->top_height)
 		noted->top_height = object->object.position.z;
@@ -2300,6 +3108,9 @@ static void distributed_on_foot_bound(
 	/* (some: none is no bound, distributed_apply_state) */
 	bound->speed = MAX(bound->speed, PREDICTED_ON_FOOT_SPEED_MARGIN);
 	bound->speed = MIN(bound->speed, MAXIMUM_PREDICTED_SPEED);
+	/* (only flight uses a world bound; a deck still measures relative motion) */
+	bound->frame_speed = window && !vehicle_riding_is_riding(&riding) ? magnitude3d(&riding.velocity) : 0.f;
+	bound->speed += bound->frame_speed;
 	bound->top_height = noted->top_height;
 	/* (a jump's rise, as fast up as it or a run up a slope is: its speed
 	squared over twice gravity) */
@@ -2332,7 +3143,7 @@ static real distributed_on_foot_fall_speed(
 
 	if (drop > 0.0f && global_gravity > 0.0f)
 		speed += (real)sqrt(2.0f * global_gravity * drop);
-	return MIN(speed, MAXIMUM_PREDICTED_SPEED);
+	return MIN(speed, MAXIMUM_PREDICTED_SPEED + bound->frame_speed);
 }
 
 /* (the host) how far above where the host last had a client's player's
@@ -2375,10 +3186,10 @@ static boolean distributed_on_foot_move_valid(
 	real dy = to->y - from->y;
 	real dz = to->z - from->z;
 	real rise = dz > 0.0f ? dz : 0.0f;
-	real reach = MIN(bound->speed + PREDICTED_ON_FOOT_SPEED_MARGIN, MAXIMUM_PREDICTED_SPEED) * (real)ticks +
+	real reach = MIN(bound->speed + PREDICTED_ON_FOOT_SPEED_MARGIN, MAXIMUM_PREDICTED_SPEED + bound->frame_speed) * (real)ticks +
 		HOST_BLEND_DISTANCE;
 	real fall_reach = MIN(distributed_on_foot_fall_speed(bound, to->z) + PREDICTED_ON_FOOT_SPEED_MARGIN,
-		MAXIMUM_PREDICTED_SPEED) * (real)ticks + HOST_BLEND_DISTANCE;
+		MAXIMUM_PREDICTED_SPEED + bound->frame_speed) * (real)ticks + HOST_BLEND_DISTANCE;
 
 	/* (so written that a position not a number is not within) */
 	return dx * dx + dy * dy + rise * rise <= reach * reach && -dz <= fall_reach;
@@ -2404,6 +3215,305 @@ static boolean distributed_riding_elevator(
 		distributed_supported_elevator(unit_index) != NONE);
 }
 
+/* the vehicle a word's deck part has its rider airborne on (a jump's ticks, never
+the riding or standing ones), or NONE */
+static long distributed_air_part_vehicle(
+	struct distributed_unit_state const *state)
+{
+	return state->deck_present && state->deck.ticks > 0 && state->deck.ticks < RIDING_TICKS ?
+		state->deck.vehicle_index : NONE;
+}
+
+/* the host's transaction for a unit its copy has riding a vehicle: the word
+is checked in the body's frame and no accepted state changes until every
+check passes. A word with no deck part (or one that is not of this vehicle's
+deck) is checked and kept the same way, so a client's part coming and going
+changes nothing about the anchor it is held to */
+static boolean distributed_take_riding(
+	short player_index,
+	long unit_index,
+	struct distributed_on_foot_bound const *bound,
+	boolean deck_part)
+{
+	struct distributed_unit_state const *state = &distributed_predictions[player_index].state;
+	struct vehicle_riding_deck const *deck = &state->deck;
+	struct object_datum *object = object_get(unit_index);
+	struct vehicle_riding_state host;
+	struct vehicle_riding_vehicle node, body, host_node;
+	struct distributed_accepted_state accepted = distributed_accepted[player_index];
+	long now = game_time_get();
+	real_point3d base, host_place, place, host_now, anchor, taken_host;
+	real_point3d target, carried, aim;
+	real_vector3d world_velocity;
+	real height, width;
+	real ground_place_height = distributed_host_speeds[player_index].ground_place_height;
+	boolean reset = FALSE;
+	boolean leash;
+	boolean landing;
+	boolean keep_air;
+	boolean blended;
+	boolean client_node;
+	short path;
+
+	if (!biped_riding_get_state(unit_index, &host) || !biped_riding_vehicle(host.object_index, NONE, &body))
+		return FALSE;
+	biped_get_physics_pill(unit_index, &base, &height, &width);
+	/* (the unit's last tick used this snapshot, before the vehicle pass) */
+	vehicle_riding_point_to_local(&host.body_position, &host.body_forward, &host.body_up, &base, &host_place);
+	vehicle_riding_point_to_world(&body.position, &body.forward, &body.up, &host_place, &host_now);
+	/* (the word names the unit's position; the deck's names a pill base) */
+	target = state->position;
+	target.x += base.x - object->object.position.x;
+	target.y += base.y - object->object.position.y;
+	target.z += base.z - object->object.position.z;
+	/* (a deck word of this vehicle is held to the host's own deck, never to the world: the leash
+	would put the copy where the client's copy of the vehicle stood, off its support) */
+	leash = now < accepted.transition_until && !deck_part &&
+		vehicle_riding_host_leash(&target, &host_now, vehicle_riding_transition_leash());
+	landing = deck_part && !leash && accepted.taken_air_unit_index == unit_index &&
+		accepted.taken_air_vehicle == host.object_index;
+	/* (the leash puts the copy at the word with no blend as well, so the riding word it takes is part of the same landing: the
+	record waits for the deck take) */
+	keep_air = leash && accepted.taken_air_unit_index == unit_index && accepted.taken_air_vehicle != NONE &&
+		state->deck_present && state->deck.ticks == RIDING_TICKS && state->deck.vehicle_index == accepted.taken_air_vehicle;
+	path = vehicle_riding_host_path(&host, state->deck_present, deck, leash);
+	client_node = state->deck_present &&
+		vehicle_riding_deck_valid(deck, biped_riding_vehicle_node_count(deck->vehicle_index)) &&
+		biped_riding_vehicle(deck->vehicle_index, deck->node_index, &node);
+	if (!biped_riding_vehicle(host.object_index, host.node_index, &host_node))
+		return FALSE;
+	vehicle_riding_host_target(path, client_node && !leash ? &node : NULL, &host_node,
+		&host_now, deck, &target, &target);
+	/* (a word without a part, or with an airborne part of another vehicle, names no place above the host's: the client's
+	copy of the vehicle or its fall is behind the host's, so it would raise the rider off the deck. A riding part of another
+	vehicle is a rider that stepped up onto it, and is followed) */
+	if (vehicle_riding_is_riding(&host) && (!state->deck_present ||
+		(deck->vehicle_index != host.object_index && deck->ticks != RIDING_TICKS)))
+		vehicle_riding_host_unlifted(&host_node, &host_now, &target);
+	vehicle_riding_point_to_local(&body.position, &body.forward, &body.up, &target, &place);
+	if (!(distance_squared3d(&place, &host_place) <= HOST_ACCEPT_TOLERANCE * HOST_ACCEPT_TOLERANCE))
+		return FALSE;
+	if (accepted.valid && (accepted.unit_index != unit_index || accepted.vehicle_index != host.object_index))
+	{
+		accepted.valid = FALSE;
+		ground_place_height = host_place.z;
+		reset = TRUE;
+	}
+	if (accepted.valid)
+	{
+		long ticks = MIN(distributed_predictions[player_index].time - accepted.time,
+			now - accepted.host_time + PREDICTION_JITTER_TICKS);
+
+		/* (both ends carried by the same body now, never its world travel) */
+		vehicle_riding_point_to_world(&body.position, &body.forward, &body.up, &accepted.taken_host_place, &taken_host);
+		vehicle_riding_point_to_world(&body.position, &body.forward, &body.up, &accepted.place, &anchor);
+		/* (in its window the host copy goes its own way in the world, never
+		with the vehicle: a vehicle that brakes or snaps is no reason to
+		start the anchor again, or a client could climb by each reset) */
+		if (!vehicle_riding_is_riding(&host))
+		{
+			taken_host = accepted.taken_host_position;
+			host_now = object->object.position;
+		}
+		if (!distributed_on_foot_move_valid(bound, &taken_host, &host_now, now - accepted.taken_host_time))
+		{
+			accepted.valid = FALSE;
+			ground_place_height = host_place.z;
+			reset = TRUE;
+		}
+		else if (ticks <= 0 || !distributed_on_foot_move_valid(bound, &anchor, &target, ticks))
+		{
+			return FALSE;
+		}
+	}
+	/* (the part names a pill base; reconcile takes the object's position) */
+	target.x -= base.x - object->object.position.x;
+	target.y -= base.y - object->object.position.y;
+	target.z -= base.z - object->object.position.z;
+	if (leash)
+	{
+		/* (a position allowance never takes the client's velocity) */
+		world_velocity = object->object.translational_velocity;
+	}
+	else if (deck_part)
+	{
+		vehicle_riding_host_velocity(&deck->velocity, &host.velocity, bound->speed,
+			distributed_on_foot_fall_speed(bound, target.z), &world_velocity);
+	}
+	/* (in the air its ground travels at the host's kept takeoff velocity,
+	not the deck's later motion. The bound's elapsed ticks carry that ground;
+	the ceiling alone allows the client's lead and jitter in the jump) */
+	if (!((vehicle_riding_is_riding(&host) ? place.z - ground_place_height :
+		target.z - distributed_host_speeds[player_index].ground_height -
+		distributed_host_speeds[player_index].ground_frame_k * (real)MAX(bound->airborne_ticks, 0)) <=
+		distributed_on_foot_ceiling(player_index, bound)))
+	{
+		return FALSE;
+	}
+	/* (a riding copy still owes its next carry the vehicle pass's write, which the target already sits on: a blend
+	from where the copy stands would halve the write with the word's error and leave the copy behind its place on
+	the deck. A copy in its window is not carried, and blends from where it is) */
+	carried = object->object.position;
+	if (vehicle_riding_is_riding(&host))
+	{
+		carried.x += host_now.x - base.x;
+		carried.y += host_now.y - base.y;
+		carried.z += host_now.z - base.z;
+	}
+	aim = target;
+	/* (so written that a place not a number is put in full; a co-op cutscene puts it in full as
+	distributed_object_follows_host does, to keep up with the host's camera) */
+	blended = !leash && !landing && !(network_coop_active() && cinematic_in_progress()) &&
+		distance_squared3d(&target, &carried) <= HOST_BLEND_DISTANCE * HOST_BLEND_DISTANCE;
+	if (blended)
+	{
+		aim.x = carried.x + (target.x - carried.x) * 0.5f;
+		aim.y = carried.y + (target.y - carried.y) * 0.5f;
+		aim.z = carried.z + (target.z - carried.z) * 0.5f;
+	}
+	if (deck_part || leash)
+	{
+		/* (the aim is already blended above, from where the carry will leave the copy) */
+		if (!distributed_apply_state_with_blend(unit_index, state, &aim, &world_velocity, 0.0f, 0.0f, 0.0f, 0.0f, blended))
+			return FALSE;
+		if (leash)
+			accepted.transition_leash_time = now;
+		biped_riding_rebase(unit_index);
+	}
+	else
+	{
+		if (!distributed_apply_state_with_blend(unit_index, state, &aim, NULL, 0.0f, 0.0f, bound->speed,
+			distributed_on_foot_fall_speed(bound, target.z), blended))
+			return FALSE;
+		/* (the target is placed by the deck as the vehicle pass left it, while the copy's snapshot is still the one its last
+		tick left: its next carry would add the pass's write a second time, or find it moved alone and open its
+		window. A copy in its window is not carried, and keeps its anchor) */
+		if (vehicle_riding_is_riding(&host))
+			biped_riding_rebase(unit_index);
+	}
+	distributed_predictions[player_index].taken_time = distributed_predictions[player_index].time;
+	distributed_predictions[player_index].taken_host_time = now;
+	accepted.taken_air_unit_index = unit_index;
+	if (!keep_air)
+		accepted.taken_air_vehicle = distributed_air_part_vehicle(state);
+	if (!accepted.valid || now - accepted.host_time >= PREDICTION_ANCHOR_TICKS)
+	{
+		accepted.valid = TRUE;
+		accepted.unit_index = unit_index;
+		accepted.time = distributed_predictions[player_index].time;
+		accepted.host_time = now;
+		accepted.position = target;
+		accepted.vehicle_index = host.object_index;
+		accepted.place = place;
+	}
+	accepted.taken_host_time = now;
+	accepted.taken_host_position = object->object.position;
+	biped_get_physics_pill(unit_index, &base, &height, &width);
+	vehicle_riding_point_to_local(&body.position, &body.forward, &body.up, &base, &accepted.taken_host_place);
+	distributed_accepted[player_index] = accepted;
+	if (reset)
+	{
+		distributed_host_speeds[player_index].ground_place_height = ground_place_height;
+		distributed_host_speeds[player_index].ground_height = object->object.position.z;
+		distributed_host_speeds[player_index].top_height = object->object.position.z;
+		distributed_host_speeds[player_index].ground_time = now;
+	}
+	return TRUE;
+}
+
+/* a client can ease one disagreement, but only the host can grant another */
+static void distributed_riding_transition(
+	short player_index,
+	long unit_index,
+	struct vehicle_riding_state const *host)
+{
+	struct distributed_accepted_state *accepted = &distributed_accepted[player_index];
+	struct distributed_unit_state const *state = &distributed_predictions[player_index].state;
+	short host_ticks = host->ticks;
+	short client_ticks = state->deck_present ? state->deck.ticks : 0;
+	long host_vehicle = host_ticks > 0 ? host->object_index : NONE;
+	long client_vehicle = client_ticks > 0 ? state->deck.vehicle_index : NONE;
+	long now = game_time_get();
+	long length = (long)distributed_machine_round_trip_ticks(distributed_player_machine(player_index)) + PREDICTION_JITTER_TICKS;
+	boolean host_changed, client_changed, acknowledged;
+
+	if (!accepted->transition_sampled || accepted->transition_unit_index != unit_index)
+	{
+		accepted->transition_sampled = TRUE;
+		accepted->transition_unit_index = unit_index;
+		accepted->transition_until = 0;
+		accepted->transition_client_spent = FALSE;
+		accepted->transition_leash_time = NONE;
+		accepted->transition_board_vehicle = NONE;
+		accepted->transition_board_until = 0;
+	}
+	else
+	{
+		/* (the air countdown is not a new takeoff each tick) */
+		host_changed = (host_ticks > 0) != (accepted->transition_host_ticks > 0) ||
+			(host_ticks == RIDING_TICKS) != (accepted->transition_host_ticks == RIDING_TICKS) ||
+			host_vehicle != accepted->transition_host_vehicle;
+		client_changed = (client_ticks > 0) != (accepted->transition_client_ticks > 0) ||
+			(client_ticks == RIDING_TICKS) != (accepted->transition_client_ticks == RIDING_TICKS) ||
+			client_vehicle != accepted->transition_client_vehicle;
+		/* (the word taken is read from the accepted state: the prediction's own stamp is cleared before each take) */
+		if (host_changed && vehicle_riding_transition_agreed(accepted->transition_host_ticks, accepted->transition_host_vehicle,
+			host_ticks, host_vehicle, client_ticks, client_vehicle, state->deck_present,
+			accepted->taken_host_time != NONE && accepted->taken_host_time >= now - length))
+		{
+			/* (both ends make this change themselves: nothing to leash, and the client's entitlement for a later one stays whole) */
+			accepted->transition_until = 0;
+			accepted->transition_client_spent = FALSE;
+			accepted->transition_board_vehicle = NONE;
+			accepted->transition_board_until = 0;
+			if (host_ticks == RIDING_TICKS && !state->deck_present)
+			{
+				/* (the client's word has not boarded yet: it will, and that is no change of its own to leash) */
+				accepted->transition_board_vehicle = host_vehicle;
+				accepted->transition_board_until = now + length;
+			}
+		}
+		else
+		{
+			/* (the host's flip right after the leash wrote the copy to the client's place is that write's doing, not a new change) */
+			if (host_changed && accepted->transition_host_ticks == RIDING_TICKS && host_ticks > 0 && host_ticks < RIDING_TICKS &&
+				host_vehicle == accepted->transition_host_vehicle && accepted->transition_leash_time != NONE &&
+				now == accepted->transition_leash_time + 1)
+			{
+				host_changed = FALSE;
+			}
+			acknowledged = !host_changed && client_changed && accepted->transition_board_vehicle != NONE &&
+				client_ticks == RIDING_TICKS && client_vehicle == accepted->transition_board_vehicle &&
+				now <= accepted->transition_board_until &&
+				host_ticks == RIDING_TICKS && host_vehicle == accepted->transition_board_vehicle;
+			if (host_changed)
+				accepted->transition_client_spent = FALSE;
+			if (acknowledged)
+			{
+				/* (the boarding the host agreed to, arriving: used up, with the entitlement as it was) */
+				accepted->transition_board_vehicle = NONE;
+			}
+			else if (!host_changed && client_changed &&
+				vehicle_riding_word_on_air_deck(host_ticks, host_vehicle, client_ticks, client_vehicle))
+			{
+				/* (the word rides the deck the copy is over: the copy's take puts it on its own deck, so nothing to leash and a leash already running is ended, with the client's entitlement for a later change as it was) */
+				accepted->transition_until = 0;
+			}
+			else if (host_changed || (client_changed && !accepted->transition_client_spent))
+			{
+				accepted->transition_until = now + length;
+				accepted->transition_board_vehicle = NONE;
+				if (!host_changed)
+					accepted->transition_client_spent = TRUE;
+			}
+		}
+	}
+	accepted->transition_host_ticks = host_ticks;
+	accepted->transition_client_ticks = client_ticks;
+	accepted->transition_host_vehicle = host_vehicle;
+	accepted->transition_client_vehicle = client_vehicle;
+}
+
 /* (the host) a client's player's prediction of its unit on foot, taken
 where it says within a tolerance (distributed_apply_predictions). Riding an
 elevator (distributed_riding_elevator), only across: a client's elevator
@@ -2424,6 +3534,53 @@ static void distributed_take_prediction(
 	long now = game_time_get();
 	real_point3d position = state->position;
 	real dx, dy, dz;
+	struct vehicle_riding_state host;
+	struct vehicle_riding_vehicle vehicle;
+	real_point3d base;
+	real height, width;
+	boolean leash;
+	boolean riding_applies;
+	real_vector3d kept_velocity = object->object.translational_velocity;
+
+	/* MCC movement effects stay host-simulated, rather than widening the
+	 * security bounds on client-supplied positions and velocities. */
+	if (mcc_script_effects_host_movement())
+		return;
+	csmemset(&host, 0, sizeof(host));
+	riding_applies = biped_riding_get_state(unit_index, &host);
+	if (riding_applies)
+		distributed_riding_transition(player_index, unit_index, &host);
+	leash = riding_applies && now < distributed_accepted[player_index].transition_until &&
+		vehicle_riding_host_leash(&position, &object->object.position, vehicle_riding_transition_leash());
+
+	/* (re-resolve after the vehicle pass: a deleted salt takes the world path.
+	A copy in the air of the vehicle its anchor is of is held to that anchor
+	too, or each switch between riding and that air would restart it) */
+	if (biped_riding_get_state(unit_index, &host) &&
+		(vehicle_riding_is_riding(&host) ||
+		(host.ticks > 0 && distributed_accepted[player_index].valid &&
+		distributed_accepted[player_index].unit_index == unit_index &&
+		distributed_accepted[player_index].vehicle_index == host.object_index)) &&
+		biped_riding_vehicle(host.object_index, NONE, &vehicle) && !distributed_riding_elevator(unit_index))
+	{
+		distributed_take_riding(player_index, unit_index, bound,
+			vehicle_riding_host_path(&host, state->deck_present, &state->deck, FALSE) == _vehicle_riding_host_deck &&
+			vehicle_riding_deck_valid(&state->deck, biped_riding_vehicle_node_count(state->deck.vehicle_index)) &&
+			biped_riding_vehicle(state->deck.vehicle_index, state->deck.node_index, &vehicle));
+		return;
+	}
+	if (distributed_accepted[player_index].valid && distributed_accepted[player_index].vehicle_index != NONE)
+		distributed_accepted[player_index].valid = FALSE;
+	if (riding_applies && !leash && state->deck_present && state->deck.ticks == RIDING_TICKS &&
+		vehicle_riding_deck_valid(&state->deck, biped_riding_vehicle_node_count(state->deck.vehicle_index)) &&
+		biped_riding_vehicle(state->deck.vehicle_index, state->deck.node_index, &vehicle))
+	{
+		biped_get_physics_pill(unit_index, &base, &height, &width);
+		vehicle_riding_host_target(_vehicle_riding_host_world, &vehicle, NULL, &base, &state->deck, &base, &position);
+		position.x -= base.x - object->object.position.x;
+		position.y -= base.y - object->object.position.y;
+		position.z -= base.z - object->object.position.z;
+	}
 
 	if (distributed_riding_elevator(unit_index))
 		position.z = object->object.position.z;
@@ -2487,8 +3644,9 @@ static void distributed_take_prediction(
 		return;
 	}
 	/* (the client told which of its ticks the host has it at) */
-	if (distributed_apply_state(unit_index, state, &position, 0.0f, HOST_BLEND_DISTANCE, bound->speed,
-		distributed_on_foot_fall_speed(bound, position.z)))
+	if (distributed_apply_state(unit_index, state, &position, leash ? &kept_velocity : NULL, 0.0f,
+		leash ? 0.f : HOST_BLEND_DISTANCE, leash ? 0.f : bound->speed,
+		leash ? 0.f : distributed_on_foot_fall_speed(bound, position.z)))
 	{
 		distributed_predictions[player_index].taken_time = distributed_predictions[player_index].time;
 		distributed_predictions[player_index].taken_host_time = now;
@@ -2496,6 +3654,8 @@ static void distributed_take_prediction(
 		distributed_divergence.taken_host_time[player_index] = now;
 		distributed_divergence.taken_position[player_index] = position;
 		distributed_divergence.taken_host_position[player_index] = object->object.position;
+		if (leash)
+			distributed_accepted[player_index].transition_leash_time = now;
 		/* (a new anchor: the first, one a second on, or after a jump) */
 		if (!distributed_accepted[player_index].valid ||
 			now - distributed_accepted[player_index].host_time >= PREDICTION_ANCHOR_TICKS)
@@ -2505,9 +3665,12 @@ static void distributed_take_prediction(
 			distributed_accepted[player_index].time = distributed_predictions[player_index].time;
 			distributed_accepted[player_index].host_time = now;
 			distributed_accepted[player_index].position = position;
+			distributed_accepted[player_index].vehicle_index = NONE;
 		}
 		distributed_accepted[player_index].taken_host_time = now;
 		distributed_accepted[player_index].taken_host_position = object->object.position;
+		distributed_accepted[player_index].taken_air_unit_index = unit_index;
+		distributed_accepted[player_index].taken_air_vehicle = distributed_air_part_vehicle(state);
 	}
 }
 
@@ -2522,8 +3685,38 @@ than it climbs or jumps; its velocity is no faster. A teleporter moves the
 host's own unit too, further than it moves since the last taken: it is
 measured from where the host has it only, a new anchor (as it is after a
 new life, or a ride). */
+static boolean distributed_prediction_rides(
+	short player_index,
+	long unit_index)
+{
+	struct vehicle_riding_state host;
+
+	return (unit_index != NONE && biped_riding_get_state(unit_index, &host) && host.ticks > 0) ||
+		distributed_predictions[player_index].state.deck_present;
+}
+
+/* a pending rider take supplies its own glide, including the vehicle pass's write */
+boolean distributed_rider_prediction_pending(
+	short player_index,
+	long unit_index)
+{
+	if (game_connection() != _game_connection_network_server || !distributed_machines.in_tick ||
+		player_index < 0 || player_index >= MAXIMUM_TRACKED_PLAYERS ||
+		!distributed_rider_pass[player_index] || !distributed_predictions[player_index].valid ||
+		mcc_script_effects_host_movement())
+	{
+		return FALSE;
+	}
+	return unit_index != NONE &&
+		distributed_living_unit(distributed_player(player_index)) == unit_index &&
+		distributed_predictions[player_index].state.unit_index == unit_index &&
+		object_get(unit_index)->object.parent_object_index == NONE &&
+		unit_get(unit_index)->unit.player_index != NONE &&
+		network_coop_player_has_structure_bsp(unit_get(unit_index)->unit.player_index);
+}
+
 static void distributed_apply_predictions(
-	void)
+	boolean riders)
 {
 	short player_index;
 
@@ -2532,37 +3725,48 @@ static void distributed_apply_predictions(
 		struct distributed_unit_state const *state = &distributed_predictions[player_index].state;
 		struct distributed_on_foot_bound bound;
 		long unit_index;
+		struct vehicle_riding_state host;
+		real_vector3d frame_velocity = { 0.0f, 0.0f, 0.0f };
 
+		if (distributed_rider_pass[player_index] != riders)
+			continue;
+		/* (only writes before this player's rider pass can leave the glide to its take) */
+		if (riders)
+			distributed_rider_pass[player_index] = FALSE;
+		unit_index = distributed_living_unit(distributed_player(player_index));
+		if (unit_index != NONE && object_get(unit_index)->object.parent_object_index != NONE)
+			unit_index = NONE;
 		if (!distributed_predictions[player_index].valid && !distributed_accepted[player_index].valid &&
 			distributed_host_speeds[player_index].unit_index == NONE)
 		{
 			continue;
 		}
-		unit_index = distributed_living_unit(distributed_player(player_index));
-		if (unit_index != NONE && object_get(unit_index)->object.parent_object_index != NONE)
-			unit_index = NONE;
 		if (distributed_accepted[player_index].valid && distributed_accepted[player_index].unit_index != unit_index)
 			distributed_accepted[player_index].valid = FALSE;
 		/* (how fast it may go, a tick, what the host's tick did to its own
 		copy noted before the client's word is taken; riding or dead, noted
 		afresh on foot) */
 		if (unit_index != NONE)
-			distributed_on_foot_bound(player_index, unit_index, &bound);
+		{
+			if (biped_riding_get_state(unit_index, &host) && host.ticks > 0)
+				frame_velocity = host.velocity;
+			distributed_on_foot_bound(player_index, unit_index, &frame_velocity, &bound);
+		}
 		else
 			distributed_host_speeds[player_index].unit_index = NONE;
 		if (distributed_predictions[player_index].valid)
 		{
-			distributed_predictions[player_index].valid = FALSE;
-			distributed_predictions[player_index].taken_host_time = NONE;
 			/* (of the unit it has now: not one of a life before; and not
 			from a co-op client still loading the host's BSP, whose player
 			falls there with no floor under it) */
-			if (unit_index != NONE && unit_index == state->unit_index &&
+			boolean eligible = unit_index != NONE && unit_index == state->unit_index &&
 				unit_get(unit_index)->unit.player_index != NONE &&
-				network_coop_player_has_structure_bsp(unit_get(unit_index)->unit.player_index))
-			{
+				network_coop_player_has_structure_bsp(unit_get(unit_index)->unit.player_index);
+
+			distributed_predictions[player_index].valid = FALSE;
+			distributed_predictions[player_index].taken_host_time = NONE;
+			if (eligible)
 				distributed_take_prediction(player_index, unit_index, &bound);
-			}
 		}
 		/* (what the host's next tick starts from) */
 		if (unit_index != NONE)
@@ -2570,6 +3774,7 @@ static void distributed_apply_predictions(
 			struct object_datum *object = object_get(unit_index);
 
 			distributed_host_speeds[player_index].velocity = object->object.translational_velocity;
+			distributed_host_speeds[player_index].frame_velocity = frame_velocity;
 			if (object->object.position.z > distributed_host_speeds[player_index].top_height)
 				distributed_host_speeds[player_index].top_height = object->object.position.z;
 		}
@@ -2578,6 +3783,7 @@ static void distributed_apply_predictions(
 
 /* (a client) the host's word on a player's unit */
 static void distributed_handle_unit_state(
+	long host_time,
 	struct distributed_unit_state const *state)
 {
 	struct player_datum *player = distributed_player(state->player_index);
@@ -2601,6 +3807,7 @@ static void distributed_handle_unit_state(
 			state->killing_player_index : NONE;
 		death->friendly_fire = TEST_FLAG(state->flags, _distributed_unit_friendly_fire_bit);
 		death->killed_by_vehicle = TEST_FLAG(state->flags, _distributed_unit_killed_by_vehicle_bit);
+		death->killed_by_biped = !alive && TEST_FLAG(state->flags, _distributed_unit_killed_by_biped_bit);
 	}
 	unit_index = distributed_living_unit(player);
 	if (!alive)
@@ -2621,6 +3828,7 @@ static void distributed_handle_unit_state(
 	}
 	if (state->player_index < MAXIMUM_TRACKED_PLAYERS)
 		distributed_deaths[state->player_index].dead_since = NONE;
+	network_objects_expect_live_unit(state->unit_index);
 	/* spawned on the host: the host's unit is the player's here too, once
 	this machine has it (network_objects.c) */
 	if (state->unit_index == NONE || !network_objects_client_has(state->unit_index) ||
@@ -2636,10 +3844,11 @@ static void distributed_handle_unit_state(
 		network_player_attach_unit(player_index, state->unit_index);
 		/* (a unit of a life this machine missed the end of, no player's
 		now: unit_kill_no_statistics is for players' units only) */
-		if (unit_index != NONE && unit_index != state->unit_index)
+		if (unit_index != NONE && unit_index != state->unit_index && !mcc_script_effects_preserve_body())
 			unit_kill(unit_index);
 	}
 	unit_index = state->unit_index;
+	distributed_scripted_pose_apply(unit_get(unit_index), state);
 	/* the seat it rides: a client's own player's, once it has ridden
 	otherwise for longer than its prediction takes to reach the host and
 	come back (a player within the tracked ones, as players.c's datums are) */
@@ -2695,8 +3904,7 @@ static void distributed_handle_unit_state(
 			distributed_correct_own_unit(player, unit_index, state);
 		else
 		{
-			distributed_apply_state(unit_index, state, &state->position, REMOTE_CORRECTION_TOLERANCE,
-				REMOTE_BLEND_DISTANCE, 0.0f, 0.0f);
+			distributed_apply_remote_unit(unit_index, state);
 		}
 		/* moved further than a step at once (the host's teleporter sent
 		it): on the teleporter it lands on, as a teleporter leaves the
@@ -2713,6 +3921,7 @@ static void distributed_handle_unit_state(
 
 /* (a client) the host's word on every player's unit */
 static void distributed_handle_unit_states(
+	long host_time,
 	byte const *data,
 	byte const *end,
 	short count)
@@ -2727,7 +3936,7 @@ static void distributed_handle_unit_states(
 		if (!size)
 			break;
 		data += size;
-		distributed_handle_unit_state(&state);
+		distributed_handle_unit_state(host_time, &state);
 	}
 }
 
@@ -2826,6 +4035,8 @@ static void distributed_handle_inputs(
 			continue;
 		/* (the sticks and the trigger no further than a controller's) */
 		action = input->action;
+		/* Only the defined input bits are accepted; forced-off wins. */
+		action.control_flags &= 0x1FFFFUL;
 		action.throttle.i = PIN(action.throttle.i, -1.0f, 1.0f);
 		action.throttle.j = PIN(action.throttle.j, -1.0f, 1.0f);
 		action.primary_trigger = PIN(action.primary_trigger, 0.0f, 1.0f);
@@ -3354,7 +4565,10 @@ void network_distributed_player_killed(
 		death->friendly_fire = *friendly_fire;
 		death->killed_by_vehicle = *killing_player_index == NONE && killing_object &&
 			killing_object->object.type == _object_type_vehicle;
+		death->killed_by_biped = *killing_player_index == NONE && killing_object &&
+			killing_object->object.type == _object_type_biped;
 		distributed_statistics_due = TRUE;
+		server_event_player_killed(*killing_player_index, *killing_object_index, dead_player_index, *friendly_fire);
 	}
 	else if (game_connection() == _game_connection_network_client && death->valid)
 	{
@@ -3378,13 +4592,28 @@ void network_distributed_player_killed(
 	}
 }
 
+/* (a client) whether the host says that a biped no player's, an actor,
+killed this player: this machine may not have the one that did it */
+boolean network_distributed_player_killed_by_biped(
+	long dead_player_index)
+{
+	short dead_absolute_index = (short)DATUM_INDEX_TO_ABSOLUTE_INDEX(dead_player_index);
+
+	return game_connection() == _game_connection_network_client &&
+		dead_absolute_index >= 0 && dead_absolute_index < MAXIMUM_TRACKED_PLAYERS &&
+		distributed_deaths[dead_absolute_index].valid &&
+		distributed_deaths[dead_absolute_index].killing_player_index == NONE &&
+		distributed_deaths[dead_absolute_index].killed_by_biped;
+}
+
 /* (a client) the host's word on how a player died, with the damage that
 killed them (network_damage.c), before this machine's copy dies */
 void distributed_set_death(
 	short dead_player_index,
 	byte killing_player_index,
 	boolean friendly_fire,
-	boolean killed_by_vehicle)
+	boolean killed_by_vehicle,
+	boolean killed_by_biped)
 {
 	struct distributed_death *death;
 
@@ -3395,6 +4624,7 @@ void distributed_set_death(
 	death->killing_player_index = killing_player_index != NO_PLAYER ? killing_player_index : NONE;
 	death->friendly_fire = friendly_fire;
 	death->killed_by_vehicle = killed_by_vehicle;
+	death->killed_by_biped = killed_by_biped;
 }
 
 /* (the host) how a player died, for the damage that killed them */
@@ -3402,7 +4632,8 @@ boolean distributed_get_death(
 	short dead_player_index,
 	byte *killing_player_index,
 	boolean *friendly_fire,
-	boolean *killed_by_vehicle)
+	boolean *killed_by_vehicle,
+	boolean *killed_by_biped)
 {
 	struct distributed_death const *death;
 
@@ -3412,6 +4643,7 @@ boolean distributed_get_death(
 	*killing_player_index = death->killing_player_index != NONE ? (byte)death->killing_player_index : NO_PLAYER;
 	*friendly_fire = death->friendly_fire;
 	*killed_by_vehicle = death->killed_by_vehicle;
+	*killed_by_biped = death->killed_by_biped;
 	return death->valid;
 }
 
@@ -3703,42 +4935,39 @@ static void distributed_send_game_state(
 
 /* ---------- the game */
 
-/* a new map loading (game.c), before any of the new game's messages can
-apply: nothing sent or had yet */
-void network_distributed_new_game(
-	void)
+/* Predictions, delayed effects and send caches belong to one world, even
+when a checkpoint restores the same object handles. Connection identity,
+permissions, round trips and the host's current roster do not. */
+static void distributed_reset_checkpoint_state(boolean reset_received_times)
 {
-	short sender;
-	short type;
-	short player_index;
+	short sender, type, player_index;
 
 	distributed_last_sent_time = NONE;
 	csmemset(distributed_deaths, 0, sizeof(distributed_deaths));
 	csmemset(distributed_seat_disagreements, 0, sizeof(distributed_seat_disagreements));
 	csmemset(distributed_predictions, 0, sizeof(distributed_predictions));
 	csmemset(distributed_accepted, 0, sizeof(distributed_accepted));
-	csmemset(distributed_host_speeds, 0, sizeof(distributed_host_speeds));
-	csmemset(distributed_round_trips, 0, sizeof(distributed_round_trips));
-	csmemset(distributed_input_facings, 0, sizeof(distributed_input_facings));
-	csmemset(distributed_client_clocks, 0, sizeof(distributed_client_clocks));
-	csmemset(distributed_client_identities, 0, sizeof(distributed_client_identities));
-	distributed_identity_sent = FALSE;
+	for (player_index = 0; player_index < MAXIMUM_TRACKED_PLAYERS; player_index++)
 	{
-		short machine_index;
-
-		for (machine_index = 0; machine_index < HALO_PORT_MAXIMUM_NETWORK_MACHINES; machine_index++)
-			distributed_client_clocks[machine_index].window_tick = NONE;
+		distributed_accepted[player_index].taken_air_unit_index = NONE;
+		distributed_accepted[player_index].taken_air_vehicle = NONE;
 	}
+	csmemset(distributed_host_speeds, 0, sizeof(distributed_host_speeds));
+	csmemset(distributed_input_facings, 0, sizeof(distributed_input_facings));
 	csmemset(distributed_seen, 0, sizeof(distributed_seen));
 	csmemset(distributed_viewers, 0, sizeof(distributed_viewers));
 	csmemset(distributed_sends, 0, sizeof(distributed_sends));
-	/* (none sent: every player's the first time) */
+	csmemset(distributed_host_states, 0, sizeof(distributed_host_states));
+	csmemset(distributed_host_actions, 0, sizeof(distributed_host_actions));
 	csmemset(distributed_sent_statistics, 0, sizeof(distributed_sent_statistics));
 	distributed_statistics_cursor = 0;
+	distributed_statistics_due = TRUE;
 	distributed_game_state_checksum = 0;
-	distributed_game_state_postgame = 0;
 	distributed_game_state_time = NONE;
 	distributed_host_update_number = NONE;
+	distributed_sent_structure_bsp_index = NONE;
+	distributed_pickup_count = 0;
+	distributed_machines.valid = FALSE;
 	for (player_index = 0; player_index < MAXIMUM_TRACKED_PLAYERS; player_index++)
 	{
 		distributed_deaths[player_index].dead_since = NONE;
@@ -3746,19 +4975,22 @@ void network_distributed_new_game(
 		distributed_sent_units[player_index].unit_index = NONE;
 		distributed_sent_units[player_index].vehicle_index = NONE;
 		distributed_sent_units[player_index].seat_index = NONE;
+		distributed_predictions[player_index].taken_host_time = NONE;
+		distributed_host_speeds[player_index].unit_index = NONE;
+		distributed_player_machines[player_index] = NONE;
+		distributed_divergence.taken_time[player_index] = NONE;
+		distributed_divergence.taken_host_time[player_index] = NONE;
+		distributed_divergence.input_time[player_index] = NONE;
 	}
 	for (sender = 0; sender < MAXIMUM_SENDERS; sender++)
 	{
 		distributed_batches[sender].size = 0;
-		for (type = 0; type < NUMBER_OF_DISTRIBUTED_MESSAGES; type++)
-			distributed_received_times[sender][type] = NONE;
-		distributed_sender_times[sender] = NONE;
-	}
-	for (player_index = 0; player_index < MAXIMUM_TRACKED_PLAYERS; player_index++)
-	{
-		distributed_predictions[player_index].taken_host_time = NONE;
-		distributed_host_speeds[player_index].unit_index = NONE;
-		distributed_player_machines[player_index] = NONE;
+		if (reset_received_times)
+		{
+			distributed_sender_times[sender] = NONE;
+			for (type = 0; type < NUMBER_OF_DISTRIBUTED_MESSAGES; type++)
+				distributed_received_times[sender][type] = NONE;
+		}
 	}
 	for (sender = 0; sender < MAXIMUM_LOCAL_PLAYERS; sender++)
 	{
@@ -3768,6 +5000,74 @@ void network_distributed_new_game(
 			distributed_own_positions[sender][type].unit_index = NONE;
 		}
 	}
+	update_queues_distributed_reset();
+}
+
+static void distributed_advance_checkpoint(void)
+{
+	/* Unsigned rollover is defined; zero remains the unbound client state. */
+	if (++distributed_host_epoch == 0)
+		++distributed_host_epoch;
+	distributed_checkpoint_epoch = distributed_host_epoch;
+}
+
+static void distributed_restore_checkpoint(void)
+{
+	distributed_reset_checkpoint_state(TRUE);
+	network_objects_discard_client_effects();
+	network_objects_reverted();
+	network_damage_new_game();
+	network_actors_new_game();
+	network_coop_reset_recovery();
+}
+
+void network_distributed_reverted(void)
+{
+	long machines[HALO_PORT_MAXIMUM_NETWORK_MACHINES];
+	short count, index;
+
+	if (game_connection() != _game_connection_network_server || !network_coop_active())
+		return;
+	distributed_advance_checkpoint();
+	distributed_restore_checkpoint();
+	count = distributed_client_machines(machines, NUMBEROF(machines));
+	/* A snapshot may also broadcast creates/deletes. Every loaded client
+	must receive the boundary before the first snapshot is constructed. */
+	for (index = 0; index < count; index++)
+		distributed_checkpoint_to_machine(machines[index]);
+	network_objects_host_reverted();
+}
+
+/* a new map loading (game.c), before any of the new game's messages can
+apply: nothing sent or had yet */
+void network_distributed_new_game(
+	void)
+{
+	short type;
+	short player_index;
+
+	if (game_connection() == _game_connection_network_server)
+		distributed_advance_checkpoint();
+	else
+		distributed_checkpoint_epoch = 0;
+	distributed_checkpoint_synchronized = FALSE;
+
+	csmemset(&distributed_divergence, 0, sizeof(distributed_divergence));
+	distributed_reset_checkpoint_state(TRUE);
+	csmemset(distributed_round_trips, 0, sizeof(distributed_round_trips));
+	csmemset(distributed_client_clocks, 0, sizeof(distributed_client_clocks));
+	csmemset(distributed_client_identities, 0, sizeof(distributed_client_identities));
+	distributed_identity_sent = FALSE;
+	csmemset(distributed_client_builds, 0, sizeof(distributed_client_builds));
+	csmemset(distributed_client_build_known, 0, sizeof(distributed_client_build_known));
+	distributed_build_sent = FALSE;
+	{
+		short machine_index;
+
+		for (machine_index = 0; machine_index < HALO_PORT_MAXIMUM_NETWORK_MACHINES; machine_index++)
+			distributed_client_clocks[machine_index].window_tick = NONE;
+	}
+	distributed_game_state_postgame = 0;
 	distributed_own_round_trip = 0.0f;
 	csmemset(distributed_player_pings, 0xFF, sizeof(distributed_player_pings));
 	distributed_own_ping_valid = FALSE;
@@ -3781,26 +5081,17 @@ void network_distributed_new_game(
 		distributed_tick_sent_times[type].time = NONE;
 	csmemset(distributed_machine_players, 0xFF, sizeof(distributed_machine_players));
 	distributed_machines.in_tick = FALSE;
-	distributed_machines.valid = FALSE;
 	distributed_host_time = NONE;
 	distributed_statistics_due = FALSE;
-	distributed_pickup_count = 0;
-	/* (the tests' drift figures: none taken, no input had, of this game) */
-	csmemset(&distributed_divergence, 0, sizeof(distributed_divergence));
-	for (player_index = 0; player_index < MAXIMUM_TRACKED_PLAYERS; player_index++)
-	{
-		distributed_divergence.taken_time[player_index] = NONE;
-		distributed_divergence.taken_host_time[player_index] = NONE;
-		distributed_divergence.input_time[player_index] = NONE;
-	}
-	/* (each player's latest input: player_queues_new.c) */
-	update_queues_distributed_reset();
 	network_objects_new_game();
 	network_damage_new_game();
 	network_actors_new_game();
 	network_coop_new_game();
-	network_aim_assist_reset();
+	network_host_policy_reset();
 	network_votekick_new_game();
+	network_afk_new_game();
+	network_map_vote_reset();
+	network_lobby_reset();
 }
 
 /* after each tick (game_time.c) */
@@ -3833,8 +5124,18 @@ void network_distributed_tick(
 		decided first: the damage goes where the players it hurt do), and a
 		kill's statistics before the kill, so that a client announcing it
 		counts it (a double kill, a killing spree) */
-		profile_scope(distributed_tick_apply_predictions_section, distributed_apply_predictions();)
+		{
+			short player_index;
+
+			for (player_index = 0; player_index < MAXIMUM_TRACKED_PLAYERS; player_index++)
+			{
+				distributed_rider_pass[player_index] = distributed_prediction_rides(player_index,
+					distributed_living_unit(distributed_player(player_index)));
+			}
+		}
+		profile_scope(distributed_tick_apply_predictions_section, distributed_apply_predictions(FALSE);)
 		profile_scope(distributed_tick_apply_vehicle_predictions_section, network_objects_apply_vehicle_predictions();)
+		profile_scope(distributed_tick_apply_predictions_section, distributed_apply_predictions(TRUE);)
 		profile_scope(distributed_tick_objects_host_tick_section, network_objects_host_tick();)
 		profile_scope(distributed_tick_plan_players_section, distributed_host_plan_players();)
 		profile_scope(distributed_tick_damage_host_tick_section, network_damage_host_tick();)
@@ -3860,6 +5161,7 @@ void network_distributed_tick(
 		if (game_time_get() % GAME_STATE_INTERVAL_TICKS == 0)
 			profile_scope(distributed_tick_send_game_state_section, distributed_send_game_state(NONE);)
 		network_votekick_host_tick();
+		network_afk_host_tick();
 	}
 	else if (connection == _game_connection_network_client)
 	{
@@ -3971,6 +5273,9 @@ static boolean distributed_message_stale(
 	case _distributed_message_coop_screen_effect:
 	case _distributed_message_coop_device_states:
 	case _distributed_message_votekick_status:
+	case _distributed_message_mcc_grenades:
+	case _distributed_message_mcc_campaign:
+	case _distributed_message_mcc_object_names:
 		break;
 	default:
 		return FALSE;
@@ -4001,10 +5306,87 @@ void distributed_send_notice(
 		length = MAXIMUM_NOTICE_LENGTH - 1;
 	csmemset(&message, 0, sizeof(message));
 	csmemcpy(message.text, text, length);
-	console_warning("%s", message.text);
+	/* (the host's own players see it as the clients' do: network_chat.c) */
+	network_chat_host_notice(message.text);
 	error(_error_log, "%s", message.text);
 	distributed_send(&message, _distributed_message_notice, 0, (word)(sizeof(message.header) + length + 1),
 		_distributed_to_clients_reliably);
+}
+
+/* a run of kills' line, as the announcer names it (game_engine.c's
+messages), with the player's name for its "%s"; NULL for a single kill */
+static char const *distributed_multiple_kills_line(
+	short multiple_kills)
+{
+	if (multiple_kills >= 4)
+		return "%s got a Killtacular!";
+	if (multiple_kills == 3)
+		return "%s got a Triple Kill!";
+	if (multiple_kills == 2)
+		return "%s got a Double Kill!";
+	return NULL;
+}
+
+/* kills in a row's line, as the announcer names it: a Killing Spree at five,
+Running Riot at each five more; NULL between */
+static char const *distributed_kills_in_a_row_line(
+	short kills_in_a_row)
+{
+	if (kills_in_a_row == 5)
+		return "%s is on a Killing Spree!";
+	if (kills_in_a_row > 5 && kills_in_a_row % 5 == 0)
+		return "%s is Running Riot!";
+	return NULL;
+}
+
+/* a line about a player: the player's name as the chat writes it in ASCII
+(player_name_character_ascii: a Latin letter without its mark, '?' for what
+has none) in the line's "%s" */
+static void distributed_kills_text(
+	wchar_t const *name,
+	short length,
+	char const *line,
+	char *text,
+	long size)
+{
+	char plain[16];
+	long count = 0;
+	short index;
+
+	for (index = 0; index < length && name[index] && count + 1 < (long)sizeof(plain); index++)
+		plain[count++] = player_name_character_ascii(name[index]);
+	plain[count] = 0;
+	snprintf(text, size, line, plain);
+}
+
+/* (the host) a player's line among everyone's chat lines, where the chat is
+shown */
+static void distributed_announce_kills(
+	long player_index,
+	char const *line)
+{
+	struct player_datum *player;
+	char text[64];
+
+	if (!line || game_connection() != _game_connection_network_server || player_index == NONE)
+		return;
+	player = player_get(player_index);
+	distributed_kills_text(player->name, (short)NUMBEROF(player->name), line, text, sizeof(text));
+	network_chat_host_say(text);
+}
+
+void distributed_announce_multiple_kills(
+	long player_index,
+	short multiple_kills)
+{
+	distributed_announce_kills(player_index, distributed_multiple_kills_line(multiple_kills));
+}
+
+void distributed_announce_kills_in_a_row(
+	long player_index,
+	short kills_in_a_row)
+{
+	distributed_announce_kills(player_index, distributed_kills_in_a_row_line(kills_in_a_row));
 }
 
 /* (the host) ... on one client's console only, or (NONE) the host's own */
@@ -4025,7 +5407,7 @@ void distributed_send_notice_to_machine(
 	csmemcpy(message.text, text, length);
 	if (machine_index == NONE)
 	{
-		console_warning("%s", message.text);
+		network_chat_host_notice(message.text);
 		return;
 	}
 	distributed_send_to_machine_reliably(machine_index, &message, _distributed_message_notice, 0,
@@ -4093,6 +5475,74 @@ void distributed_client_send_identity(
 		_distributed_to_host_reliably);
 }
 
+/* keeps of text what a build's field may hold: printable ASCII, and line
+ends where lines says; ended, and its trailing spaces and line ends left
+out (another machine's text is untrusted) */
+static void distributed_build_text(
+	char *destination,
+	size_t size,
+	char const *source,
+	boolean lines)
+{
+	size_t length = 0;
+	size_t index;
+
+	for (index = 0; source[index] && length < size - 1; index++)
+	{
+		char character = source[index];
+
+		if ((character >= ' ' && character <= '~') || (lines && character == '\n'))
+			destination[length++] = character;
+	}
+	while (length > 0 && (destination[length - 1] == ' ' || destination[length - 1] == '\n'))
+		length--;
+	destination[length] = 0;
+}
+
+/* (a client) its build, to the host: once a machine the host takes
+messages of (its ready sent), once a game */
+void distributed_client_send_build(
+	void)
+{
+	struct
+	{
+		struct distributed_message_header header;
+		struct distributed_client_build build;
+	} message;
+	char flavor[DISTRIBUTED_CLIENT_BUILD_FLAVOR_SIZE];
+	char repository[DISTRIBUTED_CLIENT_BUILD_REPOSITORY_SIZE];
+	char version[DISTRIBUTED_CLIENT_BUILD_VERSION_SIZE];
+	char mods[DISTRIBUTED_CLIENT_BUILD_MODS_SIZE];
+	long number;
+
+	if (distributed_build_sent)
+		return;
+	csmemset(&message, 0, sizeof(message));
+	main_build_identity(&number, flavor, sizeof(flavor), repository, sizeof(repository), version, sizeof(version));
+	port_mods_list(mods, sizeof(mods));
+	snprintf(message.build.number, sizeof(message.build.number), "%ld", number);
+	distributed_build_text(message.build.flavor, sizeof(message.build.flavor), flavor, FALSE);
+	distributed_build_text(message.build.repository, sizeof(message.build.repository), repository, FALSE);
+	distributed_build_text(message.build.version, sizeof(message.build.version), version, FALSE);
+	distributed_build_text(message.build.mods, sizeof(message.build.mods), mods, TRUE);
+	distributed_build_sent = TRUE;
+	distributed_send(&message, _distributed_message_client_build, 1, (word)sizeof(message),
+		_distributed_to_host_reliably);
+}
+
+boolean distributed_machine_client_build(
+	long machine_index,
+	struct distributed_client_build *build)
+{
+	if (machine_index < 0 || machine_index >= HALO_PORT_MAXIMUM_NETWORK_MACHINES ||
+		!distributed_client_build_known[machine_index])
+	{
+		return FALSE;
+	}
+	*build = distributed_client_builds[machine_index];
+	return TRUE;
+}
+
 /* (the host) a client machine's address (host byte order) as it really is:
 an internet play peer's endpoint for its stand-in in 100.64.0.0/10 (p2p.c,
 which numbers the stand-in from the peer's identifier: a peer makes a new
@@ -4119,16 +5569,23 @@ unsigned long distributed_machine_real_address(
 }
 
 /* (the host) a client machine's address as text: its real one, for an
-internet play peer's stand-in (p2p.c). Whole, for the host's own CHEATERS_FILE
-and BANS_FILE, which match on it: never for the log (log_address.h) */
+internet play peer's stand-in (p2p.c; an IPv6 peer's /64). Whole, for the
+host's own CHEATERS_FILE and BANS_FILE, which match on it: never for the
+log (log_address.h) */
 static void distributed_address_text(
 	unsigned long address,
 	char *text,
 	long size)
 {
 	/* 100.64.0.0/10: an internet play peer's, by its real address */
-	if ((address & 0xFFC00000) == 0x64400000 && distributed_real_address(address))
-		address = distributed_real_address(address);
+	if ((address & 0xFFC00000) == 0x64400000)
+	{
+		unsigned long network = (address >> 24) | ((address >> 8) & 0xFF00) | ((address << 8) & 0xFF0000) |
+			(address << 24);
+
+		if (p2p_peer_endpoint_text(network, text, (int)size))
+			return;
+	}
 	if (address)
 	{
 		snprintf(text, size, "%lu.%lu.%lu.%lu", (address >> 24) & 255, (address >> 16) & 255, (address >> 8) & 255,
@@ -4163,21 +5620,94 @@ static void distributed_printable(
 	destination[length] = 0;
 }
 
+/* (the host) a client machine's Discord account: a verified one's (it showed
+a pass that checked: network_link.c), else the one it told (only of a
+machine in a game, unless any_time), kept to what is allowed; TRUE if it is
+verified */
+static boolean distributed_machine_discord(
+	long machine_index,
+	char *discord_id,
+	long discord_id_size,
+	char *discord_name,
+	long discord_name_size,
+	boolean any_time)
+{
+	discord_id[0] = 0;
+	discord_name[0] = 0;
+	if (machine_index < 0 || machine_index >= HALO_PORT_MAXIMUM_NETWORK_MACHINES)
+		return FALSE;
+	if (network_link_machine_verified(machine_index, discord_id, discord_id_size, discord_name, discord_name_size))
+		return TRUE;
+	if (any_time || game_in_progress())
+	{
+		p2p_discord_sanitize(discord_id, (int)discord_id_size, distributed_client_identities[machine_index].discord_id,
+			0);
+		p2p_discord_sanitize(discord_name, (int)discord_name_size,
+			distributed_client_identities[machine_index].discord_name, 1);
+	}
+	return FALSE;
+}
+
+boolean network_distributed_machine_discord(
+	long machine_index,
+	char *discord_id,
+	long discord_id_size,
+	char *discord_name,
+	long discord_name_size)
+{
+	return distributed_machine_discord(machine_index, discord_id, discord_id_size, discord_name, discord_name_size,
+		TRUE);
+}
+
 /* (the host) a line in a list of players (CHEATERS_FILE, BANS_FILE): when,
 their address, Discord user and names, and why; separated by tabs, each
 part kept to the characters allowed and their lengths (what a player could
 tell: their Discord user and names). The Discord user of the machine at
 the index, if it is one in the game (NONE: none) */
+static boolean distributed_write_record(
+	char const *file_name,
+	char const *address,
+	char const *hardware_id,
+	char const *discord_id,
+	char const *discord_name,
+	boolean discord_verified,
+	char const *names,
+	char const *reason,
+	unsigned long until);
+
 static void distributed_write_player_record(
 	char const *file_name,
 	char const *address,
 	long machine_index,
 	char const *names,
-	char const *reason)
+	char const *reason,
+	unsigned long until)
 {
 	char discord_id[DISCORD_ID_SIZE] = "";
 	char discord_name[DISCORD_NAME_SIZE] = "";
 	char hardware_id[40] = "";
+	boolean verified = distributed_machine_discord(machine_index, discord_id, sizeof(discord_id), discord_name,
+		sizeof(discord_name), FALSE);
+
+	if (machine_index >= 0 && machine_index < HALO_PORT_MAXIMUM_NETWORK_MACHINES)
+		p2p_hardware_id_sanitize(hardware_id, 33, network_game_server_machine_hardware_id(machine_index));
+	distributed_write_record(file_name, address, hardware_id, discord_id, discord_name, verified, names, reason, until);
+}
+
+/* (the host) the line itself: its parts as distributed_write_player_record
+says (a hardware id, a Discord id or name empty for none; the Discord
+account a verified one, or as the machine told it); TRUE if it was written */
+static boolean distributed_write_record(
+	char const *file_name,
+	char const *address,
+	char const *hardware_id,
+	char const *discord_id,
+	char const *discord_name,
+	boolean discord_verified,
+	char const *names,
+	char const *reason,
+	unsigned long until)
+{
 	char kept_names[96];
 	char kept_reason[96];
 	char kept_address[32];
@@ -4185,15 +5715,8 @@ static void distributed_write_player_record(
 	time_t now = time(NULL);
 	struct tm *local = localtime(&now);
 	FILE *file;
+	boolean written;
 
-	if (machine_index >= 0 && machine_index < HALO_PORT_MAXIMUM_NETWORK_MACHINES && game_in_progress())
-	{
-		p2p_discord_sanitize(discord_id, sizeof(discord_id), distributed_client_identities[machine_index].discord_id, 0);
-		p2p_discord_sanitize(discord_name, sizeof(discord_name),
-			distributed_client_identities[machine_index].discord_name, 1);
-	}
-	if (machine_index >= 0 && machine_index < HALO_PORT_MAXIMUM_NETWORK_MACHINES)
-		p2p_hardware_id_sanitize(hardware_id, 33, network_game_server_machine_hardware_id(machine_index));
 	distributed_printable(kept_names, sizeof(kept_names), names);
 	distributed_printable(kept_reason, sizeof(kept_reason), reason);
 	distributed_printable(kept_address, sizeof(kept_address), address);
@@ -4203,16 +5726,24 @@ static void distributed_write_player_record(
 	if (!file)
 	{
 		error(_error_log, "could not open %s to add a player to it", file_name);
-		return;
+		return FALSE;
 	}
-	/* (the Discord user as the machine told it, which it may say is anyone's:
-	marked so) */
-	fprintf(file, "%s\tip=%s\thwid=%s\tdiscord_username=%s%s\tdiscord_id=%s%s\tplayers=%s\treason=%s\n", when,
+	/* (the Discord user as the machine told it, which it may say is anyone's,
+	marked so; a verified one's, a pass that checked, not: network_distributed_banned
+	matches it) */
+	fprintf(file, "%s\tip=%s\thwid=%s\tdiscord_username=%s%s\tdiscord_id=%s%s\tplayers=%s\treason=%s", when,
 		kept_address, hardware_id[0] ? hardware_id : "none",
-		discord_name[0] ? discord_name : "none", discord_name[0] ? " (self-reported)" : "",
-		discord_id[0] ? discord_id : "none", discord_id[0] ? " (self-reported)" : "",
+		discord_name[0] ? discord_name : "none", discord_name[0] && !discord_verified ? " (self-reported)" : "",
+		discord_id[0] ? discord_id : "none", discord_id[0] && !discord_verified ? " (self-reported)" : "",
 		kept_names, kept_reason);
-	fclose(file);
+	/* (a ban for a while: its end, in seconds since 1970; a line without one
+	is for ever) */
+	if (until)
+		fprintf(file, "\tuntil=%lu", until);
+	fputc('\n', file);
+	written = !ferror(file);
+	written = fclose(file) == 0 && written;
+	return written;
 }
 
 /* (the host) a player dropped for cheating: in CHEATERS_FILE, and banned
@@ -4225,45 +5756,103 @@ static void distributed_log_cheater(
 	char address[32];
 
 	distributed_machine_address_text(machine_index, address, sizeof(address));
-	distributed_write_player_record(CHEATERS_FILE, address, machine_index, names, reason);
-	distributed_write_player_record(BANS_FILE, address, machine_index, names, reason);
+	distributed_write_player_record(CHEATERS_FILE, address, machine_index, names, reason, 0);
+	distributed_write_player_record(BANS_FILE, address, machine_index, names, reason, 0);
+}
+
+/* (the host: a dedicated server's ban command, server_commands.c) the next
+ban's reason and end (seconds since 1970; 0: for ever), for its line */
+static char distributed_next_ban_reason[96];
+static unsigned long distributed_next_ban_until;
+/* (sv_ban_address's: the next ban's line written already) */
+static boolean distributed_next_ban_unrecorded;
+
+void network_distributed_ban_details(
+	char const *reason,
+	unsigned long until)
+{
+	snprintf(distributed_next_ban_reason, sizeof(distributed_next_ban_reason), "%s", reason ? reason : "");
+	distributed_next_ban_until = until;
+}
+
+void network_distributed_ban_unrecorded(
+	boolean unrecorded)
+{
+	distributed_next_ban_unrecorded = unrecorded;
+}
+
+boolean network_distributed_ban_record(
+	char const *address,
+	char const *hardware_id,
+	char const *discord_id,
+	char const *names,
+	char const *reason,
+	unsigned long until)
+{
+	char kept_hardware_id[40];
+	char kept_discord_id[DISCORD_ID_SIZE];
+
+	p2p_hardware_id_sanitize(kept_hardware_id, 33, hardware_id);
+	p2p_discord_sanitize(kept_discord_id, sizeof(kept_discord_id), discord_id ? discord_id : "", 0);
+	return distributed_write_record(BANS_FILE, address, kept_hardware_id, kept_discord_id, "", kept_discord_id[0] != 0,
+		names, reason, until);
 }
 
 /* (the host: network_server_manager.c) whether a machine of this address
-(host byte order; an internet play peer's by its real one) is banned: its
-address one of BANS_FILE's (each line's "ip=", which a host may add or
-take out by hand) */
+(host byte order; an internet play peer's by its real one), hardware id or
+verified Discord account (its id; empty: none) is banned: its address one
+of BANS_FILE's (each line's "ip=", which a host may add or take out by
+hand), its hardware id, or its account a line's verified one (a
+"discord_id=" without "(self-reported)" after it) */
 boolean network_distributed_banned(
 	unsigned long address,
-	char const *hardware_id)
+	char const *hardware_id,
+	char const *discord_id)
 {
 	char text[32];
 	char line[512];
 	char kept_hardware_id[40];
+	char kept_discord_id[DISCORD_ID_SIZE];
 	FILE *file;
 	boolean banned = FALSE;
+	size_t length, hardware_id_length, discord_id_length;
 
 	p2p_hardware_id_sanitize(kept_hardware_id, 33, hardware_id);
+	p2p_discord_sanitize(kept_discord_id, sizeof(kept_discord_id), discord_id ? discord_id : "", 0);
+	discord_id_length = csstrlen(kept_discord_id);
 	if (address)
 		distributed_address_text(address, text, sizeof(text));
 	else
 		text[0] = 0;
+	length = csstrlen(text);
+	hardware_id_length = csstrlen(kept_hardware_id);
 	file = fopen(BANS_FILE, "r");
 	if (!file)
 		return FALSE;
 	while (!banned && fgets(line, sizeof(line), file))
 	{
-		char const *ip = strstr(line, "ip=");
+		char const *ip = strstr(line, "\tip=");
 		char const *hwid = strstr(line, "hwid=");
-		size_t length = csstrlen(text);
-		size_t hardware_id_length = csstrlen(kept_hardware_id);
+		char const *until = strstr(line, "\tuntil=");
 
-		/* (the whole address: 1.2.3.4 is not 1.2.3.45) */
-		if (length && ip && !strncmp(ip + 3, text, length) &&
-			(ip[3 + length] == '\t' || ip[3 + length] == '\n' || ip[3 + length] == '\r' ||
-				ip[3 + length] == ' ' || ip[3 + length] == 0))
+		/* (a ban for a while that has ended) */
+		if (until && strtoul(until + 7, NULL, 10) <= (unsigned long)time(NULL))
+			continue;
+		ip = ip ? ip + 1 : strstr(line, "ip=");
+
+		/* (the whole address: 1.2.3.4 is not 1.2.3.45; an IPv6 /64 however
+		a person wrote it, p2p_peer_endpoint_text's way or another) */
+		if (length && ip)
 		{
-			banned = TRUE;
+			char const *value = ip + 3;
+			size_t value_length = strcspn(value, "\t\n\r ");
+			char normal[64];
+
+			if (p2p_address_text_normal(value, (int)value_length, normal, sizeof(normal)) ?
+				!strcmp(normal, text) : value_length == length && !strncmp(value, text, length))
+			{
+				banned = TRUE;
+			}
 		}
 		/* (or the whole hardware id) */
 		if (hardware_id_length && hwid && !strncmp(hwid + 5, kept_hardware_id, hardware_id_length) &&
@@ -4273,6 +5862,20 @@ boolean network_distributed_banned(
 		{
 			banned = TRUE;
 		}
+		/* (or the whole verified Discord id, which a line has without
+		"(self-reported)": what a machine said of itself is never matched,
+		since anyone could say it) */
+		if (discord_id_length)
+		{
+			char const *discord = strstr(line, "\tdiscord_id=");
+
+			if (discord && !strncmp(discord + 12, kept_discord_id, discord_id_length) &&
+				(discord[12 + discord_id_length] == '\t' || discord[12 + discord_id_length] == '\n' ||
+					discord[12 + discord_id_length] == '\r' || discord[12 + discord_id_length] == 0))
+			{
+				banned = TRUE;
+			}
+		}
 	}
 	fclose(file);
 	return banned;
@@ -4281,8 +5884,9 @@ boolean network_distributed_banned(
 /* (the host: network_server_manager.c, its ban command) a machine banned
 by the host: its line in BANS_FILE, and every machine told (the Discord
 user of the machine at the index, if it is one in the game; its address,
-host byte order) */
-void network_distributed_ban(
+host byte order). The ban's end (network_distributed_ban_details: 0, for
+ever) */
+unsigned long network_distributed_ban(
 	long machine_index,
 	unsigned long address,
 	char const *names)
@@ -4293,16 +5897,20 @@ void network_distributed_ban(
 	char discord_name[DISCORD_NAME_SIZE] = "";
 	char discord[DISCORD_ID_SIZE + DISCORD_NAME_SIZE + 16] = "";
 	char notice[MAXIMUM_NOTICE_LENGTH];
+	unsigned long until = distributed_next_ban_until;
 
 	distributed_address_text(address, text, sizeof(text));
-	distributed_write_player_record(BANS_FILE, text, machine_index, names, "banned by the host");
-	distributed_printable(kept_names, sizeof(kept_names), names);
-	if (game_in_progress() && machine_index >= 0 && machine_index < HALO_PORT_MAXIMUM_NETWORK_MACHINES)
+	if (!distributed_next_ban_unrecorded)
 	{
-		p2p_discord_sanitize(discord_id, sizeof(discord_id), distributed_client_identities[machine_index].discord_id, 0);
-		p2p_discord_sanitize(discord_name, sizeof(discord_name),
-			distributed_client_identities[machine_index].discord_name, 1);
+		distributed_write_player_record(BANS_FILE, text, machine_index, names,
+			distributed_next_ban_reason[0] ? distributed_next_ban_reason : "banned by the host", until);
 	}
+	distributed_next_ban_reason[0] = 0;
+	distributed_next_ban_until = 0;
+	distributed_next_ban_unrecorded = FALSE;
+	distributed_printable(kept_names, sizeof(kept_names), names);
+	distributed_machine_discord(machine_index, discord_id, sizeof(discord_id), discord_name, sizeof(discord_name),
+		FALSE);
 	if (discord_id[0] || discord_name[0])
 		snprintf(discord, sizeof(discord), " (Discord: %s, %s)", discord_name, discord_id);
 	snprintf(notice, sizeof(notice), "%s%s banned by the host", kept_names, discord);
@@ -4314,6 +5922,7 @@ void network_distributed_ban(
 		console_warning("%s", notice);
 		error(_error_log, "%s", notice);
 	}
+	return until;
 }
 
 /* (the host: network_server_manager.c, its kick command) players kicked by
@@ -4349,6 +5958,8 @@ static void distributed_note_client_clock(
 	unsigned long now = system_milliseconds();
 	unsigned long elapsed;
 
+	/* MCC clocks include only host-approved speed changes. Other maps use wall time. */
+	now = mcc_game_speed_clock(now);
 	if (machine_index < 0 || machine_index >= HALO_PORT_MAXIMUM_NETWORK_MACHINES)
 		return;
 	clock = &distributed_client_clocks[machine_index];
@@ -4397,10 +6008,8 @@ static void distributed_note_client_clock(
 				char text[MAXIMUM_NOTICE_LENGTH];
 
 				distributed_machine_player_names(machine_index, names, sizeof(names));
-				p2p_discord_sanitize(discord_id, sizeof(discord_id),
-					distributed_client_identities[machine_index].discord_id, 0);
-				p2p_discord_sanitize(discord_name, sizeof(discord_name),
-					distributed_client_identities[machine_index].discord_name, 1);
+				distributed_machine_discord(machine_index, discord_id, sizeof(discord_id), discord_name,
+					sizeof(discord_name), TRUE);
 				if (discord_id[0] || discord_name[0])
 					snprintf(discord, sizeof(discord), " (Discord: %s, %s)", discord_name, discord_id);
 				snprintf(reason, sizeof(reason), "speed hack (game ran %.2f times as fast)", rate);
@@ -4408,6 +6017,7 @@ static void distributed_note_client_clock(
 					names, discord, rate);
 				distributed_send_notice(text);
 				distributed_log_cheater(machine_index, names, reason);
+				server_event_speed_hack(machine_index, names, rate, ahead, "kicked");
 			}
 			network_game_server_kick_machine(machine_index, TRUE);
 			clock->fast_windows = 0;
@@ -4434,7 +6044,8 @@ static void distributed_note_client_clock(
 				snprintf(reason, sizeof(reason), "unverified speed hack (its datagrams only, not dropped: "
 					"game ran %.2f times as fast)", rate);
 				distributed_machine_address_text(machine_index, address, sizeof(address));
-				distributed_write_player_record(CHEATERS_FILE, address, machine_index, names, reason);
+				distributed_write_player_record(CHEATERS_FILE, address, machine_index, names, reason, 0);
+				server_event_speed_hack(machine_index, names, rate, ahead, "unverified");
 				clock->logged_unverified = TRUE;
 			}
 		}
@@ -4458,6 +6069,81 @@ not overtaken by the newer damage sent with the ticks since
 (distributed_message_stale) */
 static boolean distributed_handling_batch;
 
+/* Only the host's ordered boundary can change worlds. A new datagram may
+overtake it, and an old reliable kill may trail newer state in its old
+world: neither is authority to adopt a different epoch. */
+static boolean distributed_message_epoch_valid(
+	long machine_index,
+	struct distributed_message_header const *header,
+	word size)
+{
+	if (header->type == _distributed_message_checkpoint)
+	{
+		if (machine_index != NONE || game_connection() != _game_connection_network_client ||
+			network_connection_last_read_was_unreliable() || distributed_handling_batch ||
+			size != sizeof(*header) || header->count != 0 || header->checkpoint_epoch == 0)
+			return FALSE;
+		if (distributed_checkpoint_epoch != 0 &&
+			(long)(header->checkpoint_epoch - distributed_checkpoint_epoch) <= 0)
+			return FALSE;
+		distributed_checkpoint_epoch = header->checkpoint_epoch;
+		distributed_checkpoint_synchronized = FALSE;
+		distributed_restore_checkpoint();
+		/* Initial ready can precede the boundary. Its identity/build may
+		have gone with epoch zero and been refused by the host. */
+		distributed_identity_sent = FALSE;
+		distributed_build_sent = FALSE;
+		return FALSE;
+	}
+	/* A late joiner does not yet know the epoch. Readiness may request the
+	current boundary/snapshot, within the existing host resend rate limit;
+	it cannot change the epoch or authorize predictions and hit reports. */
+	if (header->type == _distributed_message_client_ready)
+		return game_connection() == _game_connection_network_server &&
+			machine_index >= 0 && machine_index < HALO_PORT_MAXIMUM_NETWORK_MACHINES &&
+			distributed_handling_stream_message && !distributed_handling_batch &&
+			size == sizeof(*header) && header->count <= 1;
+	if (distributed_checkpoint_epoch == 0 || header->checkpoint_epoch != distributed_checkpoint_epoch)
+		return FALSE;
+	if (game_connection() == _game_connection_network_client)
+	{
+		if (machine_index != NONE)
+			return FALSE;
+		if (header->type == _distributed_message_object_changes &&
+			(network_connection_last_read_was_unreliable() || distributed_handling_batch))
+			return FALSE;
+		if (header->type == _distributed_message_objects_synchronized)
+		{
+			if (network_connection_last_read_was_unreliable() || distributed_handling_batch ||
+				size != sizeof(*header) || header->count != 0)
+				return FALSE;
+			if (!distributed_checkpoint_synchronized)
+			{
+				/* The client still simulates during transfer. Retire hits,
+				projectiles and delayed effects produced by those provisional
+				replicas before gameplay resumes. Keep the ordered snapshot's
+				receive times: older same-epoch datagrams must remain stale. */
+				network_objects_discard_client_effects();
+				network_damage_new_game();
+				distributed_reset_checkpoint_state(FALSE);
+				/* These producers remember a send before the common sender
+				can suppress it during an incomplete snapshot. */
+				distributed_identity_sent = FALSE;
+				distributed_build_sent = FALSE;
+			}
+			distributed_checkpoint_synchronized = TRUE;
+		}
+		/* A current-world kill may overtake the live description in the
+		initial snapshot. Apply gameplay only after its ordered end marker;
+		otherwise that description could resurrect the newly killed copy. */
+		if (!distributed_checkpoint_synchronized)
+			return header->type == _distributed_message_object_changes ||
+				(header->type == _distributed_message_inventories &&
+					!network_connection_last_read_was_unreliable() && !distributed_handling_batch);
+	}
+	return TRUE;
+}
+
 /* a message of the distributed kind; machine_index is the sender's on the
 host, NONE on a client */
 void network_distributed_handle_message(
@@ -4471,14 +6157,34 @@ void network_distributed_handle_message(
 	word entry_size;
 
 	/* (voice chat's, in the lobby too: network_voice.c) */
-	if (network_aim_assist_handles_message(message, size))
+	if (network_host_policy_handles_message(message, size))
 	{
-		network_aim_assist_handle_message(machine_index, message, size);
+		network_host_policy_handle_message(machine_index, message, size);
 		return;
 	}
 	if (network_voice_handles_message(message, size))
 	{
 		network_voice_handle_message(machine_index, message, size);
+		return;
+	}
+	if (mcc_load_network_handles_message(message, size))
+	{
+		mcc_load_network_handle_message(machine_index, message, size, machine_index != NONE ?
+			distributed_handling_stream_message : !network_connection_last_read_was_unreliable());
+		return;
+	}
+	/* MCC validation has its own bounded hold, independent of file sharing. */
+	if (mcc_admission_handles_message(message, size))
+	{
+		mcc_admission_handle_message(machine_index, message, size, machine_index != NONE ?
+			distributed_handling_stream_message : !network_connection_last_read_was_unreliable());
+		return;
+	}
+	/* (MCC package sharing's, the same way: mcc_share.c) */
+	if (mcc_share_game_handles_message(message, size))
+	{
+		mcc_share_game_handle_message(machine_index, message, size, machine_index != NONE ?
+			distributed_handling_stream_message : !network_connection_last_read_was_unreliable());
 		return;
 	}
 	/* (map sharing's, in the lobby too, over the host's connection alone:
@@ -4489,10 +6195,36 @@ void network_distributed_handle_message(
 			distributed_handling_stream_message : !network_connection_last_read_was_unreliable());
 		return;
 	}
+	if (network_lobby_handles_message(message, size))
+	{
+		if (!distributed_handling_batch && (machine_index != NONE ?
+			distributed_handling_stream_message : !network_connection_last_read_was_unreliable()))
+			network_lobby_handle_message(machine_index, message, size);
+		return;
+	}
+	/* (a dedicated server's map vote's, in the lobby too, over the host's
+	connection alone: network_map_vote.c) */
+	if (network_map_vote_handles_message(message, size))
+	{
+		network_map_vote_handle_message(machine_index, message, size, machine_index != NONE ?
+			distributed_handling_stream_message : !network_connection_last_read_was_unreliable());
+		return;
+	}
+	/* (the text chat's in the lobby, over the host's connection alone:
+	network_chat.c) */
+	if (network_chat_handles_lobby_message(message, size))
+	{
+		network_chat_handle_lobby_message(machine_index, message, size, machine_index != NONE ?
+			distributed_handling_stream_message : !network_connection_last_read_was_unreliable());
+		return;
+	}
 	/* (none between games: loading, or in the menus) */
 	if (size < sizeof(header) || !game_in_progress())
 		return;
 	csmemcpy(&header, message, sizeof(header));
+	/* MCC messages never execute in an ordinary OpenCE session, even in a batch. */
+	if (header.type >= _distributed_message_mcc_grenades && !mcc_cache_tags_loaded())
+		return;
 	/* a tick's messages in one: each as if it came alone */
 	if (header.type == _distributed_message_batch)
 	{
@@ -4531,6 +6263,15 @@ void network_distributed_handle_message(
 	case _distributed_message_unit_states: entry_size = DISTRIBUTED_UNIT_STATE_MINIMUM_SIZE; break;
 	case _distributed_message_player_statistics: entry_size = sizeof(struct distributed_player_statistics); break;
 	case _distributed_message_pings: entry_size = sizeof(struct distributed_player_ping); break;
+	case _distributed_message_mcc_grenades: entry_size = mcc_network_inventory_entry_size(); break;
+	case _distributed_message_mcc_campaign: entry_size = mcc_network_campaign_entry_size(); break;
+	case _distributed_message_mcc_game_speed:
+		/* A clock command is host-only and ordered, never accepted from datagrams. */
+		if (machine_index != NONE || network_connection_last_read_was_unreliable() ||
+			header.count != 1 || size != sizeof(header) + sizeof(real)) return;
+		entry_size = sizeof(real);
+		break;
+	case _distributed_message_mcc_object_names: entry_size = mcc_object_names_entry_size(); break;
 	case _distributed_message_actor_states: entry_size = network_actors_entry_size(); break;
 	case _distributed_message_structure_bsp: entry_size = sizeof(struct distributed_structure_bsp); break;
 	case _distributed_message_coop_presentation: entry_size = network_coop_presentation_entry_size(); break;
@@ -4553,12 +6294,15 @@ void network_distributed_handle_message(
 	case _distributed_message_player_inputs: entry_size = sizeof(struct distributed_player_input); break;
 	case _distributed_message_relayed_actions: entry_size = DISTRIBUTED_RELAYED_ACTION_MINIMUM_SIZE; break;
 	case _distributed_message_game_state:
+	case _distributed_message_checkpoint:
 	case _distributed_message_objects_synchronized:
 	case _distributed_message_notice:
 	case _distributed_message_client_ready: entry_size = 0; break;
 	case _distributed_message_client_identity: entry_size = sizeof(struct distributed_client_identity); break;
+	case _distributed_message_client_build: entry_size = sizeof(struct distributed_client_build); break;
 	case _distributed_message_damage_events:
-	case _distributed_message_hit_reports: entry_size = network_damage_entry_size(header.type); break;
+	case _distributed_message_hit_reports:
+	case _distributed_message_fire_origins: entry_size = network_damage_entry_size(header.type); break;
 	default: entry_size = network_objects_entry_size(header.type); break;
 	}
 	if (header.type == 0 || header.type >= NUMBER_OF_DISTRIBUTED_MESSAGES ||
@@ -4590,6 +6334,7 @@ void network_distributed_handle_message(
 	anyone can send as from it, they are not its) */
 	if ((header.type == _distributed_message_client_ready ||
 			header.type == _distributed_message_client_identity ||
+			header.type == _distributed_message_client_build ||
 			header.type == _distributed_message_hit_reports) &&
 		!distributed_handling_stream_message)
 	{
@@ -4601,12 +6346,14 @@ void network_distributed_handle_message(
 	case _distributed_message_player_prediction:
 	case _distributed_message_client_ready:
 	case _distributed_message_client_identity:
+	case _distributed_message_client_build:
 	case _distributed_message_hit_reports:
 	case _distributed_message_vehicle_prediction:
 	case _distributed_message_player_inputs:
 	case _distributed_message_coop_skip_vote:
 	case _distributed_message_votekick:
 	case _distributed_message_chat_up:
+	case _distributed_message_fire_origins:
 		if (machine_index == NONE || game_connection() != _game_connection_network_server)
 			return;
 		/* (heard from: the latency meter's connection problem) */
@@ -4618,7 +6365,12 @@ void network_distributed_handle_message(
 			return;
 		break;
 	}
-	if (!distributed_message_time_bounded(machine_index, header.game_time,
+	if (!distributed_message_epoch_valid(machine_index, &header, size))
+		return;
+	/* Readiness can name an earlier world; it requests the current boundary
+	but supplies no clock or simulation evidence for that world. */
+	if (header.type != _distributed_message_client_ready &&
+		!distributed_message_time_bounded(machine_index, header.game_time,
 		machine_index == NONE ? !network_connection_last_read_was_unreliable() : distributed_handling_stream_message))
 	{
 		return;
@@ -4638,7 +6390,7 @@ void network_distributed_handle_message(
 	}
 	/* (the host: a client's clock, by its messages' ticks; and its players'
 	predictions not taken while its game runs fast) */
-	if (machine_index != NONE)
+	if (machine_index != NONE && header.type != _distributed_message_client_ready)
 	{
 		distributed_note_client_clock(machine_index, header.game_time);
 		if ((header.type == _distributed_message_player_prediction ||
@@ -4656,7 +6408,8 @@ void network_distributed_handle_message(
 			(byte const *)message + size, header.count);
 		break;
 	case _distributed_message_unit_states:
-		distributed_handle_unit_states((byte const *)entries, (byte const *)message + size, header.count);
+		distributed_handle_unit_states(header.game_time, (byte const *)entries, (byte const *)message + size,
+			header.count);
 		break;
 	case _distributed_message_actor_states:
 		network_actors_handle_states(entries, header.count);
@@ -4744,11 +6497,23 @@ void network_distributed_handle_message(
 	case _distributed_message_inventories:
 		network_objects_handle_inventories(entries, header.count);
 		break;
+	case _distributed_message_mcc_grenades:
+		mcc_network_handle_inventories(entries, header.count);
+		break;
+	case _distributed_message_mcc_campaign:
+		mcc_network_handle_campaign(entries, header.count);
+		break;
+	case _distributed_message_mcc_game_speed:
+		mcc_game_speed_receive(entries, header.count);
+		break;
+	case _distributed_message_mcc_object_names:
+		mcc_object_names_receive(entries, header.count, header.game_time);
+		break;
 	case _distributed_message_object_changes:
 		network_objects_handle_changes(entries, header.count);
 		break;
 	case _distributed_message_object_states:
-		network_objects_handle_states(entries, header.count);
+		network_objects_handle_states(entries, header.count, header.game_time);
 		break;
 	case _distributed_message_game_state:
 		game_engine_read_network_state((byte const *)entries, size - sizeof(header));
@@ -4758,8 +6523,10 @@ void network_distributed_handle_message(
 		break;
 	case _distributed_message_client_identity:
 		/* (a client's Discord user, as it tells it: kept only of what is
-		allowed, whatever it sent) */
-		if (header.count >= 1 && machine_index >= 0 && machine_index < HALO_PORT_MAXIMUM_NETWORK_MACHINES)
+		allowed, whatever it sent; a machine whose pass checked is its
+		verified account's, and what it tells is not taken: network_link.c) */
+		if (header.count >= 1 && machine_index >= 0 && machine_index < HALO_PORT_MAXIMUM_NETWORK_MACHINES &&
+			!network_link_machine_verified(machine_index, NULL, 0, NULL, 0))
 		{
 			struct distributed_client_identity identity;
 
@@ -4770,6 +6537,41 @@ void network_distributed_handle_message(
 				sizeof(distributed_client_identities[machine_index].discord_id), identity.discord_id, 0);
 			p2p_discord_sanitize(distributed_client_identities[machine_index].discord_name,
 				sizeof(distributed_client_identities[machine_index].discord_name), identity.discord_name, 1);
+		}
+		break;
+	case _distributed_message_client_build:
+		/* (a client's build, as it tells it: its text kept printable, and
+		said once in the log) */
+		if (header.count >= 1 && machine_index >= 0 && machine_index < HALO_PORT_MAXIMUM_NETWORK_MACHINES)
+		{
+			struct distributed_client_build told;
+			struct distributed_client_build *kept = &distributed_client_builds[machine_index];
+			char names[64];
+			char mods[DISTRIBUTED_CLIENT_BUILD_MODS_SIZE];
+			long index;
+
+			csmemcpy(&told, entries, sizeof(told));
+			told.number[sizeof(told.number) - 1] = 0;
+			told.flavor[sizeof(told.flavor) - 1] = 0;
+			told.repository[sizeof(told.repository) - 1] = 0;
+			told.version[sizeof(told.version) - 1] = 0;
+			told.mods[sizeof(told.mods) - 1] = 0;
+			distributed_build_text(kept->number, sizeof(kept->number), told.number, FALSE);
+			distributed_build_text(kept->flavor, sizeof(kept->flavor), told.flavor, FALSE);
+			distributed_build_text(kept->repository, sizeof(kept->repository), told.repository, FALSE);
+			distributed_build_text(kept->version, sizeof(kept->version), told.version, FALSE);
+			distributed_build_text(kept->mods, sizeof(kept->mods), told.mods, TRUE);
+			distributed_client_build_known[machine_index] = TRUE;
+			distributed_machine_player_names(machine_index, names, sizeof(names));
+			snprintf(mods, sizeof(mods), "%s", kept->mods);
+			for (index = 0; mods[index]; index++)
+			{
+				if (mods[index] == '\n')
+					mods[index] = ';';
+			}
+			platform_log("network: machine %ld (%s) plays %s, from %s; mods: %s", machine_index,
+				names[0] ? names : "no player yet", kept->version[0] ? kept->version : "a build it does not name",
+				kept->repository[0] ? kept->repository : "a repository it does not name", mods[0] ? mods : "none");
 		}
 		break;
 	case _distributed_message_notice:
@@ -4788,7 +6590,9 @@ void network_distributed_handle_message(
 			if (text[index] < 32 || text[index] > 126)
 				text[index] = '?';
 		}
-		console_warning("%s", text);
+		/* (shown whatever game.console_log says, which keeps the console's
+		own lines off the screen by default: the chat's notices) */
+		network_chat_host_notice(text);
 		error(_error_log, "the host: %s", text);
 		break;
 	}
@@ -4798,8 +6602,10 @@ void network_distributed_handle_message(
 
 		/* (its count 1: the client asks again, having failed to make one of
 		the host's objects) */
-		network_aim_assist_send_policy(machine_index);
+		network_host_policy_send(machine_index);
 		network_objects_client_asked(machine_index, header.count != 0);
+		/* (the client accepts chat settings after the snapshot's end marker) */
+		network_chat_send_config(machine_index);
 		/* (a machine new at its index, which may have joined the game in
 		progress: every player's statistics and the game type's state, after
 		the objects it names) */
@@ -4815,6 +6621,9 @@ void network_distributed_handle_message(
 		break;
 	case _distributed_message_hit_reports:
 		network_damage_handle_reports(machine_index, entries, header.count);
+		break;
+	case _distributed_message_fire_origins:
+		network_damage_handle_fire_origins(machine_index, entries, header.count);
 		break;
 	case _distributed_message_vehicle_prediction:
 		network_objects_handle_vehicle_prediction(machine_index, entries, header.count);

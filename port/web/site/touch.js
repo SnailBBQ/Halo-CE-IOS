@@ -26,6 +26,7 @@ window.HaloTouch = (() => {
   const STATE = 20;
   const PRESSES = 27;
   const LOOK = 44;
+  const HAS_TOUCHSCREEN = 50;
   // touch_input.c's _touch_scene_* bits
   const SCENE_KNOWN = 1;
   const SCENE_MENUS = 2;
@@ -57,7 +58,7 @@ window.HaloTouch = (() => {
     { bit: 10, button: 4, name: 'Black', x: 438, y: 490, radius: 29 },
     { bit: 6, button: 12, name: 'Start', x: 570, y: 36, radius: 28 },
     { bit: 4, button: 13, name: 'Back', x: 390, y: 36, radius: 28 },
-    { bit: 11, button: 8, name: 'Up', x: 100, y: 237, radius: 25 },
+    { bit: 11, button: 8, name: 'Chat', x: 100, y: 237, radius: 25 },
     { bit: 12, button: 9, name: 'Down', x: 100, y: 335, radius: 25 },
     { bit: 13, button: 10, name: 'Left', x: 51, y: 286, radius: 25 },
     { bit: 14, button: 11, name: 'Right', x: 149, y: 286, radius: 25 },
@@ -284,6 +285,7 @@ window.HaloTouch = (() => {
     if (!module || !module._web_state || !module.HEAPU32) return;
     words = new Int32Array(module.HEAPU32.buffer);
     base = module._web_state() >> 2;
+    Atomics.store(words, base + HAS_TOUCHSCREEN, navigator.maxTouchPoints > 0 ? 1 : 0);
     overlay = element;
     overlay.textContent = '';
     for (const control of CONTROLS) {

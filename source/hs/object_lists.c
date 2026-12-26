@@ -60,6 +60,7 @@ symbols in this file:
 #include "errors.h"
 #include "data.h"
 #include "reference_lists.h"
+#include "objects/objects.h" /* port: object_try_and_get, for deleted objects */
 
 /* ---------- constants */
 
@@ -70,6 +71,8 @@ enum
 	player */
 	MAXIMUM_OBJECT_LISTS_PER_MAP = HALO_PORT_MAXIMUM_OBJECT_LISTS_PER_MAP,
 	MAXIMUM_LISTED_OBJECTS_PER_MAP = HALO_PORT_MAXIMUM_LISTED_OBJECTS_PER_MAP,
+	/* port: list provenance; does not change the header's size. */
+	_object_list_players_bit = 0,
 };
 
 /* ---------- macros */
@@ -77,6 +80,9 @@ enum
 /* ---------- structures */
 
 /* ---------- prototypes */
+
+/* port: lists step over objects deleted since they were made */
+static long object_list_skip_deleted(long object_index, long *reference_index);
 
 /* ---------- globals */
 
@@ -131,10 +137,24 @@ long object_list_new(
 	{
 		struct object_list_header_datum* list = object_list_header_get(list_index);
 		list->count = 0;
+		list->flags = 0; /* port: a recycled slot has no previous provenance */
 		list->first_reference_index = NONE;
 	}
 
 	return list_index;
+}
+
+/* port: only hs_players marks its completed result. */
+void object_list_mark_players(long list_index)
+{
+	if (list_index != NONE)
+		SET_FLAG(object_list_header_get(list_index)->flags, _object_list_players_bit, TRUE);
+}
+
+boolean object_list_is_players(long list_index)
+{
+	return list_index != NONE &&
+		TEST_FLAG(object_list_header_get(list_index)->flags, _object_list_players_bit);
 }
 
 void object_list_delete(
@@ -164,6 +184,8 @@ void object_list_add(
 		return;
 
 	list = object_list_header_get(object_list_index);
+	/* port: a changed list no longer has hs_players' provenance. */
+	list->flags = 0;
 	reference_list_add(object_list_data, &list->first_reference_index, object_index);
 	list->count++;
 
@@ -174,7 +196,10 @@ long object_list_get_next(
 	long object_list_index,
 	long *reference_index)
 {
-	return reference_list_get_next_datum_index(object_list_data, reference_index);
+	/* port: (object_list_skip_deleted) */
+	return object_list_skip_deleted(
+		reference_list_get_next_datum_index(object_list_data, reference_index),
+		reference_index);
 }
 
 void object_list_add_reference(
@@ -259,9 +284,25 @@ long object_list_get_first(
 	if (object_list_index != NONE)
 	{
 		object_list_get_first_internal(object_list_index, reference_index, index);
+		/* port: (object_list_skip_deleted) */
+		index = object_list_skip_deleted(index, reference_index);
 	}
 
 	return index;
 }
 
 /* ---------- private code */
+
+/* port: a list in a script's global outlives the objects it holds, and its
+entry for a deleted object still has that object's index. Whoever walks the list
+gets the objects that still exist (hs_value_still_exists says why). list_count
+still counts the entries, as it always has. */
+static long object_list_skip_deleted(
+	long object_index,
+	long *reference_index)
+{
+	while (object_index!=NONE && !object_try_and_get(object_index))
+		object_index = reference_list_get_next_datum_index(object_list_data, reference_index);
+
+	return object_index;
+}

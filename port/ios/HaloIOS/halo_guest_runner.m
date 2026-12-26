@@ -7,6 +7,7 @@
 #import "halo_ios_controls.h"
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 #include "halo_guest_exec_bridge.h"
 #include "halo_guest_runtime.h"
@@ -34,6 +35,7 @@
 #include "halo_ios_platform.h"
 #include "halo_hash_native.h"
 #include "halo_geometry_cache.h"
+#include "halo_mcc_host.h"
 #include "halo_crash_report.h"
 #include "halo_scancodes.h"
 #include "halo_launch_state.h"
@@ -56,6 +58,7 @@
 #include "halo_scene_scan_native.h"
 #include "../../include/ios_scene_scan.h"
 #include "../../include/ios_render_scan.h"
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -66,7 +69,7 @@
 /* the guest is linked at 0x90000000 on iOS (.github/workflows/ios.yml), above a 256 MiB Xbox memory window */
 #define HALO_GUEST_IMAGE_BASE UINT32_C(0x90000000)
 #define HALO_GUEST_MAGIC UINT32_C(0x4F4C4148)
-#define HALO_GUEST_ABI_VERSION 2
+#define HALO_GUEST_ABI_VERSION 3
 #define FOUR_GB UINT64_C(0x100000000)
 
 #define PT_LOAD 1
@@ -848,6 +851,25 @@ static int g_profile_list_count;
 static uint32_t g_profile_request;
 static _Atomic(int) g_mods_changed;
 void halo_ios_mods_changed(void){atomic_store(&g_mods_changed,1);}
+static _Atomic(unsigned) g_console_toggles;
+static _Atomic(int) g_console_active;
+static pthread_mutex_t g_console_command_lock=PTHREAD_MUTEX_INITIALIZER;
+static char g_console_command[256];
+static int g_console_command_ready;
+void halo_ios_console_toggle(void){atomic_fetch_add(&g_console_toggles,1);}
+int halo_ios_console_active(void){return atomic_load(&g_console_active);}
+int halo_ios_console_command(const char *command)
+{
+    if(!command)return 0;
+    size_t length=strnlen(command,sizeof(g_console_command));
+    if(!length || length>=sizeof(g_console_command) || strchr(command,'\n') || strchr(command,'\r'))return 0;
+    pthread_mutex_lock(&g_console_command_lock);
+    if(g_console_command_ready){pthread_mutex_unlock(&g_console_command_lock);return 0;}
+    memcpy(g_console_command,command,length+1);
+    g_console_command_ready=1;
+    pthread_mutex_unlock(&g_console_command_lock);
+    return 1;
+}
 static int g_profile_requested;
 int halo_ios_campaign_assets_state(void)
 {
@@ -994,6 +1016,21 @@ static int ios_settings_value(uint32_t index,uint32_t address,uint32_t profile) 
     }
     if(index==UINT32_MAX-6) { /* -7: Settings > Mods changed the mods folder or load_order.toml: the engine applies it, once */
         return atomic_exchange(&g_mods_changed,0);
+    }
+    if(index==UINT32_MAX-11) { /* -12: one requested developer console toggle */
+        return atomic_exchange(&g_console_toggles,0)&1u;
+    }
+    if(index==UINT32_MAX-12) { /* -13: one command, copied to a 256-byte guest buffer */
+        char *guest=gp(address,256);if(!guest)return 0;
+        pthread_mutex_lock(&g_console_command_lock);
+        int ready=g_console_command_ready;
+        if(ready){memcpy(guest,g_console_command,sizeof(g_console_command));g_console_command_ready=0;}
+        pthread_mutex_unlock(&g_console_command_lock);
+        return ready;
+    }
+    if(index==UINT32_MAX-13) { /* -14: guest reports whether Halo's console is open */
+        atomic_store(&g_console_active,profile?1:0);
+        return 0;
     }
     if(index==UINT32_MAX-7) { /* -8: the text chat's line, typed on the phone's keyboard (halo_ios_chat_input); `profile` is 1 and up while typing, 100 when the game ended the line */
         char *guest=gp(address,64);if(!guest || !memchr(guest,0,64))return 0;
@@ -2650,6 +2687,101 @@ static int ios_sdl_set_clipboard_text(uint32_t text)
     return 1;
 }
 
+/* iOS uses its own text fields and touch overlay, not Android's keyboard. */
+static int ios_sdl_text_input(uint32_t window, int type)
+{
+    (void)window; (void)type;
+    return 0;
+}
+
+static int ios_sdl_open_url(uint32_t url_va)
+{
+    char text[2048];
+    if (!ios_copy_guest_string(url_va, text, sizeof(text))) return 0;
+    NSString *string = [NSString stringWithUTF8String:text];
+    NSURL *url = string ? [NSURL URLWithString:string] : nil;
+    if (!url || !([url.scheme.lowercaseString isEqualToString:@"https"] ||
+                  [url.scheme.lowercaseString isEqualToString:@"http"])) return 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+    });
+    return 1;
+}
+
+/* OpenCE's Android rendering policy is overridden in guest_render_policy.c
+ * for the iOS guest; unknown here leaves its other defaults intact. */
+static int ios_android_chip_family(void) { return 0; }
+static int ios_touch_devices(void) { return 0; }
+
+/* The master-server browser and Community Maps ask the native host to fetch a
+ * bounded HTTPS response (guest ABI 3: eight register arguments, the last the
+ * optional "Name: value" request-header lines). All guest buffers are checked
+ * before the request. */
+static int ios_https_get(uint32_t url_va, uint32_t status_va, uint32_t headers_va,
+                         int headers_capacity, uint32_t body_va, int body_capacity,
+                         uint32_t body_size_va, uint32_t request_headers_va)
+{
+    char url_text[2048];
+    char request_text[4096];
+    int *status = gp(status_va, sizeof(*status));
+    int *body_size = gp(body_size_va, sizeof(*body_size));
+    char *headers = headers_capacity > 0 && headers_capacity <= 16384 ? gp(headers_va, headers_capacity) : NULL;
+    char *body = body_capacity > 0 && body_capacity <= 16 * 1024 * 1024 ? gp(body_va, body_capacity) : NULL;
+    if (status) *status = 0;
+    if (body_size) *body_size = 0;
+    if (headers) headers[0] = 0;
+    request_text[0] = 0;
+    if (!status || !body_size || !headers || !body ||
+        !ios_copy_guest_string(url_va, url_text, sizeof(url_text))) return 0;
+    if (request_headers_va && !ios_copy_guest_string(request_headers_va, request_text, sizeof(request_text))) return 0;
+
+    NSString *string = [NSString stringWithUTF8String:url_text];
+    NSURL *url = string ? [NSURL URLWithString:string] : nil;
+    if (!url || ![url.scheme.lowercaseString isEqualToString:@"https"]) return 0;
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.HTTPMethod = @"GET";
+    for (NSString *line in [[NSString stringWithUTF8String:request_text] componentsSeparatedByString:@"\n"]) {
+        NSRange colon = [line rangeOfString:@":"];
+        if (colon.location == NSNotFound || colon.location == 0) continue;
+        NSString *name = [line substringToIndex:colon.location];
+        NSString *value = [[line substringFromIndex:colon.location + 1]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (value.length) [request setValue:value forHTTPHeaderField:name];
+    }
+    __block NSData *answer = nil;
+    __block NSHTTPURLResponse *http = nil;
+    __block NSError *failure = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *request_error) {
+            answer = data;
+            if ([response isKindOfClass:NSHTTPURLResponse.class]) http = (NSHTTPURLResponse *)response;
+            failure = request_error;
+            dispatch_semaphore_signal(done);
+        }];
+    [task resume];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0) {
+        [task cancel];
+        return 0;
+    }
+    if (failure || !http || !answer) return 0;
+    NSMutableString *header_text = [NSMutableString string];
+    for (id key in http.allHeaderFields) {
+        NSString *value = [http.allHeaderFields[key] description];
+        [header_text appendFormat:@"%@: %@\n", key, value];
+    }
+    NSData *header_bytes = [header_text dataUsingEncoding:NSUTF8StringEncoding];
+    if (header_bytes.length >= (NSUInteger)headers_capacity) return 0;
+    memcpy(headers, header_bytes.bytes, header_bytes.length);
+    headers[header_bytes.length] = 0;
+    /* (as the Android host: a body longer than the buffer is cut to it) */
+    NSUInteger count = answer.length > (NSUInteger)body_capacity ? (NSUInteger)body_capacity : answer.length;
+    memcpy(body, answer.bytes, count);
+    *status = (int)http.statusCode;
+    *body_size = (int)count;
+    return 1;
+}
+
 /* The game's key bindings ask for a key's name and for a name's key (halo_scancodes.h). */
 static void ios_sdl_scancode_name(int32_t scancode, uint32_t buffer_va, uint32_t size)
 {
@@ -3019,6 +3151,128 @@ static int ios_posix_set_read_only(uint32_t path_va, int ro)
     return chmod(path, mode);
 }
 
+/* Community Maps downloads (posix_files.c): plain files only, locked, and replaced
+ * or removed only when the file system's stamp still matches the one recorded. */
+#define IOS_DOWNLOAD_STAMP 128
+static int ios_download_stamp_of(const struct stat *info, char *stamp)
+{
+    if (!S_ISREG(info->st_mode) || info->st_nlink != 1) return 0;
+    snprintf(stamp, IOS_DOWNLOAD_STAMP, "file-%llx-%llx-%llx-%llx.%lx-%llx.%lx",
+             (unsigned long long)info->st_dev, (unsigned long long)info->st_ino, (unsigned long long)info->st_size,
+             (unsigned long long)info->st_mtimespec.tv_sec, (unsigned long)info->st_mtimespec.tv_nsec,
+             (unsigned long long)info->st_ctimespec.tv_sec, (unsigned long)info->st_ctimespec.tv_nsec);
+    return 1;
+}
+static int ios_download_stamp_path(const char *path, char *stamp)
+{
+    struct stat info;
+    return !lstat(path, &info) && ios_download_stamp_of(&info, stamp);
+}
+/* only the change time may differ after the file system moves a file within its directory */
+static int ios_download_renamed(const char *path, const char *expected)
+{
+    char stamp[IOS_DOWNLOAD_STAMP];
+    if (!ios_download_stamp_path(path, stamp)) return 0;
+    char *change = strrchr(stamp, '-');
+    return change && !strncmp(stamp, expected, (size_t)(change + 1 - stamp));
+}
+static int ios_posix_plain_entry(uint32_t path_va, int directory)
+{
+    char path[1024];
+    struct stat st;
+    if (!ios_copy_guest_string(path_va, path, sizeof(path)) || lstat(path, &st)) return 0;
+    return directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
+}
+static int ios_posix_download_lock(uint32_t path_va)
+{
+    char path[1024];
+    struct stat info;
+    if (!ios_copy_guest_string(path_va, path, sizeof(path))) return -1;
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0 && !fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_nlink == 1 &&
+        !flock(fd, LOCK_EX | LOCK_NB)) return fd;
+    if (fd >= 0) close(fd);
+    return -1;
+}
+static void ios_posix_download_unlock(int fd)
+{
+    if (fd >= 0) close(fd);
+}
+static int ios_posix_download_identity(int fd, uint32_t path_va, uint32_t identity_va)
+{
+    char path[1024];
+    struct stat info;
+    char *identity = gp(identity_va, IOS_DOWNLOAD_STAMP);
+    if (!identity) return 0;
+    if (fd < 0 && !ios_copy_guest_string(path_va, path, sizeof(path))) return 0;
+    if ((fd >= 0 ? fstat(fd, &info) : lstat(path, &info)) || !S_ISREG(info.st_mode) || info.st_nlink != 1) return 0;
+    snprintf(identity, IOS_DOWNLOAD_STAMP, "file-%llx-%llx",
+             (unsigned long long)info.st_dev, (unsigned long long)info.st_ino);
+    return 1;
+}
+static int ios_posix_download_stamp(uint32_t path_va, uint32_t stamp_va)
+{
+    char path[1024];
+    char *stamp = gp(stamp_va, IOS_DOWNLOAD_STAMP);
+    return stamp && ios_copy_guest_string(path_va, path, sizeof(path)) && ios_download_stamp_path(path, stamp);
+}
+static int ios_posix_publish_file(uint32_t from_va, uint32_t to_va, uint32_t expected_va)
+{
+    char from[1024], to[1024], expected[IOS_DOWNLOAD_STAMP], stamp[IOS_DOWNLOAD_STAMP];
+    if (!ios_copy_guest_string(from_va, from, sizeof(from)) || !ios_copy_guest_string(to_va, to, sizeof(to)) ||
+        !ios_copy_guest_string(expected_va, expected, sizeof(expected))) return 0;
+    if (!ios_download_stamp_path(from, stamp) || strcmp(stamp, expected) ||
+        renamex_np(from, to, RENAME_EXCL)) return 0;
+    /* a replacement at the destination belongs to someone else */
+    return ios_download_renamed(to, expected);
+}
+static int ios_posix_download_restore(uint32_t path_va, uint32_t expected_va)
+{
+    char path[1024], expected[IOS_DOWNLOAD_STAMP], temporary[1100];
+    if (!ios_copy_guest_string(path_va, path, sizeof(path)) ||
+        !ios_copy_guest_string(expected_va, expected, sizeof(expected))) return 0;
+    const char *name = strrchr(path, '/');
+    if (!name || strlen(path) >= 1024) return 0;
+    snprintf(temporary, sizeof(temporary), "%.*s.%s.removing", (int)(name + 1 - path), path, name + 1);
+    if (ios_download_renamed(temporary, expected) && renamex_np(temporary, path, RENAME_EXCL)) return 0;
+    return ios_download_renamed(path, expected);
+}
+static int ios_posix_remove_download(uint32_t path_va, uint32_t expected_va)
+{
+    char path[1024], expected[IOS_DOWNLOAD_STAMP], directory[1024], temporary[96], stamp[IOS_DOWNLOAD_STAMP];
+    struct stat before, after;
+    int removed = 0;
+    if (!ios_copy_guest_string(path_va, path, sizeof(path)) ||
+        !ios_copy_guest_string(expected_va, expected, sizeof(expected)) || strlen(path) >= sizeof(directory)) return 0;
+    strcpy(directory, path);
+    char *name = strrchr(directory, '/');
+    if (!name || strlen(name) > 65) return 0;
+    *name++ = 0;
+    int fd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    /* move the name aside without replacing anything, so that a new file at the original name survives */
+    snprintf(temporary, sizeof(temporary), ".%s.removing", name);
+    if (!fstatat(fd, name, &before, AT_SYMLINK_NOFOLLOW) && ios_download_stamp_of(&before, stamp) &&
+        !strcmp(stamp, expected) && !renameatx_np(fd, name, fd, temporary, RENAME_EXCL)) {
+        if (!fstatat(fd, temporary, &after, AT_SYMLINK_NOFOLLOW) && S_ISREG(after.st_mode) && after.st_nlink == 1 &&
+            before.st_dev == after.st_dev && before.st_ino == after.st_ino && before.st_size == after.st_size &&
+            before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec &&
+            before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec)
+            removed = !unlinkat(fd, temporary, 0);
+        if (!removed) renameatx_np(fd, temporary, fd, name, RENAME_EXCL);
+    }
+    close(fd);
+    return removed;
+}
+/* MCC packages are not loaded or shared on iOS: these desktop-only helpers do nothing. */
+static void ios_posix_mcc_share_set_maps(uint32_t folder_va) { (void)folder_va; }
+static int ios_posix_mcc_share_lock(uint32_t path_va) { (void)path_va; return -1; }
+static int ios_posix_open_file_path(int fd, uint32_t path_va, uint32_t size, int single_link)
+{
+    (void)fd; (void)path_va; (void)size; (void)single_link;
+    return 0;
+}
+
 static int ios_posix_disk_space(uint32_t path_va,
                                 uint32_t free_lo_va,uint32_t free_hi_va,
                                 uint32_t total_lo_va,uint32_t total_hi_va)
@@ -3106,6 +3360,10 @@ static void ios_net_log(const char *line)
 static int ios_posix_socket_last_error(void){return halo_net_last_error();}
 static int ios_posix_minus_one(void){return -1;}
 static int ios_posix_zero_int(void){return 0;}
+/* Android's frame hint has no iOS host equivalent; the iOS display loop owns pacing. */
+static void ios_frame_paced(int64_t interval){(void)interval;}
+/* The iOS chat field is managed by UIKit, not SDL text input. */
+static int ios_sdl_text_input_active(uint32_t window){(void)window;return 0;}
 /* UPnP needs a router library the iOS build does not carry; internet play falls back to STUN. */
 static int ios_posix_upnp_forward(uint32_t port, uint32_t preferred_port, uint32_t external_address, uint32_t external_port, uint32_t error_va, int32_t error_size)
 {
@@ -3221,6 +3479,38 @@ static void *resolve_host_import(const char *name)
     MAP("host_get_tp", ios_host_get_tp);
     MAP("host_set_tp", ios_host_set_tp);
     MAP("host_thread_create", ios_host_thread_create);
+    MAP("host_mcc_memory_reserve", ios_mcc_memory_reserve);
+    MAP("host_mcc_memory_release", ios_mcc_memory_release);
+    MAP("host_mcc_hash_start", ios_mcc_hash_start);
+    MAP("host_mcc_hash_wait", ios_mcc_hash_wait);
+    MAP("host_mcc_hash_cancel", ios_mcc_hash_cancel);
+    MAP("host_sha256_start", ios_sha256_start);
+    MAP("host_sha256_poll", ios_sha256_poll);
+    MAP("host_sha256_cancel", ios_sha256_cancel);
+    MAP("host_steam_open", ios_steam_open);
+    MAP("host_steam_close", ios_steam_close);
+    MAP("host_steam_poll", ios_steam_zero);
+    MAP("host_steam_count", ios_steam_zero);
+    MAP("host_steam_view", ios_steam_zero);
+    MAP("host_steam_first", ios_steam_zero);
+    MAP("host_steam_set_first", ios_steam_set_first);
+    MAP("host_steam_chosen", ios_steam_zero);
+    MAP("host_steam_set_chosen", ios_steam_set_chosen);
+    MAP("host_steam_row", ios_steam_row);
+    MAP("host_steam_details", ios_steam_details);
+    MAP("host_steam_choose", ios_steam_choose);
+    MAP("host_steam_back", ios_steam_zero);
+    MAP("host_steam_picture", ios_steam_picture);
+    MAP("host_steam_text_wanted", ios_steam_text_wanted);
+    MAP("host_steam_text_caption", ios_steam_text_caption);
+    MAP("host_steam_text_typed", ios_steam_text_typed);
+    MAP("host_steam_shared_fetch", ios_steam_shared_fetch);
+    MAP("host_steam_shared_state", ios_steam_unavailable);
+    MAP("host_steam_install_start", ios_steam_install_start);
+    MAP("host_steam_install_status", ios_steam_unavailable);
+    MAP("host_steam_install_progress", ios_steam_install_progress);
+    MAP("host_steam_take_rescan", ios_steam_zero);
+    MAP("host_steam_author", ios_steam_author);
     MAP("host_cache_inflate_init", ios_cache_inflate_init);
     MAP("host_texture_decode_dxt", ios_texture_decode_dxt);
     MAP("host_texture_hash", ios_texture_hash);
@@ -3239,6 +3529,8 @@ static void *resolve_host_import(const char *name)
     MAP("host_crc_checksum", ios_crc_checksum);
     MAP("host_texture_decode_texels", ios_texture_decode_texels);
     MAP("host_frame_phase", ios_frame_phase);
+    MAP("host_frame_paced", ios_frame_paced);
+    MAP("host_sdl_text_input_active", ios_sdl_text_input_active);
     MAP("host_frame_counts", ios_frame_counts);
     MAP("host_silent_advance", ios_silent_advance);
     MAP("host_audio_open", ios_audio_open);
@@ -3287,6 +3579,8 @@ static void *resolve_host_import(const char *name)
     MAP("host_sdl_gl_set_swap_interval", ios_sdl_gl_set_swap_interval);
     MAP("host_sdl_gl_swap_window", ios_sdl_gl_swap_window);
     MAP("host_sdl_poll_event", ios_sdl_poll_event);
+    MAP("host_sdl_text_input", ios_sdl_text_input);
+    MAP("host_sdl_open_url", ios_sdl_open_url);
     MAP("host_sdl_set_clipboard_text", ios_sdl_set_clipboard_text);
     MAP("host_sdl_get_clipboard_text", ios_sdl_get_clipboard_text);
     MAP("host_sdl_scancode_name", ios_sdl_scancode_name);
@@ -3313,6 +3607,7 @@ static void *resolve_host_import(const char *name)
     MAP("host_touch_rumble", ios_touch_rumble);
     MAP("host_touch_scene", ios_touch_scene);
     MAP("host_touch_bindings", ios_touch_bindings);
+    MAP("host_touch_devices", ios_touch_devices);
     MAP("host_sdl_close_gamepad", ios_sdl_close_gamepad);
 
     MAP("host_gl_get_string", ios_gl_get_string);
@@ -3322,6 +3617,8 @@ static void *resolve_host_import(const char *name)
     MAP("host_gl_fence_frame", ios_gl_fence);
     MAP("host_gl_wait_frame", ios_gl_wait);
     MAP("host_android_path", ios_host_android_path);
+    MAP("host_android_chip_family", ios_android_chip_family);
+    MAP("host_https_get", ios_https_get);
 
     if(!strncmp(name,"hostgl_",7))
     {
@@ -3340,7 +3637,24 @@ static void *resolve_host_import(const char *name)
         PMAP("truncate", ios_posix_truncate);
         PMAP("make_directory", ios_posix_make_directory);
         PMAP("set_read_only", ios_posix_set_read_only);
+        PMAP("mcc_preview_read", ios_mcc_preview_read);
+        PMAP("mcc_share_path_safe", ios_mcc_share_path_safe);
+        PMAP("mcc_share_publish", ios_mcc_share_publish);
+        PMAP("mcc_share_open", ios_mcc_share_open);
+        PMAP("mcc_share_close", ios_mcc_share_close);
+        PMAP("mcc_share_remove", ios_mcc_share_remove);
         PMAP("disk_space", ios_posix_disk_space);
+        PMAP("plain_entry", ios_posix_plain_entry);
+        PMAP("download_lock", ios_posix_download_lock);
+        PMAP("download_unlock", ios_posix_download_unlock);
+        PMAP("download_identity", ios_posix_download_identity);
+        PMAP("download_stamp", ios_posix_download_stamp);
+        PMAP("publish_file", ios_posix_publish_file);
+        PMAP("download_restore", ios_posix_download_restore);
+        PMAP("remove_download", ios_posix_remove_download);
+        PMAP("mcc_share_set_maps", ios_posix_mcc_share_set_maps);
+        PMAP("mcc_share_lock", ios_posix_mcc_share_lock);
+        PMAP("open_file_path", ios_posix_open_file_path);
         PMAP("directory_open", ios_posix_directory_open);
         PMAP("directory_next", ios_posix_directory_next);
         PMAP("directory_close", ios_posix_directory_close);
@@ -3350,6 +3664,8 @@ static void *resolve_host_import(const char *name)
         PMAP("register_url_scheme", ios_posix_register_url);
         PMAP("socket_last_error", ios_posix_socket_last_error);
         PMAP("local_ipv4_address", halo_net_local_ipv4);
+        PMAP("local_ipv6_address", halo_net_local_ipv6_address);
+        PMAP("ipv6_address_present", halo_net_ipv6_address_present);
         PMAP("resolve_ipv4", halo_net_resolve_ipv4);
         PMAP("socket", halo_net_socket);
         PMAP("socket_close", halo_net_close);
@@ -3359,6 +3675,9 @@ static void *resolve_host_import(const char *name)
         PMAP("socket_accept", halo_net_accept);
         PMAP("socket_send", halo_net_send);
         PMAP("socket_sendto", halo_net_sendto);
+        PMAP("socket_udp6", halo_net_socket_udp6);
+        PMAP("socket_sendto6", halo_net_socket_sendto6);
+        PMAP("socket_recvfrom6", halo_net_socket_recvfrom6);
         PMAP("socket_recv", halo_net_recv);
         PMAP("socket_recvfrom", halo_net_recvfrom);
         PMAP("socket_shutdown", halo_net_shutdown);
@@ -3373,6 +3692,7 @@ static void *resolve_host_import(const char *name)
         PMAP("upnp_forward_udp", ios_posix_upnp_forward);
         PMAP("user_secret", ios_posix_zero_int); /* none, as on Android: the game then makes its own */
         PMAP("upnp_stop_forwarding_udp", ios_posix_zero_int);
+        PMAP("upnp_cancel", ios_upnp_cancel);
         PMAP("discord_connect", ios_posix_minus_one);
         PMAP("discord_write", ios_posix_minus_one);
         PMAP("discord_read", ios_posix_minus_one);

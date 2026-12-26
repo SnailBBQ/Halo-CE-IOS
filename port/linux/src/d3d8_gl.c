@@ -22,13 +22,30 @@ Conventions carried over from the Xbox:
 */
 
 #include "xgpu.h"
+#include "hud_hires.h"
+#include "flare_visibility.h"
+#include "shader_prepare.h"
+#include "../game/material_prepare.h"
+#include "../game/map_loading.h"
+#include "plasma_model_shader.h"
+#include "modern_shadows.h"
+#ifdef HALO_WINDOWS
+#include "bsp_light_index_batch.h"
+#endif
+#include "plasma_occlusion.h"
+#include "mcc_environment_shader.h"
 #include "sdl_platform.h"
 #include "halo_ui_pointer.h"
 #include "port_config.h"
+#include "loading_widescreen.h"
 #ifdef HALO_IOS_GUEST
 #include "halo_vertex_constants.h"
 #endif
+#include "posix.h"
 #include "main/console.h"
+#ifdef HALO_ANDROID
+#include "../../android/include/android_render_policy.h"
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -44,6 +61,10 @@ Conventions carried over from the Xbox:
 
 void d3d8_surface_initialize(D3DSurface *surface, D3DFORMAT format, unsigned long width, unsigned long height);
 void d3d8_surface_resize(D3DSurface *surface, D3DFORMAT format, unsigned long width, unsigned long height);
+
+/* port/linux/game/stats_log.c: display.stats_log's line names the renderer the
+driver reports */
+void stats_log_set_renderer(const char *vendor, const char *renderer);
 
 #ifdef HALO_GLES
 /* OpenGL ES 3 (port/android/README.md): the desktop formats, enumerants
@@ -68,6 +89,28 @@ and entry points used below that ES lacks */
 struct xgpu_capabilities xgpu_capabilities;
 #endif
 
+/* display.reversed_depth (xgpu.h), as the context was made; never on
+OpenGL ES, which has no glClipControl: its depth from -1 would lose the
+precision near 0 that reversing gains */
+BOOL xgpu_reversed_depth;
+
+/* A record of the device's own (a vertex array, a render target, a
+framebuffer, a program): the renderer cannot go on without it. The web
+build's malloc gives NULL when the heap is full, rather than aborting
+(-sABORTING_MALLOC=0, tools/web_build.py), and WebAssembly does not trap a
+write through it (address 0 is memory), so stop here instead. */
+static void *device_record_new(size_t size)
+{
+	void *record = calloc(1, size);
+
+	if (!record)
+	{
+		fprintf(stderr, "d3d8: out of memory for a %lu byte record\n", (unsigned long)size);
+		abort();
+	}
+	return record;
+}
+
 /* ---------- the screen's width
 
 The Xbox screen is 640x480. The native ports can draw a wider one: 480
@@ -80,12 +123,14 @@ the 3D view simply widens. The menus and full-screen overlays are laid out
 for 640 columns; while they draw (halo_screen_ui_offset), everything shifts
 right to center them.
 
-The desktop also draws at that resolution (platform_screen_mode): render
+The desktop also draws at that resolution (platform_screen_mode), and
+Android at the window's where display.resolution_scaling asks for it: render
 targets the size of the screen get that many pixels (screen_scale), and
 viewports, clears and visibility counts are scaled to match, so the game
-still works in its 480 lines; "original" draws 640x480, scaled up at
-presentation. The width and the scale change only between frames, after one
-is presented (halo_screen_commit). */
+still works in its 480 lines; "75%", "50%" and "25%" draw that part of the
+resolution each way, and "original" (Android's default) the 480 lines, scaled
+up at presentation. The width and the scale change only between frames,
+after one is presented (halo_screen_commit). */
 
 #define SCREEN_HEIGHT 480
 #define SCREEN_MAXIMUM_WIDTH 1920
@@ -183,12 +228,28 @@ static int anti_aliasing(void)
 	return anti_aliasing_values[anti_aliasing_value].mode;
 }
 
+/* display.resolution_scaling's part of the resolution each way: 1 for
+"native", 0.75, 0.5 or 0.25 for "75%", "50%" or "25%", 0 for "original" (the
+Xbox's 480 lines) */
+static float resolution_scaling_part(void)
+{
+	const char *setting = config_string("display.resolution_scaling");
+
+	return !strcmp(setting, "original") ? 0.0f : !strcmp(setting, "75%") ? 0.75f :
+		!strcmp(setting, "50%") ? 0.5f : !strcmp(setting, "25%") ? 0.25f : 1.0f;
+}
+
 static void screen_mode_choose(long *width, float scale[2])
 {
 #ifdef HALO_ANDROID
 	/* display.screen_width, or 0 for the display's shape, which the app
 	passes (port/android/host/host_main.c) */
 	const char *display = getenv("HALO_DISPLAY_WIDTH");
+	/* (the window's size last given, for a window that has none: before it
+	opens, or while the app is away) */
+	static int last_width, last_height;
+	float part = resolution_scaling_part();
+	int display_width = 0, display_height = 0;
 
 	*width = config_integer("display.screen_width");
 #ifdef HALO_IOS_GUEST
@@ -209,9 +270,42 @@ static void screen_mode_choose(long *width, float scale[2])
 	float factor = detail ? (float)atof(detail) : 1.0f;
 	/* Whitelist scales so malformed settings cannot request an unbounded target. */
 	if (factor == 1.5f || factor == 2.0f || factor == 2.25f) scale[0] = scale[1] = factor;
+#else
+	/* display.resolution_scaling: "original" draws the 480 lines, which the
+	display blit scales up; "native" the window's pixels; "75%", "50%" or
+	"25%" that part of them each way. The picture keeps its shape: a width
+	of another (display.screen_width) is letterboxed. */
+	if (part <= 0.0f)
+		return;
+	platform_video_drawable_size(&display_width, &display_height);
+	if (display_width > 0 && display_height > 0)
+	{
+		last_width = display_width;
+		last_height = display_height;
+	}
+	if (last_width <= 0 || last_height <= 0)
+		return;
+	scale[0] = (float)last_width / (float)*width;
+	scale[1] = (float)last_height / (float)SCREEN_HEIGHT;
+	if (*width != ((SCREEN_HEIGHT * last_width / last_height) & ~1L))
+		scale[0] = scale[1] = scale[0] < scale[1] ? scale[0] : scale[1];
+	scale[0] *= part;
+	scale[1] *= part;
+	/* (no more than the GPU's largest target, once it is known) */
+	if (maximum_target_size > 0 && (*width * scale[0] > (float)maximum_target_size ||
+		SCREEN_HEIGHT * scale[1] > (float)maximum_target_size))
+	{
+		float fit = (float)maximum_target_size / (*width * scale[0]);
+
+		if ((float)maximum_target_size / (SCREEN_HEIGHT * scale[1]) < fit)
+			fit = (float)maximum_target_size / (SCREEN_HEIGHT * scale[1]);
+		scale[0] *= fit;
+		scale[1] *= fit;
+	}
 #endif
 #else
 	long display_width, display_height;
+	float part = resolution_scaling_part();
 
 	*width = 640;
 	scale[0] = scale[1] = 1.0f;
@@ -227,6 +321,13 @@ static void screen_mode_choose(long *width, float scale[2])
 		keeps its shape and the display blit letterboxes it */
 		if (*width != wanted && *width != (wanted & ~1L))
 			scale[0] = scale[1] = scale[0] < scale[1] ? scale[0] : scale[1];
+		/* display.resolution_scaling's "75%", "50%" or "25%": that part of
+		the resolution each way, which the display blit scales up */
+		if (part > 0.0f)
+		{
+			scale[0] *= part;
+			scale[1] *= part;
+		}
 		/* supersampling: twice the pixels each way, or as many as the GPU's
 		largest target has (once it is known), which the display blit
 		scales down; not with "original" resolution scaling, which draws
@@ -266,6 +367,13 @@ float halo_screen_pixel_scale(void)
 {
 	halo_screen_width();
 	return screen_scale[1];
+}
+
+/* menu lines align to the pixels left after the supersampled image is reduced */
+float halo_screen_line_scale(void)
+{
+	halo_screen_width();
+	return screen_scale[1] / screen_supersampling;
 }
 
 /* display.model_detail: the size a model is measured at to choose its
@@ -327,8 +435,7 @@ float halo_model_detail_scale(int level)
 		return 1.0f;
 	if (model_detail == _model_detail_highest && level)
 		return 1.0e6f;
-	halo_screen_width();
-	display_scale = screen_scale[1] / screen_supersampling;
+	display_scale = halo_screen_line_scale();
 	return display_scale > 1.0f ? display_scale : 1.0f;
 }
 
@@ -348,16 +455,49 @@ On a large screen, a shadow's 128 texels show as steps along its edge, which
 crawl as the object moves. The two maps, the game's only R5G6B5 render
 targets (rasterizer_xbox.c), can be drawn larger as the screen's targets are
 (render_target_get): the game's viewports, clears and quads, in its 128 units,
-scale up with them. The scale is a power of two up to 8 (1024x1024), which
+scale up with them. The scale is a power of two (up to 8 for Classic), which
 the blur needs to cover the same part of the map as the Xbox's
 (rasterizer_shadow_convolve); 1, the default, draws them as the Xbox did. It
-changes only between frames (halo_screen_commit). */
+changes only between frames (halo_screen_commit). It is the most a shadow
+is drawn at: each shadow's maps are drawn at the scale its object's size on
+the screen needs (halo_shadow_map_size), each scale's maps their own
+textures. */
 #define SHADOW_MAP_SIZE 128
-#define SHADOW_MAP_MAXIMUM_SCALE 8
+#define SHADOW_MAP_MAXIMUM_SCALE 32
+/* a shadow's maps get this many texels for each pixel its object covers
+on the screen, across: one each, as many as the screen shows of it (the blur
+covers some three of the Xbox's texels whatever the size) */
+#define SHADOW_MAP_TEXELS_PER_PIXEL 1.0f
+/* the blurred maps (the slotted surface's, halo_shadow_map_select) have half
+the texels of the maps drawn, each way, from this scale up: the blur keeps
+no detail finer than some three of the Xbox's texels, so from 512x512 the
+maps are drawn at the full size, their edges smooth, then averaged down and
+blurred at half the size (halo_shadow_map_blur), a quarter of the pixels with
+half the taps. The blur covers the same part of the map at every size, so
+the blurred maps keep the same proportion of the maps drawn at every
+display.shadow_resolution: 512 blurred at 256, 1024 at 512. Below it the
+blur is too narrow to lose nothing at half the size. */
+#define SHADOW_MAP_BLUR_HALVED_FROM 4
 
 /* 0 until first asked */
 static long shadow_scale;
 static unsigned long shadow_scale_read_at;
+/* the scale of the shadow being drawn (halo_shadow_map_size); 0 for
+shadow_scale */
+static long shadow_scale_current;
+/* the blurred map's slot of the shadow being drawn, and the surface whose
+textures have slots (halo_shadow_map_select): the shadows drawn in batches,
+each batch's maps first, then their projections (render_objects.c), each
+batch's blurred maps are kept side by side */
+static long shadow_slot_current;
+static unsigned long shadow_slot_data;
+/* the slots past the first are freed (render_targets_evict): how many fit
+in their budget changed (halo_shadow_map_slots), or display.shadow_map_reuse;
+and how many times they were */
+static BOOL shadow_slots_evicted;
+static unsigned long shadow_slots_freed;
+/* display.shadow_map_reuse, read with display.shadow_resolution */
+static BOOL shadow_reuse;
 
 static long shadow_scale_choose(void)
 {
@@ -369,16 +509,114 @@ static long shadow_scale_choose(void)
 	return scale;
 }
 
-/* the shadow maps' pixels for each of their 128 texels each way */
-long halo_shadow_map_scale(void)
+/* the most pixels the shadow maps have for each of their 128 texels each
+way (display.shadow_resolution) */
+long halo_shadow_resolution_scale(void)
 {
 	if (!shadow_scale)
 	{
 		shadow_scale_read_at = config_changes();
+		shadow_reuse = config_boolean("display.shadow_map_reuse");
 		shadow_scale = shadow_scale_choose();
 		platform_log("shadow maps: %ldx%ld", SHADOW_MAP_SIZE * shadow_scale, SHADOW_MAP_SIZE * shadow_scale);
 	}
 	return shadow_scale;
+}
+
+/* Stock blur and slot storage support scales through 8. Modern cubes use the
+   configured resolution independently of the object currently being drawn. */
+static long shadow_scale_maximum(void)
+{
+	long scale = halo_shadow_resolution_scale();
+	return scale > 8 ? 8 : scale;
+}
+
+/* the shadow maps' pixels for each of their 128 texels each way: the
+shadow being drawn's (halo_shadow_map_size) */
+long halo_shadow_map_scale(void)
+{
+	long maximum = shadow_scale_maximum();
+
+	return shadow_scale_current && shadow_scale_current < maximum ? shadow_scale_current : maximum;
+}
+
+/* the next shadow's maps sized for its object, diameter pixels across in
+the game's 480-line screen (render_objects.c): the smallest scale, up to
+display.shadow_resolution's, whose maps have SHADOW_MAP_TEXELS_PER_PIXEL
+texels for each of its pixels on the screen. A larger map would show no
+more, its blur covering the same part of it: a far object's shadow is drawn
+at 128x128, with the Xbox's one pass of the blur, not at 512x512 with five. */
+void halo_shadow_map_size(float diameter)
+{
+	long maximum = shadow_scale_maximum();
+	float needed = diameter * screen_scale[1] * SHADOW_MAP_TEXELS_PER_PIXEL;
+	long scale = 1;
+
+	while (scale < maximum && (float)(SHADOW_MAP_SIZE * scale) < needed)
+		scale *= 2;
+	shadow_scale_current = scale;
+}
+
+/* the shadow whose maps are drawn or read next: its scale (as
+halo_shadow_map_scale gave), and its slot of the batch's maps of the surface
+slotted (the blurred map, rasterizer_xbox_shadows.c) */
+void halo_shadow_map_select(long scale, long slot, const void *slotted)
+{
+	shadow_scale_current = scale;
+	shadow_slot_current = slot;
+	shadow_slot_data = slotted ? ((const D3DSurface *)slotted)->Data : 0;
+}
+
+/* the scale of this surface's shadow map texture to draw or read: the
+blurred maps' half the scale drawn at, from SHADOW_MAP_BLUR_HALVED_FROM */
+static long shadow_scale_of(unsigned long data)
+{
+	long scale = halo_shadow_map_scale();
+
+#ifndef HALO_GLES
+	if (data && data == shadow_slot_data && scale >= SHADOW_MAP_BLUR_HALVED_FROM)
+		scale /= 2;
+#endif
+	return scale;
+}
+
+/* the slot of this surface's shadow map texture to draw or read */
+static long shadow_slot_of(unsigned long data)
+{
+	return data && data == shadow_slot_data ? shadow_slot_current : 0;
+}
+
+/* how many slots of the blurred map past the first fit in bytes of the
+GPU's memory: a slot keeps a texture (RGBA8) for each scale its shadows were
+drawn at, up to display.shadow_resolution's (render_targets_evict frees the
+larger ones when it goes down) */
+long halo_shadow_map_slots(unsigned long bytes)
+{
+	unsigned long slot_bytes = 0;
+	long scale;
+
+	for (scale = 1; scale <= shadow_scale_maximum(); scale *= 2)
+	{
+		unsigned long side = SHADOW_MAP_SIZE * (unsigned long)scale;
+
+#ifndef HALO_GLES
+		if (scale >= SHADOW_MAP_BLUR_HALVED_FROM)
+			side /= 2;
+#endif
+		slot_bytes += side * side * 4;
+	}
+	return (long)(bytes / slot_bytes);
+}
+
+int halo_shadow_map_reuse(void)
+{
+	shadow_scale_maximum();
+	return shadow_reuse;
+}
+
+unsigned long halo_shadow_map_slots_freed(void)
+{
+	return shadow_slots_freed;
 }
 
 /* display.hdr (xgpu_post.c): the back buffer in GL_RGBA16F, which keeps
@@ -399,16 +637,55 @@ static struct
 	/* the window's pixels are floating point (display.hdr_output): its
 	pixels are linear, in scRGB's units, the desktop's white sdr_white */
 	BOOL float_window;
+	/* the window has 10 bits a channel (display.color_depth) */
+	BOOL ten_bit_window;
+	/* display.dithering: the back buffer is drawn finer than the window,
+	whose steps a channel (255 or 1023) it is dithered to as it is shown */
+	BOOL dithering;
+	float window_steps;
 	float sdr_white;
+	/* the float window's display has HDR on (platform_video_hdr), as the
+	last frame found */
+	BOOL display_on;
+	/* display.hdr_paper_white and display.hdr_peak_brightness, in nits: 0
+	for Windows' own (its SDR content brightness, and its HDR calibration's
+	peak, as SDL reports them) */
+	int paper_white, peak_brightness;
 #ifdef HALO_GLES
 	/* the most samples a pixel of a GL_RGBA16F renderbuffer */
 	GLint maximum_samples;
 #endif
 } hdr;
 
+/* the back buffer's format: with display.color_depth's window or
+display.dithering, 16 bits a channel, which clip at white as the Xbox's 8 do;
+not GL_RGB10_A2, whose 2 bits of alpha are too few for the values the game
+keeps there between passes */
+static GLenum back_buffer_format(void)
+{
+#ifndef HALO_GLES
+	if (!hdr.active && (hdr.ten_bit_window || hdr.dithering))
+		return GL_RGBA16;
+#endif
+	return hdr.active ? GL_RGBA16F : GL_RGBA8;
+}
+
 void halo_screen_ui_offset(unsigned char centered)
 {
 	ui_offset = centered ? (halo_screen_width() - 640) / 2 : 0;
+}
+
+void halo_screen_ui_offset_view(long view_width)
+{
+	long width = halo_screen_width();
+
+	/* (a quarter's pause menu and dialogs are 320 wide: the Xbox's) */
+	ui_offset = view_width > 0 && view_width < width ? (view_width > 320 ? (view_width - 320) / 2 : 0) : (width - 640) / 2;
+}
+
+long halo_screen_ui_offset_current(void)
+{
+	return ui_offset;
 }
 
 /* ---------- state the XDK header's inline functions read and write */
@@ -452,15 +729,28 @@ struct vertex_shader_object
 	/* a shader lit for each pixel failed to compile or link: lit as the
 	vertex shader lights it from then on */
 	BOOL lighting_failed;
+#ifndef HALO_ANDROID
+	/* Optional model lighting has separate lazy variants and failure state;
+	   toggling it off must recover the original shaders. */
+	GLuint plasma_shader[2], plasma_lit_shader[2];
+	BOOL plasma_lighting_failed;
+	BOOL plasma_model;
+	/* Instruction-verified lighting for optional receivers, including lit
+	   transparent model passes not registered for stock per-pixel lighting. */
+	struct nv2a_vertex_lighting plasma_lighting;
+#endif
 #ifndef HALO_GLES
+	BOOL shadow_model;
+	unsigned int modern_shadow_failed;
+	unsigned int plasma_shadow_failed;
 	/* the vertex array its draws last used, and the streams they had
 	(setup_streams: the layout follows from the two) */
 	struct vertex_array_entry *vertex_array;
 	unsigned long vertex_array_streams;
 #endif
 	/* which of shader[] and lit_shader[] have been compiled (bits 0 and 1,
-	and 2 and 3): one that failed stays 0 and is not compiled again at each
-	draw */
+	and 2 and 3), with bits 4..7 for their optional lighting variants:
+	one that failed stays 0 and is not compiled again at each draw */
 	unsigned char shaders_tried;
 };
 
@@ -471,6 +761,16 @@ struct fragment_entry
 	struct fragment_entry *next;
 	unsigned long hash;
 	struct nv2a_pixel_shader_key key;
+	GLuint shader;
+};
+
+/* Full render-state keys can translate to identical GLSL. Own each source
+   and shader once for the GL context's lifetime, like the program cache. */
+struct fragment_source_entry
+{
+	struct fragment_source_entry *next;
+	unsigned long hash;
+	char *source;
 	GLuint shader;
 };
 
@@ -493,6 +793,8 @@ struct draw_uniforms
 	float screen_offset;
 	float texture_lod_bias[4];
 	float height_fade[4];
+	/* display.reversed_depth: a z bias's depth units (nv2a_vsh.c) */
+	float depth_bias;
 };
 
 struct program_entry
@@ -500,6 +802,20 @@ struct program_entry
 	struct program_entry *next;
 	GLuint vertex_shader;
 	GLuint fragment_shader;
+	/* port: the entry of the same two GLSL sources, made first under other
+	shaders' names, whose program this pair's draws use (program_get); NULL
+	for an entry of its own */
+	struct program_entry *same;
+	/* an entry of its own's: its shaders' GLSL hashes, and the next in its
+	program_hash_buckets list */
+	unsigned long long vertex_hash, fragment_hash;
+	struct program_entry *next_by_hash;
+	/* port: the last map it was drawn with, counting maps loaded
+	(program_map_drawn) */
+	unsigned long map_drawn;
+#ifndef HALO_GLES
+	BOOL shadow_draw_prepared;
+#endif
 	GLuint program;
 	GLint constants;
 	GLint viewport_scale;
@@ -511,12 +827,22 @@ struct program_entry
 	GLint texture_lod_bias;
 	GLint screen_offset;
 	GLint height_fade;
+	GLint depth_bias;
 	/* nv2a_pixel_shader_key's source_blend's color, and what it last had */
 	GLint blend_constant;
 	float blend_constant_value[4];
 	/* the lights of a draw lit for each pixel (XGPU_MODEL_LIGHT_COUNT), and
 	constants_serial at their last upload */
 	GLint model_lights;
+#ifndef HALO_ANDROID
+	GLint plasma_model_slots;
+	unsigned int uploaded_plasma_mask;
+	struct plasma_occlusion_uniforms plasma_occlusion;
+#endif
+#ifndef HALO_GLES
+	struct modern_shadow_uniforms modern_shadow;
+	GLint model_detail_blend, uploaded_detail_blend;
+#endif
 	unsigned long long model_lights_serial;
 
 	/* the vertex constants c[0..constant_count) the program uses; with
@@ -537,8 +863,642 @@ struct program_entry
 #define FRAGMENT_BUCKETS 1024
 #define PROGRAM_BUCKETS 1024
 
+/* ---------- the program cache on disk (desktop)
+
+Linking a program is where the drivers do most of their work: on Intel
+graphics on Windows up to 70 ms a program, and a large Custom Edition map
+makes a hundred or more as new things come into view, each a stalled frame.
+A linked program's binary (glGetProgramBinary) is kept in a file of the
+driver's (its vendor, renderer and version) under the save root, by the
+hashes of its two shaders' GLSL: the next time the program is wanted, in this
+run or another, it is loaded from that instead of linked, in under 2 ms
+(display.shader_cache). The binaries share one file, opened once: on Windows
+opening or making a file of its own for each took 3-110 ms (the antivirus's
+look at it), as much as the link it saved. A binary the driver refuses is
+forgotten and the program linked again. OpenGL ES keeps its programs to
+itself: its drivers' binaries are not all to be trusted. */
+
+/* each compiled shader's GLSL hash, by its name (shader_hash_set) */
+static unsigned long long *shader_hashes;
+static GLuint shader_hashes_size;
+
+static unsigned long long source_hash(const char *source)
+{
+	unsigned long long hash = 14695981039346656037ULL;
+
+	while (*source)
+		hash = (hash ^ (unsigned char)*source++) * 1099511628211ULL;
+	return hash;
+}
+
+static void shader_hash_set(GLuint shader, const char *source)
+{
+	if (!shader)
+		return;
+	if (shader >= shader_hashes_size)
+	{
+		GLuint size = shader_hashes_size ? shader_hashes_size : 256;
+		unsigned long long *grown;
+
+		while (size <= shader)
+			size *= 2;
+		grown = realloc(shader_hashes, size * sizeof(*grown));
+		if (!grown)
+			return;
+		memset(grown + shader_hashes_size, 0, (size - shader_hashes_size) * sizeof(*grown));
+		shader_hashes = grown;
+		shader_hashes_size = size;
+	}
+	shader_hashes[shader] = source_hash(source);
+}
+
+static unsigned long long shader_hash(GLuint shader)
+{
+	return shader < shader_hashes_size ? shader_hashes[shader] : 0;
+}
+
+/* The game's shaders, compiled when a program that uses them is first linked
+(shader_compiled), not when they are first wanted: a program the cache above
+has is loaded from its binary, and its shaders are never compiled. Compiling
+them was most of the cost left of a program's first use once it was cached,
+up to 180 ms a frame as a level's things first came into view. A shader is
+named by its place here (from 1), by which program_get finds its GLSL hash
+and its compiled GL shader. */
+struct deferred_shader
+{
+	GLenum type;
+	const char *what;
+	char *source;
+	GLuint shader;
+};
+
+static struct deferred_shader *deferred_shaders;
+static GLuint deferred_shader_count;
+static GLuint deferred_shader_size;
+
+/* a shader of this GLSL, to be compiled once a program needs it; 0 if there
+is no room for it */
+static GLuint shader_deferred(GLenum type, const char *source, const char *what)
+{
+	struct deferred_shader *shader;
+	size_t length = strlen(source) + 1;
+
+	if (deferred_shader_count == deferred_shader_size)
+	{
+		GLuint size = deferred_shader_size ? 2 * deferred_shader_size : 256;
+		struct deferred_shader *grown = realloc(deferred_shaders, size * sizeof(*grown));
+
+		if (!grown)
+			return 0;
+		deferred_shaders = grown;
+		deferred_shader_size = size;
+	}
+	shader = &deferred_shaders[deferred_shader_count];
+	shader->type = type;
+	shader->what = what;
+	shader->shader = 0;
+	if (!(shader->source = malloc(length)))
+		return 0;
+	memcpy(shader->source, source, length);
+	deferred_shader_count++;
+	shader_hash_set(deferred_shader_count, source);
+	return deferred_shader_count;
+}
+
+/* the deferred shader's GL shader, compiled the first time (0 if it cannot
+be) */
+static GLuint shader_compiled(GLuint name)
+{
+	struct deferred_shader *shader;
+
+	if (!name || name > deferred_shader_count)
+		return 0;
+	shader = &deferred_shaders[name - 1];
+	if (shader->source)
+	{
+		shader->shader = xgpu_compile_shader(shader->type, shader->source, shader->what);
+		free(shader->source);
+		shader->source = NULL;
+	}
+	return shader->shader;
+}
+
+#ifndef HALO_GLES
+
+/* the cache file: entries one after another, each a header (magic, the two
+shaders' GLSL hashes, the binary's format and length, and its data's hash)
+then the binary. Entries are appended as programs are linked; at the start
+the file is read through once for its index (the place of each entry), and
+a program found in it is read from the open file. Reading stops at the first
+entry that is not whole (a write a crash cut short): the next entry is
+written over it. */
+#define PROGRAM_CACHE_MAGIC 0x31435048 /* "HPC1" */
+#define PROGRAM_CACHE_BUCKETS 1024
+/* a file grown past this starts again empty (each binary is 10-60 KB) */
+#define PROGRAM_CACHE_MAXIMUM_SIZE (64UL * 1024 * 1024)
+
+struct program_cache_header
+{
+	unsigned long magic;
+	unsigned long long vertex_hash;
+	unsigned long long fragment_hash;
+	unsigned long format;
+	unsigned long length;
+	unsigned long long data_hash;
+};
+
+struct program_cache_entry
+{
+	struct program_cache_entry *next;
+	unsigned long long vertex_hash;
+	unsigned long long fragment_hash;
+	unsigned long format;
+	unsigned long length;
+	unsigned long long data_hash;
+	/* where its binary starts in the file */
+	unsigned long offset;
+	/* port: program_cache_map_loaded's: its program loaded with the map's,
+	until the game first draws with it (program_cache_load), and the map
+	whose list has it (program_cache.map) */
+	GLuint map_program;
+	unsigned long map;
+	/* port: its program the game's already (program_cache_load,
+	program_cache_store): then not loaded again ahead of a map */
+	BOOL live;
+	/* port: program_cache_preload_shared's count of the other maps' lists
+	that have it, for the map numbered shared_map, and the last list counted */
+	unsigned long shared_map, shared_list, shared_count;
+};
+
+static struct
+{
+	BOOL enabled;
+	FILE *file;
+	/* the end of the file's last whole entry: the next is written there */
+	unsigned long end;
+	struct program_cache_entry *buckets[PROGRAM_CACHE_BUCKETS];
+	/* this run's: programs loaded from the cache, linked, written to it,
+	and binaries the driver refused */
+	unsigned long loaded, linked, written, refused;
+	/* port: the save root's directory of the cache, the file's name
+	without .bin (program_cache_map_loaded's lists are named after it), the
+	map loaded's list, open to add to, and its number (counting maps
+	loaded, from 1) */
+	char directory[512], driver_name[32];
+	FILE *map_file;
+	unsigned long map;
+} program_cache;
+
+static unsigned long long data_hash(const void *data, unsigned long size)
+{
+	const unsigned char *bytes = data;
+	unsigned long long hash = 14695981039346656037ULL;
+
+	while (size--)
+		hash = (hash ^ *bytes++) * 1099511628211ULL;
+	return hash;
+}
+
+static struct program_cache_entry **program_cache_bucket(unsigned long long vertex_hash,
+	unsigned long long fragment_hash)
+{
+	unsigned long long key = vertex_hash * 0x9e3779b97f4a7c15ULL ^ fragment_hash;
+
+	return &program_cache.buckets[(unsigned long)(key >> 32 ^ key) % PROGRAM_CACHE_BUCKETS];
+}
+
+static struct program_cache_entry *program_cache_find(unsigned long long vertex_hash,
+	unsigned long long fragment_hash)
+{
+	struct program_cache_entry *entry;
+
+	for (entry = *program_cache_bucket(vertex_hash, fragment_hash); entry; entry = entry->next)
+	{
+		if (entry->vertex_hash == vertex_hash && entry->fragment_hash == fragment_hash)
+			return entry;
+	}
+	return NULL;
+}
+
+/* the file read through once for its entries' places (their data is read
+when it is wanted): a later entry for the same program takes the place of
+an earlier */
+static void program_cache_index(void)
+{
+	struct program_cache_header header;
+	unsigned long offset = 0, size;
+
+	fseek(program_cache.file, 0, SEEK_END);
+	size = (unsigned long)ftell(program_cache.file);
+	while (offset + sizeof(header) <= size && fseek(program_cache.file, (long)offset, SEEK_SET) == 0 &&
+		fread(&header, sizeof(header), 1, program_cache.file) == 1 && header.magic == PROGRAM_CACHE_MAGIC &&
+		header.length && header.length <= size - offset - sizeof(header))
+	{
+		struct program_cache_entry *entry = program_cache_find(header.vertex_hash, header.fragment_hash);
+
+		if (!entry)
+		{
+			struct program_cache_entry **bucket = program_cache_bucket(header.vertex_hash, header.fragment_hash);
+
+			entry = calloc(1, sizeof(*entry));
+			if (!entry)
+				break;
+			entry->vertex_hash = header.vertex_hash;
+			entry->fragment_hash = header.fragment_hash;
+			entry->next = *bucket;
+			*bucket = entry;
+		}
+		entry->format = header.format;
+		entry->length = header.length;
+		entry->data_hash = header.data_hash;
+		entry->offset = offset + sizeof(header);
+		offset += sizeof(header) + header.length;
+	}
+	program_cache.end = offset;
+}
+
+static void program_cache_initialize(void)
+{
+	GLint formats = 0;
+	char path[512];
+	unsigned long long driver;
+	const char *strings[3];
+	int index;
+
+	program_cache.enabled = FALSE;
+	if (!config_boolean("display.shader_cache"))
+		return;
+	glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+	if (formats <= 0)
+	{
+		platform_log("shader cache: off (the driver keeps no program binaries)");
+		return;
+	}
+	strings[0] = (const char *)glGetString(GL_VENDOR);
+	strings[1] = (const char *)glGetString(GL_RENDERER);
+	strings[2] = (const char *)glGetString(GL_VERSION);
+	driver = 14695981039346656037ULL;
+	for (index = 0; index < 3; index++)
+		driver = (driver ^ source_hash(strings[index] ? strings[index] : "")) * 1099511628211ULL;
+	snprintf(path, sizeof(path), "%s/shader_cache", platform_save_root());
+	posix_make_directory(path);
+	snprintf(program_cache.directory, sizeof(program_cache.directory), "%s", path);
+	snprintf(program_cache.driver_name, sizeof(program_cache.driver_name), "%016llx", driver);
+	snprintf(path, sizeof(path), "%s/shader_cache/%016llx.bin", platform_save_root(), driver);
+	program_cache.file = fopen(path, "r+b");
+	if (program_cache.file)
+	{
+		fseek(program_cache.file, 0, SEEK_END);
+		if ((unsigned long)ftell(program_cache.file) > PROGRAM_CACHE_MAXIMUM_SIZE)
+		{
+			fclose(program_cache.file);
+			program_cache.file = NULL;
+		}
+	}
+	if (!program_cache.file)
+		program_cache.file = fopen(path, "w+b");
+	if (!program_cache.file)
+	{
+		platform_log("shader cache: off (%s cannot be opened)", path);
+		return;
+	}
+	program_cache_index();
+	program_cache.enabled = TRUE;
+	platform_log("shader cache: %s, %lu KB", path, program_cache.end / 1024);
+}
+
+/* the entry's binary loaded into a new program; 0 if the driver refuses it
+(then forgotten: the program is linked again, and its new binary written
+after) */
+static GLuint program_cache_read(struct program_cache_entry *entry)
+{
+	void *binary;
+	GLuint program = 0;
+	GLint status = 0;
+
+	if (!entry->length || !(binary = malloc(entry->length)))
+		return 0;
+	if (fseek(program_cache.file, (long)entry->offset, SEEK_SET) == 0 &&
+		fread(binary, entry->length, 1, program_cache.file) == 1 &&
+		data_hash(binary, entry->length) == entry->data_hash)
+	{
+		program = glCreateProgram();
+		glProgramBinary(program, (GLenum)entry->format, binary, (GLsizei)entry->length);
+		glGetProgramiv(program, GL_LINK_STATUS, &status);
+		if (!status)
+		{
+			glDeleteProgram(program);
+			program = 0;
+		}
+	}
+	free(binary);
+	if (!program)
+	{
+		program_cache.refused++;
+		entry->length = 0;
+	}
+	return program;
+}
+
+/* port: the entry on the list of the map loaded, once */
+static void program_cache_map_list(struct program_cache_entry *entry)
+{
+	unsigned long long hashes[2];
+
+	if (!entry || !program_cache.map_file || entry->map == program_cache.map)
+		return;
+	entry->map = program_cache.map;
+	hashes[0] = entry->vertex_hash;
+	hashes[1] = entry->fragment_hash;
+	if (fwrite(hashes, sizeof(hashes), 1, program_cache.map_file) == 1)
+		fflush(program_cache.map_file);
+}
+
+/* port: a program the game draws with, on the list of the map loaded the
+first time that map draws with it, made now or for an earlier map: a
+program alive from the last map was never loaded again, so it was missing
+from the list of each map after the first of a run */
+static void program_map_drawn(struct program_entry *entry)
+{
+	if (entry->map_drawn == program_cache.map)
+		return;
+	entry->map_drawn = program_cache.map;
+	if (program_cache.enabled && entry->vertex_hash && entry->fragment_hash)
+		program_cache_map_list(program_cache_find(entry->vertex_hash, entry->fragment_hash));
+}
+
+/* the cached program of these shaders: loaded with the map's
+(program_cache_map_loaded), or now; 0 if there is none or the driver
+refuses it */
+static GLuint program_cache_load(unsigned long long vertex_hash, unsigned long long fragment_hash)
+{
+	struct program_cache_entry *entry;
+	GLuint program;
+
+	if (!program_cache.enabled || !vertex_hash || !fragment_hash)
+		return 0;
+	entry = program_cache_find(vertex_hash, fragment_hash);
+	if (!entry)
+		return 0;
+	program = entry->map_program;
+	entry->map_program = 0;
+	if (!program)
+		program = program_cache_read(entry);
+	if (!program)
+		return 0;
+	program_cache.loaded++;
+	entry->live = TRUE;
+	program_cache_map_list(entry);
+	return program;
+}
+
+/* port: the cached programs that the lists of two or more maps other than
+this one and the menus have, loaded (program_cache_map_loaded); the number
+loaded */
+static long program_cache_preload_shared(const char *name)
+{
+	static unsigned long list_serial;
+	char pattern[64], own[128], path[640];
+	char **files;
+	int count = 0, index;
+	long loaded = 0, bucket;
+	struct program_cache_entry *entry;
+
+	snprintf(pattern, sizeof(pattern), "%s-*.list", program_cache.driver_name);
+	snprintf(own, sizeof(own), "%s-%s.list", program_cache.driver_name, name);
+	files = SDL_GlobDirectory(program_cache.directory, pattern, 0, &count);
+	if (!files)
+		return 0;
+	for (index = 0; index < count; index++)
+	{
+		unsigned long long pair[2];
+		size_t length = strlen(files[index]);
+		FILE *file;
+
+		if (!strcmp(files[index], own) || (length >= 8 && !strcmp(files[index] + length - 8, "-ui.list")))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", program_cache.directory, files[index]);
+		if (!(file = fopen(path, "rb")))
+			continue;
+		list_serial++;
+		while (fread(pair, sizeof(pair), 1, file) == 1)
+		{
+			entry = program_cache_find(pair[0], pair[1]);
+			if (!entry || !entry->length)
+				continue;
+			if (entry->shared_map != program_cache.map)
+			{
+				entry->shared_map = program_cache.map;
+				entry->shared_count = 0;
+				entry->shared_list = 0;
+			}
+			/* (once a list) */
+			if (entry->shared_list != list_serial)
+			{
+				entry->shared_list = list_serial;
+				entry->shared_count++;
+			}
+		}
+		fclose(file);
+	}
+	SDL_free(files);
+	for (bucket = 0; bucket < PROGRAM_CACHE_BUCKETS; bucket++)
+	{
+		for (entry = program_cache.buckets[bucket]; entry; entry = entry->next)
+		{
+			if (entry->shared_map == program_cache.map && entry->shared_count >= 2 && entry->length &&
+				!entry->live && !entry->map_program && (entry->map_program = program_cache_read(entry)) != 0)
+			{
+				loaded++;
+				map_loading_pulse();
+			}
+		}
+	}
+	return loaded;
+}
+
+/* port: The programs a map drew with, loaded as it loads, ahead of its
+first frame (the driver turning a binary back into a program took up to 20
+ms, and a level showed new things, and so new programs, all through a game,
+each first draw holding its frame up). Each map has a list of them in the
+cache's directory, beside the cache, kept as programs are first drawn with
+(program_cache_load, program_cache_store), its first game drawing them as
+before. A program loaded is the game's at its first draw with it; one the
+map's next game does not draw with is deleted as another map loads. The
+same binaries, giving the same programs. */
+void program_cache_map_loaded(const char *map_name)
+{
+	char path[600], name[64];
+	unsigned long long (*pairs)[2] = NULL;
+	long count = 0, kept = 0, loaded = 0, shared = 0, index, bucket;
+	FILE *file;
+	BOOL listed;
+	Uint64 start = SDL_GetPerformanceCounter();
+	struct program_cache_entry *entry;
+
+	if (!program_cache.enabled || !map_name || config_boolean("display.shader_prepare"))
+		return;
+	if (program_cache.map_file)
+		fclose(program_cache.map_file);
+	program_cache.map_file = NULL;
+	program_cache.map++;
+	/* Keep the menu out of the first-play estimates for gameplay maps. */
+	if (!strcmp(map_name, "ui"))
+		strcpy(name, "ui");
+	else
+		snprintf(name, sizeof(name), "%016llx", source_hash(map_name));
+	snprintf(path, sizeof(path), "%s/%s-%s.list", program_cache.directory, program_cache.driver_name, name);
+
+	/* the list read whole: kept are the pairs the cache has a program for */
+	file = fopen(path, "rb");
+	listed = file != NULL;
+	if (file)
+	{
+		fseek(file, 0, SEEK_END);
+		count = ftell(file) / (long)sizeof(*pairs);
+		fseek(file, 0, SEEK_SET);
+		if (count > 0 && (pairs = malloc(count * sizeof(*pairs))) != NULL)
+			count = (long)fread(pairs, sizeof(*pairs), (size_t)count, file);
+		else
+			count = 0;
+		fclose(file);
+	}
+	for (index = 0; index < count; index++)
+	{
+		map_loading_cached_programs(index, count);
+		entry = program_cache_find(pairs[index][0], pairs[index][1]);
+		if (!entry || !entry->length || entry->map == program_cache.map)
+			continue;
+		entry->map = program_cache.map;
+		pairs[kept][0] = pairs[index][0];
+		pairs[kept][1] = pairs[index][1];
+		kept++;
+		if (!entry->live && !entry->map_program && (entry->map_program = program_cache_read(entry)) != 0)
+			loaded++;
+	}
+	/* (the last map's not on this one's list) */
+	for (bucket = 0; bucket < PROGRAM_CACHE_BUCKETS; bucket++)
+	{
+		for (entry = program_cache.buckets[bucket]; entry; entry = entry->next)
+		{
+			if (entry->map_program && entry->map != program_cache.map)
+			{
+				glDeleteProgram(entry->map_program);
+				entry->map_program = 0;
+			}
+		}
+	}
+
+	/* a map with no list yet, in its first game: the programs that two or
+	more other maps' lists have (most of a map's are), loaded too; those it
+	does not draw with are deleted as the next map loads, as above, and its
+	list has only those it draws with */
+	if (!listed && strcmp(name, "ui"))
+		shared = program_cache_preload_shared(name);
+
+	/* written again with only those kept, and open to add to */
+	program_cache.map_file = fopen(path, "wb");
+	if (program_cache.map_file && kept)
+	{
+		fwrite(pairs, sizeof(*pairs), (size_t)kept, program_cache.map_file);
+		fflush(program_cache.map_file);
+	}
+	free(pairs);
+	platform_log("shader cache: %ld of %s's programs loaded, and %ld that other maps share, in %.0f ms", loaded, name, shared,
+		(double)(SDL_GetPerformanceCounter() - start) * 1000.0 / (double)SDL_GetPerformanceFrequency());
+}
+
+/* port: no map's list open until the next map loads
+(program_cache_map_loaded), and a new map number, so what is drawn before
+it is listed for it */
+void program_cache_map_unloaded(void)
+{
+	if (!program_cache.enabled)
+		return;
+	if (program_cache.map_file)
+		fclose(program_cache.map_file);
+	program_cache.map_file = NULL;
+	program_cache.map++;
+}
+
+/* a linked program's binary, written after the file's last whole entry */
+static void program_cache_store(GLuint program, unsigned long long vertex_hash, unsigned long long fragment_hash)
+{
+	struct program_cache_header header;
+	struct program_cache_entry *entry;
+	GLint length = 0;
+	GLenum format = 0;
+	void *binary;
+
+	if (!program_cache.enabled || !vertex_hash || !fragment_hash)
+		return;
+	glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &length);
+	if (length <= 0 || program_cache.end + sizeof(header) + (unsigned long)length > PROGRAM_CACHE_MAXIMUM_SIZE ||
+		!(binary = malloc((size_t)length)))
+	{
+		return;
+	}
+	glGetProgramBinary(program, length, &length, &format, binary);
+	memset(&header, 0, sizeof(header));
+	header.magic = PROGRAM_CACHE_MAGIC;
+	header.vertex_hash = vertex_hash;
+	header.fragment_hash = fragment_hash;
+	header.format = format;
+	header.length = (unsigned long)length;
+	header.data_hash = data_hash(binary, header.length);
+	if (length > 0 && fseek(program_cache.file, (long)program_cache.end, SEEK_SET) == 0 &&
+		fwrite(&header, sizeof(header), 1, program_cache.file) == 1 &&
+		fwrite(binary, header.length, 1, program_cache.file) == 1 && fflush(program_cache.file) == 0)
+	{
+		entry = program_cache_find(vertex_hash, fragment_hash);
+		if (!entry)
+		{
+			struct program_cache_entry **bucket = program_cache_bucket(vertex_hash, fragment_hash);
+
+			entry = calloc(1, sizeof(*entry));
+			if (entry)
+			{
+				entry->vertex_hash = vertex_hash;
+				entry->fragment_hash = fragment_hash;
+				entry->next = *bucket;
+				*bucket = entry;
+			}
+		}
+		if (entry)
+		{
+			entry->format = header.format;
+			entry->length = header.length;
+			entry->data_hash = header.data_hash;
+			entry->offset = program_cache.end + sizeof(header);
+			entry->live = TRUE;
+			program_cache_map_list(entry);
+		}
+		program_cache.end += sizeof(header) + header.length;
+		program_cache.written++;
+	}
+	free(binary);
+}
+#else
+void program_cache_map_loaded(const char *map_name)
+{
+	(void)map_name;
+}
+
+void program_cache_map_unloaded(void)
+{
+}
+
+static void program_map_drawn(struct program_entry *entry)
+{
+	(void)entry;
+}
+#endif
+
 static struct fragment_entry *fragment_buckets[FRAGMENT_BUCKETS];
+static struct fragment_source_entry *fragment_source_buckets[FRAGMENT_BUCKETS];
 static struct program_entry *program_buckets[PROGRAM_BUCKETS];
+/* port: the entries of their own by their shaders' GLSL hashes (program_get) */
+static struct program_entry *program_hash_buckets[PROGRAM_BUCKETS];
 
 /* ---------- render targets */
 
@@ -564,6 +1524,10 @@ struct render_target_entry
 	multisampled with multisampling (render_target_multisample) */
 	BOOL screen_buffer;
 	enum render_target_kind kind;
+	/* a shadow map's slot (halo_shadow_map_select) */
+	long slot;
+	/* kept in shadow_slot_table, not in a bucket */
+	BOOL in_slot_table;
 };
 
 /* every draw looks up its targets and whether its textures are render
@@ -575,6 +1539,25 @@ static struct render_target_entry *render_target_buckets[RENDER_TARGET_BUCKET_CO
 static struct render_target_entry **render_target_bucket(unsigned long data)
 {
 	return &render_target_buckets[((data >> 12) ^ (data >> 20)) % RENDER_TARGET_BUCKET_COUNT];
+}
+
+/* the shadow maps' textures of the slots past the first (the blurred map's,
+halo_shadow_map_select), by scale and slot, kept out of the buckets: every
+texture a draw binds looks through its address's bucket, and a batch's
+slots at each scale (render_objects.c) all have the blurred map's address */
+#define SHADOW_SLOT_TABLE_SCALES 4
+#define SHADOW_SLOT_TABLE_SLOTS 256
+
+static struct render_target_entry *shadow_slot_table[SHADOW_SLOT_TABLE_SCALES][SHADOW_SLOT_TABLE_SLOTS];
+
+/* a scale's and slot's place in the table, or NULL (the slot is not kept there) */
+static struct render_target_entry **shadow_slot_table_link(float scale, long slot)
+{
+	int index = scale >= 8.0f ? 3 : scale >= 4.0f ? 2 : scale >= 2.0f ? 1 : 0;
+
+	if (slot <= 0 || slot >= SHADOW_SLOT_TABLE_SLOTS)
+		return NULL;
+	return &shadow_slot_table[index][slot];
 }
 
 struct framebuffer_entry
@@ -594,6 +1577,9 @@ static void render_targets_evict(void);
 
 /* ---------- the device */
 
+/* one pair per frame in the default queue. With a longer queue, desktop
+glBufferSubData still waits for draws reading the range reused */
+#define STREAM_BUFFER_RING 3
 #ifdef HALO_GLES
 /* Mobile drivers (Mali) keep every orphaned copy of a buffer until the GPU
 is done with it, so a large buffer orphaned each frame costs its size per
@@ -603,7 +1589,6 @@ last used it (host_gl_wait_frame). A busy frame streams about 5 MB of
 vertices. */
 #define STREAM_BUFFER_SIZE (16 * 1024 * 1024)
 #define INDEX_BUFFER_SIZE (2 * 1024 * 1024)
-#define STREAM_BUFFER_RING 3
 #else
 #define STREAM_BUFFER_SIZE (32 * 1024 * 1024)
 #define INDEX_BUFFER_SIZE (8 * 1024 * 1024)
@@ -612,17 +1597,22 @@ vertices. */
 
 #ifndef HALO_GLES
 #define VISIBILITY_BATCH_COUNT 3
-/* a frame's tests: their queries (kept until every count is read), the slot
-and area of each, and (once the frame is presented) the fence its copies
-wait on */
+/* what a test's place in the buffer holds until the GPU copies its count
+there: more than any test covers (8K with 4x MSAA has 133 million samples) */
+#define VISIBILITY_UNCOPIED 0xFFFFFFFFUL
+/* a frame's tests: their queries (kept until every count is read), the
+slot, number (visibility_ended) and area of each, and (once the frame is
+presented) the fence its copies wait on */
 struct visibility_batch
 {
 	GLuint queries[VISIBILITY_TEST_SLOTS];
+	unsigned char flare[VISIBILITY_TEST_SLOTS];
 	unsigned short slots[VISIBILITY_TEST_SLOTS];
+	ULONGLONG tests[VISIBILITY_TEST_SLOTS];
 	float areas[VISIBILITY_TEST_SLOTS];
 	unsigned long count, read, frame;
 	ULONGLONG serial;
-	BOOL sealed, failed;
+	BOOL sealed, failed, has_flare_counts;
 	GLsync fence;
 };
 #endif
@@ -680,21 +1670,26 @@ struct gl_device
 	D3DPRIMITIVETYPE immediate_type;
 	/* the input registers written since Begin, a bit each */
 	unsigned long immediate_written;
+	/* (the registers written since Begin, in the order of their first writes) */
+	unsigned char immediate_registers[XGPU_VERTEX_ATTRIBUTE_COUNT];
+	unsigned long immediate_register_count;
 	float *immediate_vertices;
 	unsigned long immediate_count;
 	unsigned long immediate_capacity;
 
 	GLuint vertex_array;
 	GLuint stream_buffer;
-#ifdef HALO_GLES
 	GLuint stream_buffers[STREAM_BUFFER_RING];
 	GLuint index_buffers[STREAM_BUFFER_RING];
+	int stream_buffer_count;
 	unsigned long buffer_ring;
-#endif
 	unsigned long stream_offset;
 	GLuint index_buffer;
+#ifndef HALO_GLES
+	GLuint sequential_quad_buffer;
+#endif
 	unsigned long index_offset;
-#ifdef HALO_WEB
+#ifdef HALO_GLES
 	/* (web_chunk_get) the room in the stream and index buffers, the draws
 	made so far, and the count at each buffer's latest write */
 	unsigned long stream_capacity;
@@ -713,6 +1708,8 @@ struct gl_device
 	GLuint queries[VISIBILITY_TEST_SLOTS];
 	GLuint scratch_query;
 	BOOL visibility_unread[VISIBILITY_TEST_SLOTS];
+	/* the number of the test each slot's query is (visibility_ended) */
+	ULONGLONG query_tests[VISIBILITY_TEST_SLOTS];
 #endif
 	BOOL query_pending[VISIBILITY_TEST_SLOTS];
 	/* the pixels each of the game's pixels covered in the test's target
@@ -724,6 +1721,12 @@ struct gl_device
 	is incomplete, so until a test's count has arrived the slot's earlier
 	count stands. A frame of The Library's lights makes hundreds of tests. */
 	GLuint visibility_known[VISIBILITY_TEST_SLOTS];
+	/* the tests ended at each slot so far, dropped ones too, and the number
+	(from 1) of the one whose count the slot gives, 0 for none: the latest
+	read, which can be frames older than the slot's latest test
+	(xgpu_visibility_tests_ended) */
+	ULONGLONG visibility_ended[VISIBILITY_TEST_SLOTS];
+	ULONGLONG visibility_counted[VISIBILITY_TEST_SLOTS];
 #ifdef HALO_GLES
 	/* with atomic counters: one counter per test, used as a ring */
 	GLuint visibility_counters;
@@ -740,6 +1743,7 @@ struct gl_device
 	the latest count known, as the desktop query readback gives. */
 	GLuint counter_snapshots[STREAM_BUFFER_RING];
 	unsigned short ring_tests[STREAM_BUFFER_RING][VISIBILITY_TEST_SLOTS][2];
+	ULONGLONG ring_test_numbers[STREAM_BUFFER_RING][VISIBILITY_TEST_SLOTS];
 	unsigned long ring_test_count[STREAM_BUFFER_RING];
 	GLuint counter_values[VISIBILITY_TEST_SLOTS];
 	GLuint visibility_latest[VISIBILITY_TEST_SLOTS];
@@ -757,6 +1761,13 @@ struct gl_device
 	visible */
 	BOOL visibility_unavailable;
 	BOOL visibility_logging;
+	BOOL visibility_cpu_queries;
+	GLuint flare_counter_buffer;
+	BOOL flare_shader_failed;
+	BOOL preparing_flare_draw;
+	unsigned long flare_draw_count;
+	BOOL use_flare_batch;
+	float flare_vertices[VISIBILITY_TEST_SLOTS][4][4];
 	/* except with AMD's own driver, the GPU copies each batch's counts into
 	its part of this buffer, mapped for the CPU to read */
 	GLuint visibility_buffer;
@@ -769,6 +1780,7 @@ struct gl_device
 	/* a pipeline flush every flush_every draws (draw_flush), 0 never */
 	unsigned long flush_every;
 	unsigned long flush_draws;
+	BOOL shadow_compiler_requested;
 #endif
 
 	unsigned long frame;
@@ -778,6 +1790,123 @@ struct gl_device
 };
 
 static struct gl_device device;
+static int material_preparing;
+#ifndef HALO_GLES
+/* Owned only by the loading pass. Gameplay targets and vertex streams are
+   never used for preparatory draws. */
+static GLuint prepare_fbo, prepare_color, prepare_array;
+static BOOL prepare_spot_models;
+static GLint prepare_draw_target;
+static void finish_shadow_programs(void);
+#endif
+
+int render_prepare_texture(void const *header)
+{
+#ifndef HALO_GLES
+	struct xgpu_texture_description description;
+	GLenum target;
+	if (device.gl_ready) return xgpu_texture_get(header, NULL, &target, &description) != 0;
+#else
+	(void)header;
+#endif
+	return 0;
+}
+
+/* Keep the warm-up framebuffer and VAO alive while the loading screen
+   temporarily needs ordinary texture bindings and a real backbuffer draw. */
+#ifndef HALO_GLES
+int render_material_prepare_set_draw_flags(int flags)
+{
+	int previous = material_preparing;
+	if (!flags)
+	{
+		memset(device.textures, 0, sizeof(device.textures));
+		if (prepare_fbo) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prepare_draw_target);
+		xgpu_gl_end_external_pass();
+	}
+	material_preparing = flags;
+	return previous;
+}
+#endif
+
+int render_material_prepare_mode(int enabled)
+{
+#ifndef HALO_GLES
+	if (!device.gl_ready) return 0;
+	material_preparing = enabled;
+	if (enabled & MATERIAL_PREPARE_SHADOWS)
+	{
+		GLint previous;
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prepare_draw_target);
+		glGetIntegerv(GL_RENDERBUFFER_BINDING, &previous);
+		glGenRenderbuffers(1, &prepare_color);
+		glGenFramebuffers(1, &prepare_fbo);
+		if (prepare_color && prepare_fbo)
+		{
+			glBindRenderbuffer(GL_RENDERBUFFER, prepare_color);
+			glRenderbufferStorageMultisample(GL_RENDERBUFFER, 0, GL_RGBA8, 1, 1);
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prepare_fbo);
+			glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, prepare_color);
+			if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+				glGenVertexArrays(1, &prepare_array);
+		}
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prepare_draw_target);
+		glBindRenderbuffer(GL_RENDERBUFFER, previous);
+		prepare_spot_models = prepare_array &&
+			(config_boolean("display.environment_fixtures") || config_boolean("display.flashlight_shadows"));
+	}
+	if (!enabled)
+	{
+		if (prepare_array)
+		{
+			render_material_prepare_set_draw_flags(0);
+			finish_shadow_programs();
+		}
+		if (prepare_array) glDeleteVertexArrays(1, &prepare_array);
+		if (prepare_fbo)
+		{
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prepare_draw_target);
+			glDeleteFramebuffers(1, &prepare_fbo);
+			xgpu_gl_end_external_pass();
+		}
+		if (prepare_color) glDeleteRenderbuffers(1, &prepare_color);
+		prepare_array = prepare_fbo = prepare_color = 0;
+		memset(device.textures, 0, sizeof(device.textures));
+	}
+	return 1;
+#else
+	(void)enabled;
+	return 0;
+#endif
+}
+
+/* The game owns map boundaries; only this backend knows whether GL exists. */
+void render_prepare_map(char const *name)
+{
+#ifndef HALO_GLES
+	prepare_spot_models = FALSE;
+	if (device.gl_ready)
+	{
+		shader_prepare_begin(name, program_cache_load, program_cache_store);
+		if (config_boolean("display.shader_prepare")) xgpu_texture_names_prepare();
+	}
+#else
+	(void)name;
+#endif
+}
+
+void render_prepare_end(void)
+{
+#ifndef HALO_GLES
+	prepare_spot_models = FALSE;
+	if (device.gl_ready)
+	{
+		shader_prepare_end();
+		xgpu_mcc_decode_dispose();
+		xgpu_texture_names_dispose();
+	}
+#endif
+}
 
 /* debug.gpu_stats prints these once a second */
 static struct
@@ -832,6 +1961,23 @@ static struct
 	const char *dump_shaders;
 	BOOL statistics;
 } debug_settings;
+
+#ifndef HALO_GLES
+/* display.frames_in_flight: a fence after each frame's swap, and the frame
+that many before waited for (frame_pacing_wait). Without it a driver queues
+frames until its own limit, then blocks for several at once at whatever
+call fills its queue: on Intel graphics on Windows, a frame of 50-60 ms
+every sixth frame (some 15 fps felt at 80 fps). OpenGL ES's frames are
+paced by its stream buffer ring instead (host_gl_wait_frame). */
+#define MAXIMUM_FRAMES_IN_FLIGHT 8
+
+static struct
+{
+	long limit;
+	GLsync fences[MAXIMUM_FRAMES_IN_FLIGHT];
+	long next;
+} frame_pacing;
+#endif
 
 /* ---------- GL state cache
 
@@ -946,6 +2092,11 @@ static struct
 static void vertex_array_cache_invalidate(void);
 #endif
 
+int xgpu_gl_ready(void)
+{
+	return device.gl_ready;
+}
+
 void xgpu_gl_state_invalidate(void)
 {
 	memset(&gl_state, 0xff, sizeof(gl_state));
@@ -957,6 +2108,16 @@ void xgpu_gl_state_invalidate(void)
 	vertex_array_cache_invalidate();
 #endif
 }
+
+#ifndef HALO_GLES
+void xgpu_gl_end_external_pass(void)
+{
+	/* The same handoff as the existing anti-alias/HDR passes. Keep the
+	   device's D3D state authoritative instead of querying the GL worker. */
+	glBindVertexArray(device.vertex_array);
+	xgpu_gl_state_invalidate();
+}
+#endif
 
 /* (a unit the shadows still said had it would never be bound to a new
 texture GL gives its name to; and a stage no draw samples keeps what was
@@ -1137,7 +2298,7 @@ static struct vertex_array_entry *vertex_array_get(const struct vertex_layout *l
 		if (entry->hash == hash && !memcmp(&entry->layout, layout, sizeof(*layout)))
 			return entry;
 	}
-	entry = calloc(1, sizeof(*entry));
+	entry = device_record_new(sizeof(*entry));
 	entry->hash = hash;
 	entry->layout = *layout;
 	memset(entry->bindings, 0xff, sizeof(entry->bindings));
@@ -1356,6 +2517,10 @@ void WINAPI D3DDevice_BlockUntilVerticalBlank(void)
 	/* (the loading screen's last call: its frame, for the next frame's
 	trails) */
 	front_buffer_take();
+	/* The blocking Xbox copy sleeps in cache_copy_get_status. Standalone
+	frames use the loader's 60 Hz clock. Neither needs a second wait. */
+	if (map_loading_active())
+		return;
 
 	vertical_blank_start();
 	pthread_mutex_lock(&vertical_blank_lock);
@@ -1481,9 +2646,17 @@ static void render_target_storage(const struct xgpu_render_target *target)
 	if (target->format == GL_DEPTH24_STENCIL8)
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, (GLsizei)target->gl_width, (GLsizei)target->gl_height, 0,
 			GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
+	else if (target->format == GL_DEPTH32F_STENCIL8)
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH32F_STENCIL8, (GLsizei)target->gl_width, (GLsizei)target->gl_height, 0,
+			GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, NULL);
 	else if (target->format == GL_RGBA16F)
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, (GLsizei)target->gl_width, (GLsizei)target->gl_height, 0,
 			GL_RGBA, GL_HALF_FLOAT, NULL);
+#ifndef HALO_GLES
+	else if (target->format == GL_RGBA16)
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16, (GLsizei)target->gl_width, (GLsizei)target->gl_height, 0,
+			GL_RGBA, GL_UNSIGNED_SHORT, NULL);
+#endif
 	else
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)target->gl_width, (GLsizei)target->gl_height, 0,
 			GL_BGRA, GL_UNSIGNED_BYTE, NULL);
@@ -1495,11 +2668,14 @@ static struct render_target_entry *render_target_get(const D3DSurface *surface)
 	unsigned long width, height, slot;
 	long screen;
 	BOOL depth;
+	GLint previous_texture;
+	struct render_target_entry **table_link = NULL;
 
 	if (!surface || !surface->Data)
 		return NULL;
 	float scale[2] = { 1.0f, 1.0f };
 	enum render_target_kind kind = _render_target_plain;
+	long shadow_slot = 0;
 
 	/* (an entry lives until its scale no longer fits: render_targets_evict) */
 	screen = halo_screen_width();
@@ -1508,7 +2684,10 @@ static struct render_target_entry *render_target_get(const D3DSurface *surface)
 		if (recent_render_targets[slot].entry && recent_render_targets[slot].data == surface->Data &&
 			recent_render_targets[slot].format == surface->Format && recent_render_targets[slot].size == surface->Size &&
 			recent_render_targets[slot].screen_width == screen && recent_render_targets[slot].scale[0] == screen_scale[0] &&
-			recent_render_targets[slot].scale[1] == screen_scale[1])
+			recent_render_targets[slot].scale[1] == screen_scale[1] &&
+			(recent_render_targets[slot].entry->kind != _render_target_shadow_map ||
+				(recent_render_targets[slot].entry->target.scale[0] == (float)shadow_scale_of(surface->Data) &&
+					recent_render_targets[slot].entry->slot == shadow_slot_of(surface->Data))))
 		{
 			return recent_render_targets[slot].entry;
 		}
@@ -1528,20 +2707,32 @@ static struct render_target_entry *render_target_get(const D3DSurface *surface)
 	}
 	else if (!depth && surface_is_shadow_map(surface))
 	{
-		scale[0] = (float)halo_shadow_map_scale();
+		scale[0] = (float)shadow_scale_of(surface->Data);
 		scale[1] = scale[0];
 		kind = _render_target_shadow_map;
+		shadow_slot = shadow_slot_of(surface->Data);
 	}
-	for (entry = *render_target_bucket(surface->Data); entry; entry = entry->next_in_bucket)
+	if (kind == _render_target_shadow_map && (table_link = shadow_slot_table_link(scale[0], shadow_slot)) != NULL)
 	{
-		if (entry->target.data == surface->Data && entry->target.width == width &&
+		entry = *table_link;
+		if (entry && entry->target.data == surface->Data && entry->target.width == width &&
 			entry->target.height == height && entry->target.depth == depth &&
 			entry->target.scale[0] == scale[0] && entry->target.scale[1] == scale[1])
 		{
 			return render_target_remember(surface, screen, entry);
 		}
 	}
-	entry = calloc(1, sizeof(*entry));
+	for (entry = table_link ? NULL : *render_target_bucket(surface->Data); entry; entry = entry->next_in_bucket)
+	{
+		if (entry->target.data == surface->Data && entry->target.width == width &&
+			entry->target.height == height && entry->target.depth == depth &&
+			entry->target.scale[0] == scale[0] && entry->target.scale[1] == scale[1] &&
+			entry->slot == shadow_slot)
+		{
+			return render_target_remember(surface, screen, entry);
+		}
+	}
+	entry = device_record_new(sizeof(*entry));
 	entry->target.data = surface->Data;
 	entry->target.width = width;
 	entry->target.height = height;
@@ -1549,29 +2740,64 @@ static struct render_target_entry *render_target_get(const D3DSurface *surface)
 	entry->target.scale[0] = scale[0];
 	entry->target.scale[1] = scale[1];
 	entry->kind = kind;
+	entry->slot = shadow_slot;
 	entry->target.gl_width = (unsigned long)(width * scale[0] + 0.5f);
 	entry->target.gl_height = (unsigned long)(height * scale[1] + 0.5f);
 	entry->screen_buffer = surface->Data == (depth ? device.depth_buffer.Data : device.back_buffer.Data);
-	entry->target.format = depth ? GL_DEPTH24_STENCIL8 :
-		entry->screen_buffer && hdr.active ? GL_RGBA16F : GL_RGBA8;
+	entry->target.format = depth ? (xgpu_reversed_depth ? GL_DEPTH32F_STENCIL8 : GL_DEPTH24_STENCIL8) :
+		entry->screen_buffer ? back_buffer_format() : GL_RGBA8;
+	/* Textures may already be selected for this draw. Allocating its target
+	 * must not replace the active sampler's input with the output image. */
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
 	glGenTextures(1, &entry->target.texture);
 	glBindTexture(GL_TEXTURE_2D, entry->target.texture);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 	render_target_storage(&entry->target);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)previous_texture);
 	xgpu_gl_state_invalidate();
 	entry->next = render_targets;
 	render_targets = entry;
+	/* (one the table had for another address stays in render_targets,
+	freed with the rest: render_targets_evict) */
+	if (table_link)
+	{
+		if (*table_link)
+			(*table_link)->in_slot_table = FALSE;
+		*table_link = entry;
+		entry->in_slot_table = TRUE;
+		entry->next_in_bucket = NULL;
+		return entry;
+	}
 	entry->next_in_bucket = *render_target_bucket(entry->target.data);
 	*render_target_bucket(entry->target.data) = entry;
+	/* (a texture at its address is drawn from it from now on) */
+	xgpu_texture_lookups_changed();
 	return entry;
 }
 
 struct xgpu_render_target *xgpu_render_target_find(unsigned long data)
 {
 	struct render_target_entry *entry, *best = NULL;
+	struct render_target_entry **table_link;
+
+	/* (a shadow map's slot past the first: shadow_slot_table) */
+	if (data && data == shadow_slot_data && shadow_slot_current > 0)
+	{
+		table_link = shadow_slot_table_link((float)shadow_scale_of(data), shadow_slot_current);
+		if (table_link && *table_link && (*table_link)->target.data == data)
+			return &(*table_link)->target;
+	}
 
 	for (entry = *render_target_bucket(data); entry; entry = entry->next_in_bucket)
 	{
+		/* (a shadow map: the texture of the shadow being drawn's scale,
+		halo_shadow_map_size, and slot, halo_shadow_map_select; each scale's
+		and slot's were drawn into this frame) */
+		if (entry->target.data == data && !entry->target.depth && entry->kind == _render_target_shadow_map &&
+			entry->target.scale[0] == (float)shadow_scale_of(data) && entry->slot == shadow_slot_of(data))
+		{
+			return &entry->target;
+		}
 		if (entry->target.data == data && !entry->target.depth && (!best || entry->last_rendered > best->last_rendered))
 			best = entry;
 	}
@@ -1580,7 +2806,7 @@ struct xgpu_render_target *xgpu_render_target_find(unsigned long data)
 
 /* the framebuffer of these textures, or with renderbuffers, of these
 multisampled renderbuffers (render_target_multisample) */
-static GLuint framebuffer_find(GLuint color, GLuint depth, BOOL renderbuffers)
+static GLuint framebuffer_find(GLuint color, GLuint depth, BOOL renderbuffers, GLuint sample_depth)
 {
 	struct framebuffer_entry *entry, **link;
 	GLenum draw_buffer = color ? GL_COLOR_ATTACHMENT0 : GL_NONE;
@@ -1597,7 +2823,7 @@ static GLuint framebuffer_find(GLuint color, GLuint depth, BOOL renderbuffers)
 			return entry->framebuffer;
 		}
 	}
-	entry = calloc(1, sizeof(*entry));
+	entry = device_record_new(sizeof(*entry));
 	entry->color = color;
 	entry->depth = depth;
 	entry->renderbuffers = renderbuffers;
@@ -1607,6 +2833,11 @@ static GLuint framebuffer_find(GLuint color, GLuint depth, BOOL renderbuffers)
 	{
 		if (color)
 			glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
+#ifndef HALO_GLES
+		if (sample_depth)
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D_MULTISAMPLE, sample_depth, 0);
+		else
+#endif
 		if (depth)
 			glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth);
 	}
@@ -1628,8 +2859,28 @@ static GLuint framebuffer_find(GLuint color, GLuint depth, BOOL renderbuffers)
 
 static GLuint framebuffer_get(GLuint color, GLuint depth)
 {
-	return framebuffer_find(color, depth, FALSE);
+	return framebuffer_find(color, depth, FALSE, 0);
 }
+
+static GLuint multisample_framebuffer(GLuint color, struct xgpu_render_target *depth)
+{
+	GLuint sample_depth = 0;
+#ifndef HALO_GLES
+	if (depth) sample_depth = depth->sample_depth;
+#endif
+	return framebuffer_find(color, depth ? depth->multisample : 0, TRUE, sample_depth);
+}
+
+#ifndef HALO_GLES
+static void framebuffers_forget(GLuint attachment, BOOL renderbuffers);
+static void sample_views_dispose(struct xgpu_render_target *target)
+{
+	if (target->sample_stencil) glDeleteTextures(1, &target->sample_stencil);
+	if (target->sample_depth) glDeleteTextures(1, &target->sample_depth);
+	target->sample_stencil = target->sample_depth = 0;
+	target->sample_views_failed = FALSE;
+}
+#endif
 
 /* ---------- multisampling
 
@@ -1658,8 +2909,8 @@ static void render_target_resolve(struct xgpu_render_target *target)
 		return;
 	target->unresolved = FALSE;
 	/* (both found first: making a framebuffer binds it) */
-	read = target->depth ? framebuffer_find(0, target->multisample, TRUE) :
-		framebuffer_find(target->multisample, 0, TRUE);
+	read = target->depth ? multisample_framebuffer(0, target) :
+		multisample_framebuffer(target->multisample, NULL);
 	draw = target->depth ? framebuffer_get(0, target->texture) : framebuffer_get(target->texture, 0);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
@@ -1681,6 +2932,10 @@ static void render_target_multisample(struct xgpu_render_target *target, int sam
 	if (target->samples == samples)
 		return;
 	render_target_resolve(target);
+#ifndef HALO_GLES
+	if (target->sample_depth) framebuffers_forget(target->multisample, TRUE);
+	sample_views_dispose(target);
+#endif
 	if (!target->multisample)
 		glGenRenderbuffers(1, &target->multisample);
 	glBindRenderbuffer(GL_RENDERBUFFER, target->multisample);
@@ -1690,8 +2945,8 @@ static void render_target_multisample(struct xgpu_render_target *target, int sam
 	target->samples = samples;
 	if (!samples)
 		return;
-	draw = target->depth ? framebuffer_find(0, target->multisample, TRUE) :
-		framebuffer_find(target->multisample, 0, TRUE);
+	draw = target->depth ? multisample_framebuffer(0, target) :
+		multisample_framebuffer(target->multisample, NULL);
 #ifdef HALO_GLES
 	/* (ES blits into no multisampled framebuffer: it is cleared instead. A
 	change of the setting is taken up between frames, and the frame clears
@@ -1781,8 +3036,8 @@ static BOOL bind_targets(BOOL *has_depth)
 		render_target_multisample(&depth->target, samples);
 	if (samples)
 	{
-		state_framebuffer(framebuffer_find(color ? color->target.multisample : 0,
-			depth ? depth->target.multisample : 0, TRUE));
+		state_framebuffer(multisample_framebuffer(color ? color->target.multisample : 0,
+			depth ? &depth->target : NULL));
 		if (color)
 			color->target.unresolved = TRUE;
 		if (depth)
@@ -1798,19 +3053,294 @@ static BOOL bind_targets(BOOL *has_depth)
 	return TRUE;
 }
 
+
+#ifndef HALO_GLES
+/* Every cached color attachment sharing this depth buffer must also accept
+   the new image. Passing zero restores the original renderbuffer. */
+static BOOL multisample_attach_depth(GLuint renderbuffer, GLuint image)
+{
+	struct framebuffer_entry *fb;
+	for (fb = framebuffers; fb; fb = fb->next)
+	{
+		if (!fb->renderbuffers || fb->depth != renderbuffer)
+			continue;
+		glBindFramebuffer(GL_FRAMEBUFFER, fb->framebuffer);
+		if (image)
+		{
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D_MULTISAMPLE, image, 0);
+			if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+				return FALSE;
+		}
+		else
+			glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, renderbuffer);
+	}
+	return TRUE;
+}
+
+/* A shadow receiver needs individual depth and stencil samples. On its first
+   use, move the renderbuffer into sampleable storage without changing a sample.
+   Cached framebuffers keep their names, including the current D3D destination. */
+int xgpu_gl_scene_sample_views(unsigned int framebuffer, unsigned int *depth, unsigned int *stencil)
+{
+	struct render_target_entry *entry = render_target_get(device.depth_stencil);
+	struct xgpu_render_target *target;
+	GLuint copy = 0, image = 0, view = 0;
+	GLenum none = GL_NONE;
+	if (!entry) return 0;
+	target = &entry->target;
+	if (!target->depth || !target->samples || target->sample_views_failed) return 0;
+	if (!target->sample_depth)
+	{
+		glGenTextures(1, &image);
+		glActiveTexture(GL_TEXTURE6);
+		glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, image);
+		glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, target->samples, target->format,
+			target->gl_width, target->gl_height, GL_TRUE);
+		glGenTextures(1, &view);
+		glTextureView(view, GL_TEXTURE_2D_MULTISAMPLE, image, target->format, 0, 1, 0, 1);
+		glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, view);
+		glTexParameteri(GL_TEXTURE_2D_MULTISAMPLE, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+		glGenFramebuffers(1, &copy);
+		glBindFramebuffer(GL_FRAMEBUFFER, copy);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D_MULTISAMPLE, image, 0);
+		glDrawBuffers(1, &none);
+		glReadBuffer(GL_NONE);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+		{
+			glDisable(GL_SCISSOR_TEST);
+			glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+			glBlitFramebuffer(0, 0, target->gl_width, target->gl_height, 0, 0, target->gl_width, target->gl_height,
+				GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+			if (glGetError() == GL_NO_ERROR && multisample_attach_depth(target->multisample, image) && glGetError() == GL_NO_ERROR)
+			{
+				target->sample_depth = image;
+				target->sample_stencil = view;
+				glBindRenderbuffer(GL_RENDERBUFFER, target->multisample);
+				glRenderbufferStorageMultisample(GL_RENDERBUFFER, 0, target->format, 1, 1);
+				glBindRenderbuffer(GL_RENDERBUFFER, 0);
+			}
+		}
+		glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+		glDeleteFramebuffers(1, &copy);
+		if (!target->sample_depth)
+		{
+			multisample_attach_depth(target->multisample, 0);
+			glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+			glDeleteTextures(1, &image);
+			glDeleteTextures(1, &view);
+			target->sample_views_failed = TRUE;
+			glGetError();
+			return 0;
+		}
+	}
+	*depth = target->sample_depth;
+	*stencil = target->sample_stencil;
+	return 1;
+}
+int xgpu_gl_scene_target(unsigned int *framebuffer, int size[2],
+    unsigned int *depth_format, unsigned int *copy_source, int viewport[4], float pixel_center[2])
+{
+    BOOL has_depth;
+    struct render_target_entry *depth;
+    if (!device.gl_ready || !bind_targets(&has_depth) || !has_depth) return 0;
+    depth = render_target_get(device.depth_stencil);
+    if (!depth) return 0;
+    *framebuffer = gl_state.framebuffer;
+    size[0] = depth->target.gl_width;
+    size[1] = depth->target.gl_height;
+    *depth_format = depth->target.format;
+    *copy_source = target_samples == 1 ? depth->target.texture : 0;
+    pixel_center[0] = target_scale[0] * (0.5f + UI_OFFSET);
+    pixel_center[1] = target_scale[1] * 0.5f;
+    viewport[0] = target_pixel((float)device.viewport.X, 0);
+    viewport[1] = target_pixel((float)device.viewport.Y, 1);
+    viewport[2] = target_pixel((float)(device.viewport.X + device.viewport.Width), 0) - viewport[0];
+    viewport[3] = target_pixel((float)(device.viewport.Y + device.viewport.Height), 1) - viewport[1];
+    return size[0] > 0 && size[1] > 0 && viewport[2] > 0 && viewport[3] > 0 ? target_samples : 0;
+}
+#endif
+
 /* ---------- display.hdr */
 
-static const char *const tone_mapping_names[NUMBER_OF_XGPU_TONE_MAPPINGS] = { "neutral", "aces", "reinhard" };
+static const char *const tone_mapping_names[NUMBER_OF_XGPU_TONE_MAPPINGS] =
+	{ "neutral", "aces", "reinhard", "gt7" };
 
-/* display.hdr's settings, if they have changed: the back buffer's entries
+/* the HDR calibration screen (port/linux/game/menu_functions.c), while it
+is drawn: the pattern of its row chosen (HDR_CALIBRATION_PEAK or
+HDR_CALIBRATION_PAPER_WHITE), and the paper white and peak it shows, in
+nits (0 for Windows'), which the display takes in place of the settings'
+until the screen closes (OK writes them to the settings) */
+enum
+{
+	HDR_CALIBRATION_PEAK,
+	HDR_CALIBRATION_PAPER_WHITE
+};
+
+static struct
+{
+	/* device.frame + 1 of the frame the screen was last drawn in; 0 never */
+	unsigned long frame;
+	int pattern;
+	int paper_white, peak_brightness;
+} hdr_calibration;
+
+/* a setting in nits, within lowest and highest; 0 (Windows' own) stays */
+static int hdr_nits(int value, int lowest, int highest)
+{
+	return value <= 0 ? 0 : value < lowest ? lowest : value > highest ? highest : value;
+}
+
+/* the calibration screen was drawn in this frame, or (or_last_frame) in
+this frame or the one before: it says so as it is drawn, after this frame's
+halo_screen_commit */
+static BOOL hdr_calibration_shown(BOOL or_last_frame)
+{
+	return hdr.float_window && hdr_calibration.frame &&
+		device.frame + 1 - hdr_calibration.frame <= (or_last_frame ? 1UL : 0UL);
+}
+
+int halo_hdr_calibration_available(void)
+{
+	return hdr.float_window && hdr.display_on;
+}
+
+void halo_hdr_calibration_show(int pattern, int paper_white, int peak_brightness)
+{
+	hdr_calibration.frame = device.frame + 1;
+	hdr_calibration.pattern = pattern;
+	hdr_calibration.paper_white = hdr_nits(paper_white, 80, 1000);
+	hdr_calibration.peak_brightness = hdr_nits(peak_brightness, 250, 10000);
+}
+
+/* a rectangle of the menus' 640 by 480 units (the screen's middle, as the
+menus are drawn) as corners in the window, row 0 at the bottom, where the
+back buffer is drawn at window's x, y, width and height */
+static void hdr_calibration_place(const struct render_target_entry *back_buffer, const int window[4], float left,
+	float top, float right, float bottom, GLint corners[4])
+{
+	float across = (float)window[2] / (float)back_buffer->target.width;
+	float down = (float)window[3] / (float)back_buffer->target.height;
+	float offset = (float)(halo_screen_width() - 640) / 2.0f;
+
+	corners[0] = window[0] + (GLint)((left + offset) * across + 0.5f);
+	corners[2] = window[0] + (GLint)((right + offset) * across + 0.5f);
+	corners[1] = window[1] + window[3] - (GLint)(bottom * down + 0.5f);
+	corners[3] = window[1] + window[3] - (GLint)(top * down + 0.5f);
+}
+
+/* a square, and a ring in it, of the menus' units: its left and top, the
+square's colour and the ring's (scRGB) */
+static void hdr_calibration_square(const struct render_target_entry *back_buffer, const int window[4], float left,
+	float top, float square_color, float ring_color)
+{
+	/* (the square's side, and the ring's radii) */
+	const float SIDE = 180.0f, OUTER = 62.0f, INNER = 42.0f;
+	float down = (float)window[3] / (float)back_buffer->target.height;
+	float color[3], ring[4];
+	GLint corners[4];
+
+	hdr_calibration_place(back_buffer, window, left, top, left + SIDE, top + SIDE, corners);
+	color[0] = color[1] = color[2] = square_color;
+	ring[0] = ring[1] = ring[2] = ring[3] = 0.0f;
+	xgpu_post_fill(corners, color, ring);
+	color[0] = color[1] = color[2] = ring_color;
+	ring[0] = (float)(corners[0] + corners[2]) / 2.0f;
+	ring[1] = (float)(corners[1] + corners[3]) / 2.0f;
+	ring[2] = OUTER * down;
+	ring[3] = INNER * down;
+	xgpu_post_fill(corners, color, ring);
+}
+
+/* the calibration screen's pattern, over its menus, between its rows and
+its help. The peak's: a square at the peak shown, and in it a ring at 10000
+nits, brighter than any display shows, which disappears into the square
+once the square is as bright as the display goes. Paper white's: a grey
+scale up to white at the paper white shown, as the menus' white then is,
+beside a square of that white with a ring in it at the peak, the light past
+white. */
+static void hdr_calibration_draw(const struct render_target_entry *back_buffer, const int window[4])
+{
+	/* (scRGB, 1.0 at 80 nits) */
+	const float BRIGHTEST = 10000.0f / 80.0f;
+	const int GREYS = 8;
+	float paper = hdr.sdr_white, peak = hdr.sdr_white * hdr.tone_mapping.peak;
+
+	if (hdr_calibration.pattern == HDR_CALIBRATION_PEAK)
+	{
+		hdr_calibration_square(back_buffer, window, 230.0f, 146.0f, peak, BRIGHTEST);
+	}
+	else
+	{
+		float ring[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		int grey;
+
+		for (grey = 0; grey < GREYS; grey++)
+		{
+			float color[3];
+			GLint corners[4];
+
+			/* (the menus' values are gamma encoded, as the presentation's) */
+			color[0] = color[1] = color[2] = powf((float)(grey + 1) / (float)GREYS, 2.2f) * paper;
+			hdr_calibration_place(back_buffer, window, 100.0f + 26.0f * (float)grey, 166.0f,
+				100.0f + 26.0f * (float)(grey + 1), 306.0f, corners);
+			xgpu_post_fill(corners, color, ring);
+		}
+		hdr_calibration_square(back_buffer, window, 360.0f, 146.0f, paper, peak);
+	}
+}
+
+static BOOL bloom_active;
+static BOOL surface_bloom_enabled;
+static unsigned char surface_bloom_lightmap;
+
+void halo_surface_bloom_lightmap(int sand)
+{
+	struct render_target_entry *entry;
+	BOOL has_depth;
+
+	if (!surface_bloom_enabled || !bloom_active || material_preparing)
+		return;
+	if (!surface_bloom_lightmap)
+	{
+		/* Don't allocate or clear a mask until the first sand draw in this view. */
+		if (!sand || !device.render_target || device.render_target->Data != device.back_buffer.Data ||
+			!bind_targets(&has_depth) || !has_depth)
+			return;
+		entry = render_target_get(device.render_target);
+		surface_bloom_enabled = entry && xgpu_post_surface_bloom_begin(gl_state.framebuffer,
+			entry->target.gl_width, entry->target.gl_height, entry->target.samples);
+		xgpu_gl_state_invalidate();
+		if (!surface_bloom_enabled)
+			return;
+	}
+	surface_bloom_lightmap = sand ? _surface_bloom_sand : _surface_bloom_occluder;
+}
+
+void halo_surface_bloom_end(void)
+{
+	if (surface_bloom_lightmap)
+	{
+		xgpu_post_surface_bloom_end(surface_bloom_enabled);
+		xgpu_gl_state_invalidate();
+		surface_bloom_lightmap = _surface_bloom_none;
+	}
+}
+
+/* update the scene's post-processing settings together. With display.hdr
+the back buffer's entries
 are made again in the format it takes (what they held is lost, and a frame
 clears them before it draws) */
 static void hdr_read(void)
 {
-	const char *curve;
+	const char *curve, *bloom;
+	float bloom_strength;
 	double exposure;
 	BOOL wanted, supported = TRUE, active;
+#ifndef HALO_GLES
+	BOOL dithering;
+#endif
 	struct render_target_entry *entry;
+	GLenum format = back_buffer_format();
 	int value;
 
 	if (!device.gl_ready || (hdr.read && hdr.read_at == config_changes()))
@@ -1820,23 +3350,31 @@ static void hdr_read(void)
 #ifdef HALO_GLES
 		glGetInternalformativ(GL_RENDERBUFFER, GL_RGBA16F, GL_SAMPLES, 1, &hdr.maximum_samples);
 #else
-		GLint component_type = GL_NONE;
+		GLint component_type = GL_NONE, bits = 0;
 
-		/* (the window's own framebuffer, as display.hdr_output made it) */
+		/* (the window's own framebuffer, as display.hdr_output or
+		display.color_depth made it) */
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
 		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT,
 			GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &component_type);
 		hdr.float_window = component_type == GL_FLOAT;
+		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT,
+			GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, &bits);
+		hdr.ten_bit_window = !hdr.float_window && bits >= 10 && config_integer("display.color_depth") >= 10;
+		hdr.window_steps = bits >= 10 ? 1023.0f : 255.0f;
 		xgpu_gl_state_invalidate();
 #endif
 		hdr.sdr_white = 1.0f;
 		hdr.tone_mapping.peak = 1.0f;
+		hdr.tone_mapping.paper = 0.0f;
 	}
 	hdr.read = TRUE;
 	hdr.read_at = config_changes();
 	curve = config_string("display.hdr_tone_mapping");
 	exposure = config_real("display.hdr_exposure");
 	wanted = config_boolean("display.hdr");
+	hdr.paper_white = hdr_nits((int)config_integer("display.hdr_paper_white"), 80, 1000);
+	hdr.peak_brightness = hdr_nits((int)config_integer("display.hdr_peak_brightness"), 250, 10000);
 	for (value = NUMBER_OF_XGPU_TONE_MAPPINGS - 1; value > 0 && strcmp(curve, tone_mapping_names[value]); value--)
 	{
 	}
@@ -1845,6 +3383,23 @@ static void hdr_read(void)
 	supported = xgpu_capabilities.color_buffer_half_float;
 #endif
 	active = wanted && supported && xgpu_post_prepare_hdr();
+	bloom_active = FALSE;
+	bloom = config_string("display.bloom");
+	if (!strcmp(bloom, "stronger"))
+		bloom_strength = 1.50f;
+	else if (!strcmp(bloom, "strong"))
+		bloom_strength = 1.25f;
+	else
+		bloom_strength = !strcmp(bloom, "default") ? 1.0f : 0.0f;
+	if (bloom_strength > 0.0f)
+	{
+		bloom_active = xgpu_post_prepare_bloom(active, bloom_strength);
+		xgpu_gl_state_invalidate();
+	}
+	surface_bloom_enabled = bloom_active && config_boolean("display.surface_bloom") &&
+		xgpu_post_prepare_surface_bloom(active);
+	if (!surface_bloom_enabled)
+		xgpu_post_surface_bloom_dispose();
 	/* (logged as it changes) */
 	if (active != hdr.active || wanted != hdr.wanted ||
 		(active && (value != hdr.tone_mapping.curve || (float)exposure != hdr.tone_mapping.exposure)))
@@ -1862,9 +3417,16 @@ static void hdr_read(void)
 	hdr.wanted = wanted;
 	hdr.tone_mapping.curve = value;
 	hdr.tone_mapping.exposure = (float)exposure;
-	if (active == hdr.active)
-		return;
 	hdr.active = active;
+#ifndef HALO_GLES
+	/* (a floating-point window has no steps to dither to) */
+	dithering = config_boolean("display.dithering") && !hdr.float_window && xgpu_post_prepare_hdr();
+	if (dithering != hdr.dithering)
+		platform_log("display: dithering %s (%d-bit window)", dithering ? "on" : "off", hdr.window_steps > 255.0f ? 10 : 8);
+	hdr.dithering = dithering;
+#endif
+	if (back_buffer_format() == format)
+		return;
 	for (entry = render_targets; entry; entry = entry->next)
 	{
 		if (!entry->screen_buffer || entry->target.depth)
@@ -1872,7 +3434,7 @@ static void hdr_read(void)
 		/* (the multisampled renderbuffer takes the format when it is next
 		made: render_target_multisample) */
 		render_target_multisample(&entry->target, 0);
-		entry->target.format = active ? GL_RGBA16F : GL_RGBA8;
+		entry->target.format = back_buffer_format();
 		glBindTexture(GL_TEXTURE_2D, entry->target.texture);
 		render_target_storage(&entry->target);
 	}
@@ -1889,12 +3451,83 @@ static void visibility_results_initialize(void);
 static BOOL visibility_readback_gl_ok(const char *phase);
 #endif
 
-static void gl_initialize(void)
+#ifndef HALO_GLES
+static GLuint create_sequential_quad_buffer(void);
+#endif
+
+static BOOL stream_buffer_allocate(GLenum target, GLuint buffer, GLint size)
+{
+#ifndef HALO_GLES
+	GLint bytes = 0;
+#endif
+
+	if (!buffer)
+		return FALSE;
+	glBindBuffer(target, buffer);
+	glBufferData(target, size, NULL, GL_STREAM_DRAW);
+#ifndef HALO_GLES
+	glGetBufferParameteriv(target, GL_BUFFER_SIZE, &bytes);
+	return bytes == size;
+#else
+	return TRUE;
+#endif
+}
+
+static BOOL stream_buffers_initialize(void)
+{
+	int ring;
+#ifndef HALO_GLES
+	const char *vendor = (const char *)glGetString(GL_VENDOR);
+
+	/* (orphaning both buffers each frame can stall firefights on the
+	Radeon RX 9070. It was faster than reuse on the RTX 5070 Ti) */
+	device.stream_buffer_count = vendor && !strcmp(vendor, "ATI Technologies Inc.") ? STREAM_BUFFER_RING : 1;
+#else
+	device.stream_buffer_count = STREAM_BUFFER_RING;
+#endif
+	device.buffer_ring = 0;
+	glGenBuffers(device.stream_buffer_count, device.stream_buffers);
+	glGenBuffers(device.stream_buffer_count, device.index_buffers);
+	for (ring = 0; ring < device.stream_buffer_count; ring++)
+	{
+		if (!stream_buffer_allocate(GL_ARRAY_BUFFER, device.stream_buffers[ring], STREAM_BUFFER_SIZE) ||
+			!stream_buffer_allocate(GL_ELEMENT_ARRAY_BUFFER, device.index_buffers[ring], INDEX_BUFFER_SIZE))
+		{
+			/* (only desktop can fall back to orphaning one pair. ES
+			also indexes its fences and visibility counts by this slot) */
+			int keep = 0;
+
+#ifndef HALO_GLES
+			if (ring)
+				keep = 1;
+#endif
+			glDeleteBuffers(device.stream_buffer_count - keep, device.stream_buffers + keep);
+			glDeleteBuffers(device.stream_buffer_count - keep, device.index_buffers + keep);
+			device.stream_buffer_count = keep;
+			if (!keep)
+			{
+				platform_log("GPU: cannot allocate the vertex and index buffers");
+				return FALSE;
+			}
+			platform_log("GPU: cannot allocate extra vertex and index buffers, using one pair");
+			break;
+		}
+	}
+	device.stream_buffer = device.stream_buffers[0];
+	device.index_buffer = device.index_buffers[0];
+	return TRUE;
+}
+
+static BOOL gl_initialize(void)
 {
 	GLint major = 0, minor = 0;
 	int index;
 
 	glGetIntegerv(GL_MAJOR_VERSION, &major);
+#ifdef HALO_ANDROID
+	platform_log("Android render policy: chip=%d geometry=%s CE textures=%s per-draw refresh=off",
+		android_render_chip, android_geometry_fixes ? "on" : "off", android_texture_fixes ? "on" : "off");
+#endif
 	glGetIntegerv(GL_MINOR_VERSION, &minor);
 #ifdef HALO_GLES
 	{
@@ -1942,10 +3575,11 @@ static void gl_initialize(void)
 			(host_gl_has_extension("GL_EXT_texture_compression_dxt1") &&
 			host_gl_has_extension("GL_ANGLE_texture_compression_dxt3") &&
 			host_gl_has_extension("GL_ANGLE_texture_compression_dxt5"));
-		platform_log("OpenGL ES %d.%d: copy image %d, border clamp %d, anisotropy %d, S3TC %d, sample counting %d, "
-			"base vertex %d (%s), half float targets %d",
+		xgpu_capabilities.astc = host_gl_has_extension("GL_KHR_texture_compression_astc_ldr");
+		platform_log("OpenGL ES %d.%d: copy image %d, border clamp %d, anisotropy %d, S3TC %d, ASTC %d, "
+			"sample counting %d, base vertex %d (%s), half float targets %d",
 			(int)major, (int)minor, xgpu_capabilities.copy_image, xgpu_capabilities.border_clamp,
-			xgpu_capabilities.anisotropy, xgpu_capabilities.s3tc, xgpu_capabilities.atomic_counters,
+			xgpu_capabilities.anisotropy, xgpu_capabilities.s3tc, xgpu_capabilities.astc, xgpu_capabilities.atomic_counters,
 			xgpu_capabilities.base_vertex, base_vertex_source, xgpu_capabilities.color_buffer_half_float);
 	}
 #else
@@ -1957,33 +3591,28 @@ static void gl_initialize(void)
 	}
 	glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
 	glEnable(GL_PROGRAM_POINT_SIZE);
+	/* (read once, at start: the depth buffers' format and the programs
+	depend on it) */
+	{
+		static BOOL read;
+
+		if (!read)
+		{
+			read = TRUE;
+			xgpu_reversed_depth = config_boolean("display.reversed_depth");
+			platform_log("depth: %s", xgpu_reversed_depth ? "32-bit float, reversed" : "24 bits, as the Xbox's");
+		}
+	}
 #endif
 	glGenVertexArrays(1, &device.vertex_array);
 	glBindVertexArray(device.vertex_array);
-#ifdef HALO_GLES
+	if (!stream_buffers_initialize())
 	{
-		int ring;
-
-		glGenBuffers(STREAM_BUFFER_RING, device.stream_buffers);
-		glGenBuffers(STREAM_BUFFER_RING, device.index_buffers);
-		for (ring = 0; ring < STREAM_BUFFER_RING; ring++)
-		{
-			glBindBuffer(GL_ARRAY_BUFFER, device.stream_buffers[ring]);
-			glBufferData(GL_ARRAY_BUFFER, STREAM_BUFFER_SIZE, NULL, GL_STREAM_DRAW);
-			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, device.index_buffers[ring]);
-			glBufferData(GL_ELEMENT_ARRAY_BUFFER, INDEX_BUFFER_SIZE, NULL, GL_STREAM_DRAW);
-		}
-		device.stream_buffer = device.stream_buffers[0];
-		device.index_buffer = device.index_buffers[0];
+		glDeleteVertexArrays(1, &device.vertex_array);
+		return FALSE;
 	}
-#endif
 #ifndef HALO_GLES
-	glGenBuffers(1, &device.stream_buffer);
-	glBindBuffer(GL_ARRAY_BUFFER, device.stream_buffer);
-	glBufferData(GL_ARRAY_BUFFER, STREAM_BUFFER_SIZE, NULL, GL_STREAM_DRAW);
-	glGenBuffers(1, &device.index_buffer);
-	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, device.index_buffer);
-	glBufferData(GL_ELEMENT_ARRAY_BUFFER, INDEX_BUFFER_SIZE, NULL, GL_STREAM_DRAW);
+	device.sequential_quad_buffer = create_sequential_quad_buffer();
 #endif
 	glGenSamplers(D3DTSS_MAXSTAGES, device.samplers);
 #ifdef HALO_GLES
@@ -2038,6 +3667,15 @@ static void gl_initialize(void)
 	debug_settings.dump_shaders = *config_string("debug.gpu_dump_shaders") ?
 		config_string("debug.gpu_dump_shaders") : NULL;
 	debug_settings.statistics = config_boolean("debug.gpu_stats");
+#ifndef HALO_GLES
+	modern_shadows_set_renderer((const char *)glGetString(GL_VENDOR), (const char *)glGetString(GL_RENDERER));
+	program_cache_initialize();
+	frame_pacing.limit = config_integer("display.frames_in_flight");
+	if (frame_pacing.limit < 0)
+		frame_pacing.limit = 0;
+	if (frame_pacing.limit > MAXIMUM_FRAMES_IN_FLIGHT)
+		frame_pacing.limit = MAXIMUM_FRAMES_IN_FLIGHT;
+#endif
 	{
 		GLint renderbuffer_size = 0;
 
@@ -2049,11 +3687,14 @@ static void gl_initialize(void)
 	}
 	xgpu_gl_state_invalidate();
 	device.gl_ready = TRUE;
+	/* display.stats_log's line: the driver's own text for the renderer */
+	stats_log_set_renderer((const char *)glGetString(GL_VENDOR), (const char *)glGetString(GL_RENDERER));
 	if (anti_aliasing_value < 0)
 		anti_aliasing_read();
 	else
 		anti_aliasing_prepare();
 	hdr_read();
+	return TRUE;
 }
 
 /* what display.anti_aliasing's value needs of the GL context, once there is
@@ -2248,7 +3889,17 @@ HRESULT WINAPI Direct3D_CreateDevice(UINT adapter, D3DDEVTYPE device_type, void 
 		viewport_update_constants();
 
 		if (!config_boolean("debug.null_renderer") && platform_video_initialize(width, height))
-			gl_initialize();
+		{
+			if (!gl_initialize())
+			{
+				if (device.back_buffer.Data)
+					platform_contiguous_free(PLATFORM_PHYSICAL_TO_VIRTUAL(device.back_buffer.Data));
+				if (device.depth_buffer.Data)
+					platform_contiguous_free(PLATFORM_PHYSICAL_TO_VIRTUAL(device.depth_buffer.Data));
+				*returned_device = NULL;
+				return E_OUTOFMEMORY;
+			}
+		}
 		else
 			platform_log("Direct3D: running without a window (nothing is displayed)");
 		device.created = TRUE;
@@ -2358,9 +4009,33 @@ long halo_screen_commit(void)
 #ifndef HALO_ANDROID
 	if (hdr.float_window)
 	{
-		float headroom;
+		float sdr_white, headroom, paper, peak;
+		BOOL on = platform_video_hdr(&sdr_white, &headroom);
+		/* (the calibration screen's, while it is drawn) */
+		BOOL calibrating = hdr_calibration_shown(TRUE);
+		int paper_white = calibrating ? hdr_calibration.paper_white : hdr.paper_white;
+		int peak_brightness = calibrating ? hdr_calibration.peak_brightness : hdr.peak_brightness;
 
-		hdr.tone_mapping.peak = platform_video_hdr(&hdr.sdr_white, &headroom) ? headroom : 1.0f;
+		hdr.display_on = on;
+		/* (in nits: scRGB's 1.0 is 80) */
+		paper = paper_white ? (float)paper_white : sdr_white * 80.0f;
+		peak = peak_brightness ? (float)peak_brightness : headroom * sdr_white * 80.0f;
+		if (!on)
+		{
+			paper = sdr_white * 80.0f;
+			peak = paper;
+		}
+		if (peak < paper)
+			peak = paper;
+		if (paper != hdr.sdr_white * 80.0f || peak / paper != hdr.tone_mapping.peak)
+		{
+			if (on && !calibrating)
+				platform_log("HDR: the display's paper white %.0f nits%s, peak %.0f nits%s", paper,
+					paper_white ? "" : " (Windows')", peak, peak_brightness ? "" : " (Windows')");
+		}
+		hdr.sdr_white = paper / 80.0f;
+		hdr.tone_mapping.peak = peak / paper;
+		hdr.tone_mapping.paper = on ? paper / 100.0f : 0.0f;
 	}
 #endif
 	/* display.shadow_resolution, if it has changed: the maps' entries at
@@ -2368,13 +4043,20 @@ long halo_screen_commit(void)
 	if (shadow_scale && shadow_scale_read_at != config_changes())
 	{
 		long shadow = shadow_scale_choose();
+		BOOL reuse = config_boolean("display.shadow_map_reuse");
 
 		shadow_scale_read_at = config_changes();
-		if (shadow != shadow_scale)
+		if (shadow != shadow_scale || reuse != shadow_reuse)
 		{
-			platform_log("shadow maps: %ldx%ld", SHADOW_MAP_SIZE * shadow, SHADOW_MAP_SIZE * shadow);
+			if (shadow != shadow_scale)
+				platform_log("shadow maps: %ldx%ld", SHADOW_MAP_SIZE * shadow, SHADOW_MAP_SIZE * shadow);
 			shadow_scale = shadow;
+			shadow_reuse = reuse;
+			shadow_scale_current = 0;
+			shadow_slots_evicted = TRUE;
 			render_targets_evict();
+			shadow_slots_evicted = FALSE;
+			shadow_slots_freed++;
 		}
 	}
 	if (!screen_width)
@@ -2586,7 +4268,7 @@ static void visibility_results_initialize(void)
 {
 	const char *vendor = (const char *)glGetString(GL_VENDOR);
 	GLsizeiptr size = VISIBILITY_BATCH_COUNT * VISIBILITY_TEST_SLOTS * sizeof(GLuint);
-	GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+	GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
 	BOOL success;
 
 	device.visibility_logging = config_boolean("debug.gl_debug");
@@ -2596,24 +4278,36 @@ static void visibility_results_initialize(void)
 	into the buffer (Mesa's GL thread waits for everything before a
 	glGetQueryObjectuiv, even one into a bound buffer), each batch into its
 	own part, with a fence after the copies. */
-	if (!vendor || strcmp(vendor, "ATI Technologies Inc."))
+	device.visibility_cpu_queries = vendor && !strcmp(vendor, "ATI Technologies Inc.");
+	visibility_readback_gl_ok("before buffer creation");
+	glGenBuffers(1, &device.visibility_buffer);
+	glBindBuffer(GL_QUERY_BUFFER, device.visibility_buffer);
+	glBufferStorage(GL_QUERY_BUFFER, size, NULL, flags);
+	device.visibility_mapped = glMapBufferRange(GL_QUERY_BUFFER, 0, size, flags);
+	glBindBuffer(GL_QUERY_BUFFER, 0);
+	success = visibility_readback_gl_ok("buffer creation");
+	if (!success || !device.visibility_buffer || !device.visibility_mapped)
 	{
-		visibility_readback_gl_ok("before buffer creation");
-		glGenBuffers(1, &device.visibility_buffer);
-		glBindBuffer(GL_QUERY_BUFFER, device.visibility_buffer);
-		glBufferStorage(GL_QUERY_BUFFER, size, NULL, flags);
-		device.visibility_mapped = glMapBufferRange(GL_QUERY_BUFFER, 0, size, flags);
-		glBindBuffer(GL_QUERY_BUFFER, 0);
-		success = visibility_readback_gl_ok("buffer creation");
-		if (!success || !device.visibility_buffer || !device.visibility_mapped)
+		glDeleteBuffers(1, &device.visibility_buffer);
+		device.visibility_buffer = 0;
+		device.visibility_mapped = NULL;
+		platform_log("GPU: cannot map the visibility test results; queries are read on the CPU");
+	}
+	if (device.visibility_mapped)
+	{
+		/* Shader atomics stay in GPU memory. Only the finished counts cross
+		   into the mapped readback buffer. */
+		glGenBuffers(1, &device.flare_counter_buffer);
+		glBindBuffer(GL_SHADER_STORAGE_BUFFER, device.flare_counter_buffer);
+		glBufferStorage(GL_SHADER_STORAGE_BUFFER, VISIBILITY_TEST_SLOTS * sizeof(GLuint), NULL, 0);
+		glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+		if (!visibility_readback_gl_ok("flare counter buffer creation"))
 		{
-			glDeleteBuffers(1, &device.visibility_buffer);
-			device.visibility_buffer = 0;
-			device.visibility_mapped = NULL;
-			platform_log("GPU: cannot map the visibility test results; queries are read on the CPU");
+			glDeleteBuffers(1, &device.flare_counter_buffer);
+			device.flare_counter_buffer = 0;
 		}
 	}
-	else
+	if (device.visibility_cpu_queries)
 		platform_log("GPU: AMD's driver; visibility test queries are read on the CPU");
 }
 
@@ -2680,6 +4374,7 @@ void WINAPI D3DDevice_BeginVisibilityTest(void)
 
 HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 {
+	ULONGLONG test;
 #ifdef HALO_GLES
 	GLuint scratch;
 #endif
@@ -2688,6 +4383,8 @@ HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 		return S_OK;
 	device.visibility_test_active = FALSE;
 	index %= VISIBILITY_TEST_SLOTS;
+	/* (numbered whether its count will come or not) */
+	test = ++device.visibility_ended[index];
 #ifdef HALO_GLES
 	if (xgpu_capabilities.atomic_counters)
 	{
@@ -2699,6 +4396,7 @@ HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 		{
 			device.ring_tests[device.buffer_ring][*count][0] = (unsigned short)index;
 			device.ring_tests[device.buffer_ring][*count][1] = (unsigned short)device.counter_active;
+			device.ring_test_numbers[device.buffer_ring][*count] = test;
 			(*count)++;
 		}
 		device.query_pending[index] = TRUE;
@@ -2710,6 +4408,7 @@ HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 		if (device.visibility_unavailable)
 		{
 			device.visibility_known[index] = VISIBILITY_ALL_SAMPLES;
+			device.visibility_counted[index] = test;
 			device.query_pending[index] = TRUE;
 		}
 		return S_OK;
@@ -2726,7 +4425,9 @@ HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 	{
 		struct visibility_batch *batch = &device.visibility_batches[device.visibility_batch];
 
+		batch->flare[batch->count] = FALSE;
 		batch->slots[batch->count] = (unsigned short)index;
+		batch->tests[batch->count] = test;
 		batch->areas[batch->count++] = device.query_area[index];
 		device.query_pending[index] = TRUE;
 		return S_OK;
@@ -2736,6 +4437,7 @@ HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 	scratch = device.scratch_query;
 	device.scratch_query = device.queries[index];
 	device.queries[index] = scratch;
+	device.query_tests[index] = test;
 	device.query_pending[index] = TRUE;
 	device.visibility_unread[index] = TRUE;
 	return S_OK;
@@ -2779,6 +4481,7 @@ HRESULT WINAPI D3DDevice_GetVisibilityTestResult(DWORD index, UINT *result, ULON
 			if (samples)
 				samples = VISIBILITY_ALL_SAMPLES;
 			device.visibility_known[index] = samples;
+			device.visibility_counted[index] = device.query_tests[index];
 			device.visibility_unread[index] = FALSE;
 		}
 	}
@@ -2786,6 +4489,17 @@ HRESULT WINAPI D3DDevice_GetVisibilityTestResult(DWORD index, UINT *result, ULON
 	if (result)
 		*result = device.visibility_known[index];
 	return S_OK;
+}
+
+/* (xgpu.h) */
+unsigned long long xgpu_visibility_tests_ended(unsigned long index)
+{
+	return device.visibility_ended[index % VISIBILITY_TEST_SLOTS];
+}
+
+unsigned long long xgpu_visibility_test_counted(unsigned long index)
+{
+	return device.visibility_counted[index % VISIBILITY_TEST_SLOTS];
 }
 
 /* ---------- render and texture stage state */
@@ -2896,6 +4610,27 @@ void WINAPI D3DDevice_SetTexture(DWORD stage, D3DBaseTexture *texture)
 {
 	if (stage < D3DTSS_MAXSTAGES)
 		device.textures[stage] = texture;
+}
+
+#ifdef HALO_ANDROID
+/* Remove CE headers before their owner frees or reuses them. */
+void android_ce_texture_unbind(const void *resource)
+{
+	unsigned long stage;
+	for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
+		if ((const void *)device.textures[stage] == resource)
+			device.textures[stage] = NULL;
+	xgpu_gl_state_invalidate();
+}
+#endif
+
+/* Unload can happen before a later draw replaces every texture stage. */
+void xgpu_mcc_texture_unbind(DWORD const *resource)
+{
+	unsigned long stage;
+	for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
+		if ((DWORD const *)device.textures[stage] == resource)
+			device.textures[stage] = NULL;
 }
 
 void WINAPI D3DDevice_SetPalette(DWORD stage, D3DPalette *palette)
@@ -3018,9 +4753,26 @@ HRESULT WINAPI D3DDevice_CreateVertexShader(CONST DWORD *declaration, CONST DWOR
 		/* header: program type in the low word, instruction count in the high */
 		object->instruction_count = function[0] >> 16;
 		object->instructions = malloc(object->instruction_count * 4 * sizeof(DWORD));
+		if (!object->instructions && object->instruction_count)
+		{
+			free(object);
+			return E_OUTOFMEMORY;
+		}
 		memcpy(object->instructions, function + 1, object->instruction_count * 4 * sizeof(DWORD));
 	}
 	parse_declaration(object, declaration);
+#ifndef HALO_ANDROID
+	if (object->instructions)
+	{
+		/* Keep the feature's instruction-based recognition independent of
+		   which programs the game marks for per-pixel lighting. */
+		BOOL recognized = nv2a_vertex_shader_lighting(object->instructions, object->instruction_count, &object->plasma_lighting);
+		object->plasma_model = recognized && object->plasma_lighting.lights == 2;
+#ifndef HALO_GLES
+		object->shadow_model = recognized && object->plasma_lighting.position_instruction != ~0UL;
+#endif
+	}
+#endif
 	/* odd values are FVF codes; programmable shader handles are even */
 	*handle = (DWORD)object;
 	return S_OK;
@@ -3139,7 +4891,7 @@ static struct vertex_shader_object *fixed_function_program(void)
 
 		program.signature = VERTEX_SHADER_SIGNATURE;
 		program.instructions = no_instructions;
-		program.shader[1] = xgpu_compile_shader(GL_VERTEX_SHADER, source, "fixed-function vertex");
+		program.shader[1] = shader_deferred(GL_VERTEX_SHADER, source, "fixed-function vertex");
 		/* (vertex_shader_get: neither variant compiled from instructions) */
 		program.shaders_tried = 1 | 2;
 		free(source);
@@ -3206,26 +4958,39 @@ static BOOL words_equal(const void *a, const void *b, unsigned long size)
 
 /* lit: the shader that hands the lighting's normal and position on
 (vertex_shader_object lit_shader) */
-static GLuint vertex_shader_get(struct vertex_shader_object *program, BOOL immediate, BOOL lit)
+static GLuint vertex_shader_get(struct vertex_shader_object *program, BOOL immediate, BOOL lit, BOOL plasma_model)
 {
 	int variant = immediate ? 1 : 0;
 	GLuint *shader = lit ? &program->lit_shader[variant] : &program->shader[variant];
 	unsigned char tried = (unsigned char)(1 << (variant + (lit ? 2 : 0)));
 
+#ifndef HALO_ANDROID
+	if (plasma_model)
+	{
+		shader = lit ? &program->plasma_lit_shader[variant] : &program->plasma_shader[variant];
+		tried <<= 4;
+	}
+#endif
 	if (!*shader && !(program->shaders_tried & tried))
 	{
-		char *source = nv2a_vertex_shader_to_glsl(program->instructions, program->instruction_count,
-			immediate ? 0 : device.vertex_shader->packed_mask, lit ? &program->lighting : NULL);
+		struct nv2a_vertex_lighting const *lighting = lit ? &program->lighting : NULL;
+		char *source;
+#ifndef HALO_GLES
+		if (lit && program->shadow_model && !program->lighting.lights)
+			lighting = &program->plasma_lighting;
+#endif
+		source = nv2a_vertex_shader_to_glsl(program->instructions, program->instruction_count,
+			immediate ? 0 : device.vertex_shader->packed_mask, lighting, plasma_model);
 
 		program->shaders_tried |= tried;
-		*shader = xgpu_compile_shader(GL_VERTEX_SHADER, source, "vertex");
+		*shader = shader_deferred(GL_VERTEX_SHADER, source, "vertex");
 		if (debug_settings.dump_shaders)
 		{
 			char path[512];
 			FILE *file;
 
-			snprintf(path, sizeof(path), "%s/vs%03lu_%d%s.glsl", debug_settings.dump_shaders, program->id, variant,
-				lit ? "_lit" : "");
+			snprintf(path, sizeof(path), "%s/vs%03lu_%d%s%s.glsl", debug_settings.dump_shaders, program->id, variant,
+				lit ? "_lit" : "", plasma_model ? "_plasma" : "");
 			if ((file = fopen(path, "w")) != NULL)
 			{
 				fputs(source, file);
@@ -3251,7 +5016,50 @@ static unsigned int native_shader_find(unsigned int head,unsigned int size,unsig
     host_render_scan((unsigned int)&p);return result;
 }
 #endif
-static GLuint fragment_shader_get(const struct nv2a_pixel_shader_key *key)
+static unsigned long fragment_source_hash(const char *source)
+{
+	unsigned long hash = 2166136261UL;
+	while (*source)
+		hash = (hash ^ (unsigned char)*source++) * 16777619UL;
+	return hash;
+}
+
+/* Consumes source. A hash only chooses candidates: compare every byte before
+   sharing an object. No generator, driver workaround or shader state is changed. */
+static GLuint fragment_source_get(char *source)
+{
+	unsigned long hash = fragment_source_hash(source);
+	struct fragment_source_entry **bucket = &fragment_source_buckets[hash % FRAGMENT_BUCKETS];
+	struct fragment_source_entry *entry;
+	GLuint shader;
+
+	for (entry = *bucket; entry; entry = entry->next)
+	{
+		if (entry->hash == hash && !strcmp(entry->source, source))
+		{
+			free(source);
+			return entry->shader;
+		}
+	}
+	shader = shader_deferred(GL_FRAGMENT_SHADER, source, "pixel");
+	entry = malloc(sizeof(*entry));
+	if (entry)
+	{
+		entry->hash = hash;
+		entry->source = source;
+		entry->shader = shader;
+		entry->next = *bucket;
+		*bucket = entry;
+	}
+	else
+	{
+		/* The full-key cache still owns the result if sharing cannot allocate. */
+		free(source);
+	}
+	return shader;
+}
+
+static GLuint fragment_shader_get(struct nv2a_pixel_shader_key *key)
 {
 	/* consecutive draws mostly use one of a few pixel shaders (an object's
 	parts take turns) */
@@ -3263,6 +5071,15 @@ static GLuint fragment_shader_get(const struct nv2a_pixel_shader_key *key)
 	struct fragment_entry *entry;
 	char *source;
 
+#ifndef HALO_GLES
+	/* Map preparation and drawing must select the same filter, including
+	   when a failed shadow program falls back to ordinary lighting. */
+	if (key->modern_shadow == 1 || key->modern_shadow == 2 ||
+		key->modern_shadow == 3 || key->modern_shadow == 5)
+		key->shadow_filter = (unsigned char)modern_shadows_filter();
+	else
+		key->shadow_filter = 0;
+#endif
 #ifndef HALO_IOS_GUEST
 	for (index = 0; index < RECENT_FRAGMENT_COUNT; index++)
 	{
@@ -3290,11 +5107,10 @@ static GLuint fragment_shader_get(const struct nv2a_pixel_shader_key *key)
 		}
 	}
 #endif
-	entry = calloc(1, sizeof(*entry));
+	entry = device_record_new(sizeof(*entry));
 	entry->hash = hash;
 	entry->key = *key;
 	source = nv2a_pixel_shader_to_glsl(key);
-	entry->shader = xgpu_compile_shader(GL_FRAGMENT_SHADER, source, "pixel");
 	if (debug_settings.dump_shaders)
 	{
 		char path[512];
@@ -3307,41 +5123,105 @@ static GLuint fragment_shader_get(const struct nv2a_pixel_shader_key *key)
 			fclose(file);
 		}
 	}
-	free(source);
+	entry->shader = fragment_source_get(source);
 	entry->next = *bucket;
 	*bucket = entry;
 	recent[recent_next++ % RECENT_FRAGMENT_COUNT] = entry;
 	return entry->shader;
 }
 
-static struct program_entry *program_get(GLuint vertex_shader, GLuint fragment_shader)
+struct shadow_program_pair
+{
+	GLuint vertex, fragment;
+	BOOL plasma;
+	GLuint link;
+	struct program_entry *entry;
+};
+
+#ifndef HALO_GLES
+static BOOL program_finish_link(struct program_entry *entry)
+{
+	GLint status = 0;
+	glGetProgramiv(entry->program, GL_LINK_STATUS, &status);
+	if (!status)
+	{
+		char log[4096];
+		glGetProgramInfoLog(entry->program, sizeof(log), NULL, log);
+		platform_log("cannot link the shader program: %s", log);
+		glDeleteProgram(entry->program);
+		entry->program = 0;
+		return FALSE;
+	}
+	program_cache.linked++;
+	program_cache_store(entry->program, shader_hash(entry->vertex_shader), shader_hash(entry->fragment_shader));
+	return TRUE;
+}
+#endif
+
+static struct program_entry **program_hash_bucket(unsigned long long vertex_hash, unsigned long long fragment_hash)
+{
+	unsigned long bucket = (unsigned long)((vertex_hash * 0x9e3779b97f4a7c15ULL ^ fragment_hash) >> 32);
+	return &program_hash_buckets[bucket % PROGRAM_BUCKETS];
+}
+
+static void program_initialize(struct program_entry *entry, BOOL plasma_model, BOOL modern_shadow);
+
+static struct program_entry *program_get(GLuint vertex_shader, GLuint fragment_shader, BOOL plasma_model, BOOL modern_shadow,
+	struct shadow_program_pair *pending)
 {
 	static struct program_entry *last;
+	static GLuint last_vertex_shader, last_fragment_shader;
 	unsigned long hash = (vertex_shader * 2654435761UL) ^ fragment_shader;
 	struct program_entry **bucket = &program_buckets[hash % PROGRAM_BUCKETS];
 	struct program_entry *entry;
-	int stage;
+	unsigned long long vertex_hash, fragment_hash;
+	struct program_entry **hash_bucket;
 
-	if (last && last->vertex_shader == vertex_shader && last->fragment_shader == fragment_shader)
+#ifndef HALO_GLES
+	if (!pending && !material_preparing && shader_prepare_needs_pair(shader_hash(vertex_shader), shader_hash(fragment_shader)))
+		shader_prepare_record(shader_compiled(vertex_shader), shader_compiled(fragment_shader), shader_hash(vertex_shader), shader_hash(fragment_shader));
+#endif
+	if (last && last_vertex_shader == vertex_shader && last_fragment_shader == fragment_shader)
+	{
+		program_map_drawn(last);
 		return last;
+	}
 #ifdef HALO_IOS_GUEST
-    unsigned int shader_key[2]={vertex_shader,fragment_shader};
-    entry=(struct program_entry *)native_shader_find((unsigned int)*bucket,sizeof(*entry),offsetof(struct program_entry,next),
-        offsetof(struct program_entry,vertex_shader),sizeof(shader_key),shader_key,0,0,0);
-    if (entry) { if (!entry->program) return NULL;last=entry;return entry; }
+	{
+		unsigned int shader_key[2] = { vertex_shader, fragment_shader };
+		entry = (struct program_entry *)native_shader_find((unsigned int)*bucket, sizeof(*entry), offsetof(struct program_entry, next),
+			offsetof(struct program_entry, vertex_shader), sizeof(shader_key), shader_key, 0, 0, 0);
+		if (entry)
+		{
+			if (entry->same)
+				entry = entry->same;
+			if (!entry->program)
+				return NULL;
+			last = entry;
+			last_vertex_shader = vertex_shader;
+			last_fragment_shader = fragment_shader;
+			program_map_drawn(entry);
+			return entry;
+		}
+	}
 #else
 	for (entry = *bucket; entry; entry = entry->next)
 	{
 		if (entry->vertex_shader == vertex_shader && entry->fragment_shader == fragment_shader)
 		{
+			if (entry->same)
+				entry = entry->same;
 			if (!entry->program)
 				return NULL;
 			last = entry;
+			last_vertex_shader = vertex_shader;
+			last_fragment_shader = fragment_shader;
+			program_map_drawn(entry);
 			return entry;
 		}
 	}
 #endif
-	entry = calloc(1, sizeof(*entry));
+	entry = device_record_new(sizeof(*entry));
 	entry->vertex_shader = vertex_shader;
 	entry->fragment_shader = fragment_shader;
 	memset(&entry->uniforms, 0xff, sizeof(entry->uniforms));
@@ -3350,9 +5230,80 @@ static struct program_entry *program_get(GLuint vertex_shader, GLuint fragment_s
 	if (!vertex_shader || !fragment_shader)
 		return NULL;
 
-	entry->program = xgpu_link_program(vertex_shader, fragment_shader, "shader");
+	/* port: the same two GLSL sources under other names (a shader of the
+	same GLSL is made for each of the game's keys that give it, by name:
+	shader_deferred) use the program made for them first, and its entry,
+	whose uniforms' places and values are that program's: a program the
+	game draws with under fourteen pairs of names was loaded or linked
+	fourteen times, each a stall the first time its pair was drawn */
+	vertex_hash = shader_hash(vertex_shader);
+	fragment_hash = shader_hash(fragment_shader);
+	hash_bucket = program_hash_bucket(vertex_hash, fragment_hash);
+	if (vertex_hash && fragment_hash)
+	{
+		struct program_entry *other;
+
+		for (other = *hash_bucket; other; other = other->next_by_hash)
+		{
+			if (other->vertex_hash == vertex_hash && other->fragment_hash == fragment_hash && other->program)
+			{
+				entry->same = other;
+				last = other;
+				program_map_drawn(other);
+				last_vertex_shader = vertex_shader;
+				last_fragment_shader = fragment_shader;
+				return other;
+			}
+		}
+	}
+
+#ifndef HALO_GLES
+	entry->program = shader_prepare_take(shader_hash(vertex_shader), shader_hash(fragment_shader));
+	if (!entry->program)
+		entry->program = program_cache_load(shader_hash(vertex_shader), shader_hash(fragment_shader));
+	if (!entry->program)
+	{
+		/* (linked as xgpu_link_program does, keeping its binary) */
+		GLuint compiled_vertex = shader_compiled(vertex_shader);
+		GLuint compiled_fragment = shader_compiled(fragment_shader);
+
+		if (!compiled_vertex || !compiled_fragment)
+			return NULL;
+		entry->program = glCreateProgram();
+		glAttachShader(entry->program, compiled_vertex);
+		glAttachShader(entry->program, compiled_fragment);
+		if (program_cache.enabled)
+			glProgramParameteri(entry->program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+		glLinkProgram(entry->program);
+		if (pending)
+		{
+			pending->link = entry->program;
+			pending->entry = entry;
+			entry->program = 0;
+			return NULL;
+		}
+		if (!program_finish_link(entry)) return NULL;
+	}
+#else
+	if (!shader_compiled(vertex_shader) || !shader_compiled(fragment_shader))
+		return NULL;
+	entry->program = xgpu_link_program(shader_compiled(vertex_shader), shader_compiled(fragment_shader), "shader");
 	if (!entry->program)
 		return NULL;
+#endif
+	program_initialize(entry, plasma_model, modern_shadow);
+	last = entry;
+	last_vertex_shader = vertex_shader;
+	last_fragment_shader = fragment_shader;
+	return entry;
+}
+
+static void program_initialize(struct program_entry *entry, BOOL plasma_model, BOOL modern_shadow)
+{
+	int stage;
+	unsigned long long vertex_hash = shader_hash(entry->vertex_shader);
+	unsigned long long fragment_hash = shader_hash(entry->fragment_shader);
+
 	state_program(entry->program);
 #ifdef HALO_IOS_GUEST
     halo_vertex_constants_reflect(&entry->constant_locations, entry->program);
@@ -3412,8 +5363,27 @@ static struct program_entry *program_get(GLuint vertex_shader, GLuint fragment_s
 	entry->texture_lod_bias = glGetUniformLocation(entry->program, "texture_lod_bias");
 	entry->screen_offset = glGetUniformLocation(entry->program, "screen_offset");
 	entry->height_fade = glGetUniformLocation(entry->program, "height_fade");
+	entry->depth_bias = glGetUniformLocation(entry->program, "depth_bias");
 	entry->blend_constant = glGetUniformLocation(entry->program, "blend_constant");
 	entry->model_lights = glGetUniformLocation(entry->program, "model_lights");
+#ifndef HALO_GLES
+	entry->modern_shadow.light = -1;
+	entry->model_detail_blend = modern_shadow ? glGetUniformLocation(entry->program, "model_detail_blend") : -1;
+	entry->uploaded_detail_blend = -1;
+	if (modern_shadow) modern_shadow_uniforms_initialize(entry->program, &entry->modern_shadow);
+#endif
+#ifndef HALO_ANDROID
+	entry->plasma_model_slots = -1;
+	entry->uploaded_plasma_mask = 0;
+	if (plasma_model)
+	{
+		entry->plasma_model_slots = glGetUniformLocation(entry->program, "plasma_model_slots");
+		if (entry->plasma_model_slots >= 0)
+			plasma_occlusion_model_initialize(entry->program, &entry->plasma_occlusion);
+	}
+#else
+	(void)plasma_model;
+#endif
 	for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
 	{
 		char name[8];
@@ -3421,7 +5391,241 @@ static struct program_entry *program_get(GLuint vertex_shader, GLuint fragment_s
 		snprintf(name, sizeof(name), "tex%d", stage);
 		glUniform1i(glGetUniformLocation(entry->program, name), stage);
 	}
-	last = entry;
+	if (vertex_hash && fragment_hash)
+	{
+		struct program_entry **hash_bucket = program_hash_bucket(vertex_hash, fragment_hash);
+		entry->vertex_hash = vertex_hash;
+		entry->fragment_hash = fragment_hash;
+		entry->next_by_hash = *hash_bucket;
+		*hash_bucket = entry;
+	}
+}
+
+#ifndef HALO_GLES
+static struct shadow_program_pair *shadow_pairs;
+static unsigned shadow_pair_count, shadow_pair_capacity;
+
+/* A material can select the same program hundreds of times. Count the
+distinct pairs so that loading advances with the driver's actual work. */
+static void queue_shadow_program(GLuint vertex, GLuint fragment, BOOL plasma)
+{
+	unsigned i;
+	struct shadow_program_pair *pair;
+	if (!vertex || !fragment) return;
+	for (i = 0; i < shadow_pair_count; i++)
+		if (shadow_pairs[i].vertex == vertex && shadow_pairs[i].fragment == fragment) return;
+	if (shadow_pair_count == shadow_pair_capacity)
+	{
+		unsigned capacity = shadow_pair_capacity ? shadow_pair_capacity * 2 : 64;
+		pair = realloc(shadow_pairs, capacity * sizeof(*pair));
+		if (!pair) return;
+		shadow_pairs = pair;
+		shadow_pair_capacity = capacity;
+	}
+	pair = &shadow_pairs[shadow_pair_count++];
+	pair->vertex = vertex;
+	pair->fragment = fragment;
+	pair->plasma = plasma;
+	pair->entry = NULL;
+	pair->link = 0;
+}
+
+static void prepare_shadow_program(struct shadow_program_pair *pair)
+{
+	struct program_entry *entry = pair->entry;
+	if (pair->link)
+	{
+		entry->program = pair->link;
+		if (!program_finish_link(entry)) return;
+		program_initialize(entry, pair->plasma, TRUE);
+	}
+	if (entry->shadow_draw_prepared) return;
+	state_program(entry->program);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prepare_fbo);
+	glBindVertexArray(prepare_array);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prepare_draw_target);
+	xgpu_gl_end_external_pass();
+	entry->shadow_draw_prepared = TRUE;
+}
+
+static void finish_shadow_programs(void)
+{
+	struct shadow_program_pair *pending[8];
+	unsigned next = 0, count = 0, completed = 0, i;
+	PFNGLMAXSHADERCOMPILERTHREADSARBPROC threads = NULL;
+	GLint previous_threads = 0;
+	BOOL restore_threads = FALSE;
+	if (!shadow_pair_count) return;
+	if (SDL_GL_ExtensionSupported("GL_ARB_parallel_shader_compile"))
+		threads = (PFNGLMAXSHADERCOMPILERTHREADSARBPROC)SDL_GL_GetProcAddress("glMaxShaderCompilerThreadsARB");
+	else if (SDL_GL_ExtensionSupported("GL_KHR_parallel_shader_compile"))
+		threads = (PFNGLMAXSHADERCOMPILERTHREADSARBPROC)SDL_GL_GetProcAddress("glMaxShaderCompilerThreadsKHR");
+	if (threads)
+	{
+		glGetIntegerv(GL_MAX_SHADER_COMPILER_THREADS_ARB, &previous_threads);
+		/* Some drivers report the maximum before the first request but
+		   compile slowly without it. Repeating it can stall for 200 ms. */
+		restore_threads = (GLuint)previous_threads != ~0u;
+		if (restore_threads || !device.shadow_compiler_requested) threads(~0u);
+		device.shadow_compiler_requested = !restore_threads;
+	}
+	/* Refill each slot as it finishes. One slow link must not drain
+	   the rest of the compiler queue before we submit more work. */
+	while (next < shadow_pair_count || count)
+	{
+		while (next < shadow_pair_count && count < sizeof(pending) / sizeof(pending[0]))
+		{
+			struct shadow_program_pair *pair = &shadow_pairs[next++];
+			struct program_entry *cached = program_get(pair->vertex, pair->fragment, pair->plasma, TRUE, pair);
+			if (cached) pair->entry = cached;
+			if (pair->entry) pending[count++] = pair;
+			else completed++;
+			if (completed < shadow_pair_count)
+				map_loading_shadows(.35f + .65f * (float)completed / shadow_pair_count);
+		}
+		if (!count) break;
+		for (i = 0; i < count; i++)
+		{
+			struct shadow_program_pair *pair = pending[i];
+			GLint complete = 0;
+			if (!pair->link || !threads) break;
+			glGetProgramiv(pair->link, GL_COMPLETION_STATUS_ARB, &complete);
+			if (complete) break;
+		}
+		if (i == count)
+		{
+			map_loading_pulse();
+			SDL_Delay(1);
+			continue;
+		}
+		prepare_shadow_program(pending[i]);
+		count--;
+		memmove(pending + i, pending + i + 1, (count - i) * sizeof(pending[0]));
+		completed++;
+		if (completed < shadow_pair_count)
+			map_loading_shadows(.35f + .65f * (float)completed / shadow_pair_count);
+	}
+	if (restore_threads) threads((GLuint)previous_threads);
+	free(shadow_pairs);
+	shadow_pairs = NULL;
+	shadow_pair_count = shadow_pair_capacity = 0;
+}
+
+static void prepare_shadow_models(struct vertex_shader_object *program,
+	struct nv2a_pixel_shader_key key)
+{
+	if (!prepare_array || !program->shadow_model) return;
+	key.per_pixel_lighting = (unsigned char)program->plasma_lighting.lights;
+	/* Empty projector and plasma slots leave the light unchanged. Link
+	   the receiver once, even when the lights change between draws. */
+	key.modern_shadow = prepare_spot_models ? 5 : 3;
+	key.plasma_model = (unsigned char)program->plasma_model;
+	queue_shadow_program(vertex_shader_get(program, FALSE, TRUE, program->plasma_model),
+		fragment_shader_get(&key), program->plasma_model);
+}
+#endif
+
+/* A driver can reject the second output. Retry with the same lighting and
+shadows before recording a failure against either of those programs. */
+static struct program_entry *draw_program_link(GLuint vertex, struct nv2a_pixel_shader_key *key, BOOL slots)
+{
+	struct program_entry *entry = program_get(vertex, fragment_shader_get(key), slots, key->modern_shadow != 0, NULL);
+
+	if (!entry && key->surface_bloom)
+	{
+		platform_log("GPU: surface bloom unavailable; retrying the lightmap without its mask");
+		surface_bloom_enabled = FALSE;
+		halo_surface_bloom_end();
+		key->surface_bloom = _surface_bloom_none;
+		entry = program_get(vertex, fragment_shader_get(key), slots, key->modern_shadow != 0, NULL);
+	}
+	return entry;
+}
+
+static BOOL per_pixel_lighting(void);
+static struct program_entry *draw_program_get(struct vertex_shader_object *program, BOOL immediate,
+	struct nv2a_pixel_shader_key *key, unsigned int plasma_mask)
+{
+	struct program_entry *entry = NULL;
+	BOOL plasma_model = FALSE;
+	BOOL *failed = &program->lighting_failed;
+#ifndef HALO_GLES
+	unsigned char fallback_shadow;
+#endif
+#ifndef HALO_ANDROID
+	plasma_model = plasma_mask && program->plasma_model;
+	if (plasma_model)
+		failed = &program->plasma_lighting_failed;
+#else
+	(void)plasma_mask;
+#endif
+	key->plasma_model = 0;
+	key->per_pixel_lighting = 0;
+	key->modern_shadow = 0;
+#ifndef HALO_GLES
+	key->modern_shadow = (unsigned char)modern_shadows_world_stage();
+	if (program->shadow_model &&
+		(modern_shadows_model_mask() || modern_environment_model_active())) key->modern_shadow = 3;
+	/* A driver can reject one combined material. Retry its established
+	   shadow variant without disabling the local lights or the sun. */
+	fallback_shadow = key->modern_shadow == 4 ? 0 : key->modern_shadow;
+	if (program->shadow_model && ((prepare_spot_models && key->modern_shadow == 3) || modern_spot_model_active()))
+		key->modern_shadow = 5;
+try_shadow_program:
+	if (key->modern_shadow)
+	{
+		BOOL model_shadow = key->modern_shadow == 3 || key->modern_shadow == 5;
+		int lights = model_shadow ? program->plasma_lighting.lights : program->lighting.lights;
+		BOOL lit = lights && !*failed && (per_pixel_lighting() || model_shadow);
+		BOOL slots = plasma_model || (lit && model_shadow && program->plasma_model);
+		unsigned int bit = 1U << key->modern_shadow;
+		key->per_pixel_lighting = lit ? (unsigned char)lights : 0;
+		/* A driver may reject the extra samplers. Keep the original
+		   receiver available for lights that need no plasma slots. */
+		for (;;)
+		{
+			unsigned int *failures = slots ? &program->plasma_shadow_failed : &program->modern_shadow_failed;
+			if (!(*failures & bit))
+			{
+				key->plasma_model = lit ? (unsigned char)slots : 0;
+				entry = draw_program_link(vertex_shader_get(program, immediate, lit, slots), key, slots);
+				if (entry) return entry;
+				*failures |= bit;
+				platform_log("GPU: modern shadow variant %u failed for vertex shader %lu; retaining existing lighting",
+					key->modern_shadow, program->id);
+			}
+			if (!slots || plasma_model) break;
+			slots = FALSE;
+		}
+	}
+	if (key->modern_shadow == 4 || key->modern_shadow == 5)
+	{
+		key->modern_shadow = fallback_shadow;
+		goto try_shadow_program;
+	}
+	if (key->modern_shadow) modern_shadows_cancel();
+	key->modern_shadow = 0;
+	key->per_pixel_lighting = 0;
+	key->plasma_model = 0;
+#endif
+	if (program->lighting.lights && !*failed && per_pixel_lighting())
+	{
+		key->per_pixel_lighting = (unsigned char)program->lighting.lights;
+		key->plasma_model = (unsigned char)plasma_model;
+		entry = draw_program_link(vertex_shader_get(program, immediate, TRUE, plasma_model), key, plasma_model);
+		if (!entry)
+		{
+			/* Keep each variant's fallback independent of the other. */
+			platform_log("GPU: vertex shader %lu cannot be lit for each pixel here (refer to the shader log above): "
+				"lit for each vertex", program->id);
+			*failed = TRUE;
+			key->per_pixel_lighting = 0;
+			key->plasma_model = 0;
+		}
+	}
+	if (!entry)
+		entry = draw_program_link(vertex_shader_get(program, immediate, FALSE, plasma_model), key, plasma_model);
 	return entry;
 }
 
@@ -3543,7 +5747,7 @@ linearly, 0 or 1 for the game's own filtering. The Xbox game asks for none
 (it never sets D3DTEXF_ANISOTROPIC or D3DTSS_MAXANISOTROPY), so the floors,
 walls and terrain seen at a grazing angle blur toward their smaller mip
 levels. At most the GPU's most (16 on the desktop's), and none on GLES
-without GL_EXT_texture_filter_anisotropic. */
+without GL_EXT_texture_filter_anisotropic. Not for a bump map (configure_sampler). */
 static long anisotropic_level = -1;
 static unsigned long anisotropic_level_read_at;
 
@@ -3575,8 +5779,10 @@ static DWORD anisotropic_filtering(void)
 /* hires: a high-res HUD texture (hud_hires.h), drawn smaller than it is, so
 filtered and from its mip levels whatever the game asks: the HUD's meters are
 point sampled for one player, to keep the Xbox bitmaps' texels sharp.
-rendered: a render target the game draws into */
-static void configure_sampler(int stage, BOOL mipmapped, BOOL hires, BOOL rendered)
+rendered: a render target the game draws into.
+palettized: a P8 texture, which in the Xbox maps is only ever a bump map
+(their p8 bump format) */
+static GLuint configure_sampler(int stage, BOOL mipmapped, BOOL hires, BOOL rendered, BOOL palettized)
 {
 	/* the texture stage state each stage's sampler was last chosen by */
 	static DWORD configured[D3DTSS_MAXSTAGES][SAMPLER_STATE_WORDS];
@@ -3597,8 +5803,12 @@ static void configure_sampler(int stage, BOOL mipmapped, BOOL hires, BOOL render
 	inputs[10] = hires;
 	/* (display.anisotropic_filtering, over the game's linear filtering of
 	the maps' textures with mip levels; not of what the game renders, the
-	water's ripples, whose finer levels seen far off are noise) */
-	if (!hires && mipmapped && !rendered && inputs[1] != D3DTEXF_NONE &&
+	water's ripples, whose finer levels seen far off are noise, nor of a bump
+	map: its finer levels at a grazing angle turn every texel's normal, so
+	the lightmap's light and the reflections it bends speckle the floors
+	(the Covenant's and the Forerunners') with single bright pixels, which
+	multisampling cannot smooth; the Xbox's own filtering averages them) */
+	if (!hires && mipmapped && !rendered && !palettized && inputs[1] != D3DTEXF_NONE &&
 		(inputs[0] == D3DTEXF_LINEAR || inputs[0] == D3DTEXF_ANISOTROPIC) && anisotropic_filtering() > 1)
 	{
 		inputs[0] = D3DTEXF_ANISOTROPIC;
@@ -3611,6 +5821,7 @@ static void configure_sampler(int stage, BOOL mipmapped, BOOL hires, BOOL render
 		configured_sampler[stage] = sampler_get(stage, inputs);
 	}
 	state_sampler(stage, configured_sampler[stage]);
+	return configured_sampler[stage];
 }
 
 
@@ -3641,8 +5852,9 @@ struct mip_composite
 static struct mip_composite *mip_composites;
 
 /* an entry render_target_get no longer finds: the screen's targets at
-another scale or screen width than now, the shadow maps at another
-display.shadow_resolution */
+another scale or screen width than now, the shadow maps at a scale above
+display.shadow_resolution's, and its slots past the first when it changed
+(as many as fit in their budget changed: halo_shadow_map_slots) */
 static BOOL render_target_stale(const struct render_target_entry *entry)
 {
 	switch (entry->kind)
@@ -3651,7 +5863,7 @@ static BOOL render_target_stale(const struct render_target_entry *entry)
 		return entry->target.scale[0] != screen_scale[0] || entry->target.scale[1] != screen_scale[1] ||
 			(entry->target.height == SCREEN_HEIGHT && entry->target.width != (unsigned long)halo_screen_width());
 	case _render_target_shadow_map:
-		return entry->target.scale[0] != (float)halo_shadow_map_scale();
+		return entry->target.scale[0] > (float)shadow_scale_maximum() || (shadow_slots_evicted && entry->slot > 0);
 	default:
 		return FALSE;
 	}
@@ -3685,13 +5897,25 @@ static void render_target_delete(struct render_target_entry *entry)
 	struct render_target_entry **link;
 	struct mip_composite *composite;
 
-	for (link = render_target_bucket(entry->target.data); *link != entry; link = &(*link)->next_in_bucket)
-		;
-	*link = entry->next_in_bucket;
+	if (entry->in_slot_table)
+	{
+		link = shadow_slot_table_link(entry->target.scale[0], entry->slot);
+		if (link && *link == entry)
+			*link = NULL;
+	}
+	else if (entry->kind != _render_target_shadow_map || !shadow_slot_table_link(entry->target.scale[0], entry->slot))
+	{
+		for (link = render_target_bucket(entry->target.data); *link != entry; link = &(*link)->next_in_bucket)
+			;
+		*link = entry->next_in_bucket;
+	}
 	framebuffers_forget(entry->target.texture, FALSE);
 	if (entry->target.multisample)
 	{
 		framebuffers_forget(entry->target.multisample, TRUE);
+#ifndef HALO_GLES
+		sample_views_dispose(&entry->target);
+#endif
 		glDeleteRenderbuffers(1, &entry->target.multisample);
 	}
 	/* (a composite that copied from the texture copies again, rather than
@@ -3780,7 +6004,7 @@ static GLuint mip_composite_get(const struct xgpu_texture_description *descripti
 	}
 	if (!composite)
 	{
-		composite = calloc(1, sizeof(*composite));
+		composite = device_record_new(sizeof(*composite));
 		composite->data = data;
 		composite->width = description->width;
 		composite->height = description->height;
@@ -3932,6 +6156,99 @@ static GLuint feedback_copy(struct xgpu_render_target *target)
 }
 #endif
 
+/* Draws mostly bind the textures the draws before them bound, a stage taking
+turns between a few of them. A texture a stage's lookup gave its own pixels
+for (xgpu_texture_description.direct) is remembered with what it was looked
+up by: while no watched page is written, no lookup could give something else
+(xgpu_texture_lookup_serial, which a new frame changes too) and no setting
+changes, the same header and sampler states give the same texture and
+sampler without looking either up. */
+#define TEXTURE_STAGE_WAYS 8
+static const int texture_stage_sampler_states[] =
+{
+	D3DTSS_MINFILTER, D3DTSS_MIPFILTER, D3DTSS_MAGFILTER, D3DTSS_ADDRESSU, D3DTSS_ADDRESSV,
+	D3DTSS_ADDRESSW, D3DTSS_MIPMAPLODBIAS, D3DTSS_MAXMIPLEVEL, D3DTSS_MAXANISOTROPY, D3DTSS_BORDERCOLOR
+};
+#define TEXTURE_STAGE_SAMPLER_STATES (sizeof(texture_stage_sampler_states) / sizeof(texture_stage_sampler_states[0]))
+
+struct texture_stage_entry
+{
+	const D3DBaseTexture *texture;
+	DWORD data, format, size;
+	DWORD sampler_states[TEXTURE_STAGE_SAMPLER_STATES];
+	unsigned long watch_serial, lookup_serial, config_serial;
+	GLenum target;
+	GLuint texture_name, sampler;
+	float scale[2];
+	unsigned char sampler_type;
+};
+
+static struct texture_stage_entry texture_stages[D3DTSS_MAXSTAGES][TEXTURE_STAGE_WAYS];
+/* the way each stage remembers its next texture in, in turn */
+static unsigned long texture_stage_next_way[D3DTSS_MAXSTAGES];
+
+/* what the stage remembers of the texture, if what it was looked up by
+is as it was */
+static const struct texture_stage_entry *texture_stage_remembered(int stage, const D3DBaseTexture *texture,
+	unsigned long watch_serial, unsigned long lookup_serial)
+{
+	const DWORD *state = D3D__TextureState[stage];
+	const struct texture_stage_entry *entry;
+	DWORD difference;
+	unsigned long way, index;
+
+	for (way = 0; way < TEXTURE_STAGE_WAYS && texture_stages[stage][way].texture != texture; way++)
+		;
+	if (way == TEXTURE_STAGE_WAYS)
+		return NULL;
+	entry = &texture_stages[stage][way];
+	if (entry->lookup_serial != lookup_serial || entry->watch_serial != watch_serial ||
+		entry->config_serial != config_changes())
+		return NULL;
+	difference = (entry->data ^ texture->Data) | (entry->format ^ texture->Format) | (entry->size ^ texture->Size);
+	for (index = 0; index < TEXTURE_STAGE_SAMPLER_STATES; index++)
+		difference |= entry->sampler_states[index] ^ state[texture_stage_sampler_states[index]];
+	return difference == 0 ? entry : NULL;
+}
+
+static void texture_stage_remember(int stage, const D3DBaseTexture *texture, unsigned long watch_serial,
+	unsigned long lookup_serial, GLenum target, GLuint texture_name, GLuint sampler, const float *scale,
+	unsigned char sampler_type)
+{
+	const DWORD *state = D3D__TextureState[stage];
+	struct texture_stage_entry *entry;
+	unsigned long way, index;
+
+	/* (in the way it was remembered in before, if it was: once a way) */
+	for (way = 0; way < TEXTURE_STAGE_WAYS && texture_stages[stage][way].texture != texture; way++)
+		;
+	if (way == TEXTURE_STAGE_WAYS)
+		way = texture_stage_next_way[stage]++ % TEXTURE_STAGE_WAYS;
+	entry = &texture_stages[stage][way];
+	entry->texture = texture;
+	entry->data = texture->Data;
+	entry->format = texture->Format;
+	entry->size = texture->Size;
+	for (index = 0; index < TEXTURE_STAGE_SAMPLER_STATES; index++)
+		entry->sampler_states[index] = state[texture_stage_sampler_states[index]];
+	entry->watch_serial = watch_serial;
+	entry->lookup_serial = lookup_serial;
+	entry->config_serial = config_changes();
+	entry->target = target;
+	entry->texture_name = texture_name;
+	entry->sampler = sampler;
+	entry->scale[0] = scale[0];
+	entry->scale[1] = scale[1];
+	entry->sampler_type = sampler_type;
+}
+
+static int drawing_mod_hud;
+
+void halo_mod_hud_draw(int active)
+{
+	drawing_mod_hud = active && config_boolean("display.high_res_hud");
+}
+
 static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale[4][4])
 {
 	/* Bind only after resolving every stage, since texture uploads can
@@ -3944,6 +6261,8 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 	{
 		D3DBaseTexture *texture = device.textures[stage];
 		unsigned long mode = stage_texture_mode(stage);
+		const struct texture_stage_entry *remembered;
+		long picture = -1;
 
 		texture_scale[stage][0] = texture_scale[stage][1] = 1.0f;
 		texture_scale[stage][2] = texture_scale[stage][3] = 1.0f;
@@ -3954,13 +6273,46 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 			key->sampler_type[stage] = mode == 0x11 ? _xgpu_sampler_2d : _xgpu_sampler_none;
 			continue;
 		}
+		/* A world draw may have remembered this same texture. Only the
+		HUD sees the replacement, and never remembers it for other draws. */
+		if (drawing_mod_hud && !material_preparing)
+			picture = hud_hires_mod_file((const unsigned long *)texture);
+		remembered = material_preparing || picture >= 0 ? NULL :
+			texture_stage_remembered(stage, texture, memory_watch_serial(), xgpu_texture_lookup_serial());
+		if (remembered)
+		{
+			gl_targets[stage] = remembered->target;
+			gl_textures[stage] = remembered->texture_name;
+			state_sampler(stage, remembered->sampler);
+			texture_scale[stage][0] = remembered->scale[0];
+			texture_scale[stage][1] = remembered->scale[1];
+			/* (the texture's own pixels: no high-res meter's) */
+			if (stage == 0)
+				key->coverage_alpha = key->point_threshold = key->ce_meter_channels = 0;
+			key->sampler_type[stage] = remembered->sampler_type;
+			continue;
+		}
 		{
 			struct xgpu_render_target *target = xgpu_render_target_find(texture->Data);
 			struct xgpu_texture_description description;
 			GLenum gl_target;
 			GLuint gl_texture;
+			GLuint sampler;
 
-			if (target)
+			if (material_preparing)
+			{
+				if (!xgpu_mcc_texture_describe((DWORD const *)texture, &description))
+					xgpu_texture_describe(texture->Format, texture->Size, &description);
+				gl_target = description.cube_map ? GL_TEXTURE_CUBE_MAP :
+					description.depth > 1 ? GL_TEXTURE_3D : GL_TEXTURE_2D;
+				gl_texture = 0;
+				if (description.linear)
+				{
+					texture_scale[stage][0] = 1.0f / (float)description.width;
+					texture_scale[stage][1] = 1.0f / (float)description.height;
+				}
+			}
+			else if (target)
 			{
 				/* (multisampled: its pixels drawn since, resolved) */
 				render_target_resolve(target);
@@ -3992,6 +6344,21 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 					(const D3DCOLOR *)PLATFORM_PHYSICAL_TO_VIRTUAL(device.palettes[stage]->Data) : NULL;
 
 				gl_texture = xgpu_texture_get((const DWORD *)texture, palette, &gl_target, &description);
+				if (picture >= 0 && gl_texture && gl_target == GL_TEXTURE_2D && description.format != D3DFMT_P8)
+				{
+					GLuint replacement = hud_hires_mod_texture(picture, description.width,
+						description.height, &description.levels);
+
+					if (replacement)
+					{
+						gl_texture = replacement;
+						description.hires = TRUE;
+						description.direct = FALSE;
+						/* A PNG is already in display order, including CE meters. */
+						description.ce_meter_channels = FALSE;
+						description.hires_coverage = description.hires_point_threshold = FALSE;
+					}
+				}
 				if (description.linear)
 				{
 					texture_scale[stage][0] = 1.0f / (float)description.width;
@@ -4000,14 +6367,24 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 			}
 			gl_targets[stage] = gl_target;
 			gl_textures[stage] = gl_texture;
-			configure_sampler(stage, description.levels > 1, description.hires, target != NULL);
+			sampler = configure_sampler(stage, description.levels > 1, description.hires, target != NULL,
+				description.format == D3DFMT_P8);
 			if (stage == 0)
 			{
 				key->coverage_alpha = description.hires_coverage != FALSE;
 				key->point_threshold = description.hires_point_threshold != FALSE;
+				key->ce_meter_channels = description.ce_meter_channels != FALSE;
 			}
 			key->sampler_type[stage] = gl_target == GL_TEXTURE_CUBE_MAP ? _xgpu_sampler_cube :
 				gl_target == GL_TEXTURE_3D ? _xgpu_sampler_3d : _xgpu_sampler_2d;
+			/* (not a render target's: its pixels change as it is drawn into,
+			and its lookup resolves them; the serials as the lookup left
+			them, an upload in it having written a watched page) */
+			if (!material_preparing && !target && description.direct)
+			{
+				texture_stage_remember(stage, texture, memory_watch_serial(), xgpu_texture_lookup_serial(),
+					gl_target, gl_texture, sampler, texture_scale[stage], key->sampler_type[stage]);
+			}
 		}
 	}
 #ifdef HALO_GLES
@@ -4077,6 +6454,61 @@ static GLenum blend_equation(DWORD operation)
 	}
 }
 
+static void apply_stencil_state(BOOL has_depth)
+{
+	DWORD const *rs = D3D__RenderState;
+	GLenum function, operations[3];
+	GLint reference;
+	GLuint value_mask, write_mask;
+
+#ifndef HALO_GLES
+	/* Mark world receivers in bit 7. Apply the effective values directly so
+	   consecutive world draws can share the same cached GL stencil state. */
+	if (modern_environment_marking())
+	{
+		state_enable(&gl_state.stencil_test, GL_STENCIL_TEST, TRUE);
+		function = rs[D3DRS_STENCILENABLE] ? rs[D3DRS_STENCILFUNC] : GL_ALWAYS;
+		reference = (rs[D3DRS_STENCILREF] & 127) | 128;
+		value_mask = rs[D3DRS_STENCILENABLE] ? rs[D3DRS_STENCILMASK] & 127 : 0;
+		write_mask = 128;
+		operations[0] = operations[1] = GL_KEEP;
+		operations[2] = GL_REPLACE;
+	}
+	else
+#endif
+	{
+		BOOL enabled = has_depth && rs[D3DRS_STENCILENABLE];
+		state_enable(&gl_state.stencil_test, GL_STENCIL_TEST, enabled);
+		if (!enabled)
+			return;
+		function = rs[D3DRS_STENCILFUNC] ? (GLenum)rs[D3DRS_STENCILFUNC] : GL_NEVER;
+		reference = (GLint)rs[D3DRS_STENCILREF];
+		value_mask = rs[D3DRS_STENCILMASK];
+		write_mask = rs[D3DRS_STENCILWRITEMASK];
+		operations[0] = stencil_operation(rs[D3DRS_STENCILFAIL]);
+		operations[1] = stencil_operation(rs[D3DRS_STENCILZFAIL]);
+		operations[2] = stencil_operation(rs[D3DRS_STENCILPASS]);
+	}
+	if (gl_state.stencil_function != function || gl_state.stencil_reference != reference ||
+		gl_state.stencil_value_mask != value_mask)
+	{
+		gl_state.stencil_function = function;
+		gl_state.stencil_reference = reference;
+		gl_state.stencil_value_mask = value_mask;
+		glStencilFunc(function, reference, value_mask);
+	}
+	if (memcmp(gl_state.stencil_operations, operations, sizeof(operations)))
+	{
+		memcpy(gl_state.stencil_operations, operations, sizeof(operations));
+		glStencilOp(operations[0], operations[1], operations[2]);
+	}
+	if (gl_state.stencil_write_mask != write_mask)
+	{
+		gl_state.stencil_write_mask = write_mask;
+		glStencilMask(write_mask);
+	}
+}
+
 static void apply_raster_state(BOOL has_depth)
 {
 	DWORD *rs = D3D__RenderState;
@@ -4107,8 +6539,10 @@ static void apply_raster_state(BOOL has_depth)
 		glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
 	}
 	state_enable(&gl_state.scissor_test, GL_SCISSOR_TEST, scissor[2] > 0 && scissor[3] > 0);
-	depth_range[0] = device.viewport.MinZ;
-	depth_range[1] = device.viewport.MaxZ;
+	/* (display.reversed_depth: Direct3D's MinZ to MaxZ as 1 - MinZ to
+	1 - MaxZ, which glDepthRange takes nearest first) */
+	depth_range[0] = xgpu_reversed_depth ? 1.0f - device.viewport.MaxZ : device.viewport.MinZ;
+	depth_range[1] = xgpu_reversed_depth ? 1.0f - device.viewport.MinZ : device.viewport.MaxZ;
 	if (memcmp(gl_state.depth_range, depth_range, sizeof(depth_range)))
 	{
 		memcpy(gl_state.depth_range, depth_range, sizeof(depth_range));
@@ -4120,6 +6554,12 @@ static void apply_raster_state(BOOL has_depth)
 	{
 		GLenum function = rs[D3DRS_ZFUNC] ? (GLenum)rs[D3DRS_ZFUNC] : GL_NEVER;
 
+		/* (display.reversed_depth: nearer is greater) */
+		if (xgpu_reversed_depth)
+		{
+			function = function == GL_LESS ? GL_GREATER : function == GL_LEQUAL ? GL_GEQUAL :
+				function == GL_GREATER ? GL_LESS : function == GL_GEQUAL ? GL_LEQUAL : function;
+		}
 		if (gl_state.depth_function != function)
 		{
 			gl_state.depth_function = function;
@@ -4136,34 +6576,7 @@ static void apply_raster_state(BOOL has_depth)
 		}
 	}
 
-	state_enable(&gl_state.stencil_test, GL_STENCIL_TEST, has_depth && rs[D3DRS_STENCILENABLE]);
-	if (has_depth && rs[D3DRS_STENCILENABLE])
-	{
-		GLenum function = rs[D3DRS_STENCILFUNC] ? (GLenum)rs[D3DRS_STENCILFUNC] : GL_NEVER;
-		GLenum operations[3];
-
-		if (gl_state.stencil_function != function || gl_state.stencil_reference != (GLint)rs[D3DRS_STENCILREF] ||
-			gl_state.stencil_value_mask != rs[D3DRS_STENCILMASK])
-		{
-			gl_state.stencil_function = function;
-			gl_state.stencil_reference = (GLint)rs[D3DRS_STENCILREF];
-			gl_state.stencil_value_mask = rs[D3DRS_STENCILMASK];
-			glStencilFunc(function, (GLint)rs[D3DRS_STENCILREF], rs[D3DRS_STENCILMASK]);
-		}
-		operations[0] = stencil_operation(rs[D3DRS_STENCILFAIL]);
-		operations[1] = stencil_operation(rs[D3DRS_STENCILZFAIL]);
-		operations[2] = stencil_operation(rs[D3DRS_STENCILPASS]);
-		if (memcmp(gl_state.stencil_operations, operations, sizeof(operations)))
-		{
-			memcpy(gl_state.stencil_operations, operations, sizeof(operations));
-			glStencilOp(operations[0], operations[1], operations[2]);
-		}
-		if (gl_state.stencil_write_mask != rs[D3DRS_STENCILWRITEMASK])
-		{
-			gl_state.stencil_write_mask = rs[D3DRS_STENCILWRITEMASK];
-			glStencilMask(rs[D3DRS_STENCILWRITEMASK]);
-		}
-	}
+	apply_stencil_state(has_depth);
 
 	state_enable(&gl_state.blend, GL_BLEND, rs[D3DRS_ALPHABLENDENABLE] != 0);
 	if (rs[D3DRS_ALPHABLENDENABLE])
@@ -4251,6 +6664,21 @@ static void apply_raster_state(BOOL has_depth)
 
 		offset[0] = dword_to_float(rs[D3DRS_POLYGONOFFSETZSLOPESCALE]);
 		offset[1] = dword_to_float(rs[D3DRS_POLYGONOFFSETZOFFSET]);
+		/* The slope is the depth's change across a pixel, and a target drawn
+		at several pixels to the game's one (render_target_get) has that many
+		times less depth across each: the Xbox's slope term, taken across its
+		own pixels, is that many times the scale. On a surface seen at an
+		angle it is most of the bias (the Pelican's lights on its curved hull
+		sank in at 1080 lines with it a 2.25th as large). */
+		offset[0] *= target_scale[0] > target_scale[1] ? target_scale[0] : target_scale[1];
+		/* (display.reversed_depth: toward the camera is up, and the units,
+		which a floating-point depth buffer measures by the depth itself,
+		are the vertex program's, in the Xbox's measure: depth_bias) */
+		if (xgpu_reversed_depth)
+		{
+			offset[0] = -offset[0];
+			offset[1] = 0.0f;
+		}
 		if (memcmp(gl_state.polygon_offset, offset, sizeof(offset)))
 		{
 			memcpy(gl_state.polygon_offset, offset, sizeof(offset));
@@ -4284,7 +6712,7 @@ static void gl_check_errors(const char *where)
 
 /* the uniforms of the latest draws, converted from these inputs; the serial
 counts the conversions */
-#define DRAW_UNIFORM_INPUT_COUNT (4 + 4 + 16 + 1 + 16 + 2 + 4 + 1 + 1 + 7 * D3DTSS_MAXSTAGES + 4)
+#define DRAW_UNIFORM_INPUT_COUNT (4 + 4 + 16 + 1 + 16 + 2 + 4 + 1 + 1 + 7 * D3DTSS_MAXSTAGES + 4 + 2)
 
 /* the height fade of the draws that follow (d3d8_gl_set_height_fade): off
 while its scale is zero */
@@ -4375,6 +6803,20 @@ static unsigned long model_light_register(int light)
 	return (unsigned long)(XGPU_VERTEX_CONSTANT_BIAS + (light ? -80 + light : -82));
 }
 
+static BOOL additive_zsprite_draw(const struct nv2a_pixel_shader_key *key)
+{
+	/* The effective stencil mask includes shadow receiver marking. A visibility
+	test counts even completely black fragments. Keep the implicit lookup for
+	a biased depth map (ES supplies that bias as an argument to texture). */
+	return key->texture_modes == 0x00054421 &&
+		!D3D__TextureState[1][D3DTSS_MIPMAPLODBIAS] && gl_state.blend &&
+		gl_state.blend_equation == GL_FUNC_ADD && gl_state.blend_source == GL_ONE &&
+		gl_state.blend_destination == GL_ONE && !key->source_blend &&
+		!(gl_state.color_mask & 8) && !gl_state.depth_mask &&
+		(!gl_state.stencil_test || !gl_state.stencil_write_mask) &&
+		!device.visibility_test_active;
+}
+
 #ifdef HALO_IOS_GUEST
 #define prepare_draw prepare_draw_profiled
 #endif
@@ -4388,7 +6830,11 @@ static struct program_entry *prepare_draw(BOOL immediate)
 	struct program_entry *entry;
 	struct draw_uniforms uniforms;
 	BOOL has_depth = FALSE;
+	unsigned int plasma_mask = 0;
 	int stage;
+#ifndef HALO_GLES
+	int shadow_world;
+#endif
 
 	/* (the fixed-function pipeline's draws: immediate mode's only) */
 	if (!device.gl_ready || !program || !(device.vertex_shader || device.fixed_function) || !program->instructions ||
@@ -4411,6 +6857,8 @@ static struct program_entry *prepare_draw(BOOL immediate)
 	}
 #ifdef HALO_IOS_GUEST
 	snapshot_render_target_feedback();
+	/* Refresh GL shadow state before binding this iOS draw. */
+	xgpu_gl_state_invalidate();
 #endif
 	memset(&key, 0, sizeof(key));
 	memcpy(key.combiner_state, D3D__RenderState, sizeof(key.combiner_state));
@@ -4419,6 +6867,8 @@ static struct program_entry *prepare_draw(BOOL immediate)
 	key.combiner_state[D3DRS_PSFINALCOMBINERCONSTANT0] = 0;
 	key.combiner_state[D3DRS_PSFINALCOMBINERCONSTANT1] = 0;
 	key.texture_modes = D3D__RenderState[D3DRS_PSTEXTUREMODES];
+	key.mcc_bump_attenuation = mcc_environment_shader_active();
+	key.surface_bloom = surface_bloom_lightmap;
 	/* the textures before the targets: a render target the draw samples
 	has its multisampled pixels resolved by a blit (render_target_resolve),
 	which binds framebuffers of its own, and the back buffer can be both
@@ -4448,34 +6898,42 @@ static struct program_entry *prepare_draw(BOOL immediate)
 #endif
 	key.fog_enable = D3D__RenderState[D3DRS_FOGENABLE] != 0;
 	key.source_blend = source_blend_in_shader();
+	key.additive_zsprite = additive_zsprite_draw(&key);
 	key.fog_table_mode = (unsigned char)D3D__RenderState[D3DRS_FOGTABLEMODE];
 #ifdef HALO_GLES
 	key.count_samples = device.visibility_test_active && xgpu_capabilities.atomic_counters;
+#else
+	if (device.preparing_flare_draw)
+		key.count_samples = target_samples > 1 ? 2 : 1;
 #endif
 
 #ifdef HALO_IOS_GUEST
 	host_frame_phase(6, 0);
 #endif
-	entry = NULL;
-	if (program->lighting.lights && !program->lighting_failed && per_pixel_lighting())
+#ifndef HALO_ANDROID
+	if (program->plasma_model)
+		plasma_mask = plasma_model_lighting_mask();
+#endif
+#ifndef HALO_GLES
+	shadow_world = modern_shadows_world_stage();
+	if (material_preparing & MATERIAL_PREPARE_SHADOWS)
 	{
-		key.per_pixel_lighting = (unsigned char)program->lighting.lights;
-		entry = program_get(vertex_shader_get(program, immediate, TRUE), fragment_shader_get(&key));
-		if (!entry)
-		{
-			/* drawn as the vertex shader lights it instead (not at all,
-			were it to fail too) */
-			platform_log("GPU: vertex shader %lu cannot be lit for each pixel here (refer to the shader log above): "
-				"lit for each vertex", program->id);
-			program->lighting_failed = TRUE;
-			key.per_pixel_lighting = 0;
-		}
+		prepare_shadow_models(program, key);
+		if (!(material_preparing & MATERIAL_PREPARE_STOCK)) return NULL;
 	}
-	if (!entry)
-		entry = program_get(vertex_shader_get(program, immediate, FALSE), fragment_shader_get(&key));
+#endif
+	entry = draw_program_get(program, immediate, &key, plasma_mask);
 #ifdef HALO_IOS_GUEST
 	host_frame_phase(6, 1);
 #endif
+#ifndef HALO_GLES
+	/* A failed shadow receiver restores the feature's collision attenuation.
+	   It is still a volume texture, so the fallback shader key is unchanged. */
+	if (shadow_world && !key.modern_shadow)
+		bind_textures(&key, uniforms.texture_scale);
+#endif
+	/* The loading pass needs the identical shader key, but no draw uniforms. */
+	if (material_preparing) return entry;
 	if (!entry)
 	{
 		stats.skipped_link++;
@@ -4490,11 +6948,22 @@ static struct program_entry *prepare_draw(BOOL immediate)
 #ifdef HALO_IOS_GUEST
     host_frame_phase(8,0);
 #endif
-#ifdef HALO_WEB
+#ifdef HALO_GLES
 	device.draw_serial++;
 #endif
 	draw_flush();
 	state_program(entry->program);
+#ifndef HALO_GLES
+	if (entry->model_detail_blend >= 0)
+	{
+		int detail = nv2a_model_detail_blend(&key);
+		if (detail != entry->uploaded_detail_blend)
+		{
+			glUniform1i(entry->model_detail_blend, detail);
+			entry->uploaded_detail_blend = detail;
+		}
+	}
+#endif
 	if (key.source_blend && entry->blend_constant >= 0)
 	{
 		float blend_constant[4];
@@ -4568,6 +7037,21 @@ static struct program_entry *prepare_draw(BOOL immediate)
 		constants_checkpoint_first = XGPU_VERTEX_CONSTANT_COUNT;
 		constants_checkpoint_last = 0;
 	}
+#ifndef HALO_ANDROID
+	if (entry->plasma_model_slots >= 0)
+	{
+		if (plasma_mask)
+			plasma_occlusion_bind_model(&entry->plasma_occlusion, plasma_mask);
+		if (plasma_mask != entry->uploaded_plasma_mask)
+		{
+			glUniform2f(entry->plasma_model_slots, (plasma_mask & 1) ? 1.0f : 0.0f, (plasma_mask & 2) ? 1.0f : 0.0f);
+			entry->uploaded_plasma_mask = plasma_mask;
+		}
+	}
+#endif
+#ifndef HALO_GLES
+	if (key.modern_shadow) modern_shadow_bind(&entry->modern_shadow);
+#endif
 	/* the lights of a draw lit for each pixel, from the same registers, when
 	any of them changed since the program last had them */
 	if (entry->model_lights >= 0 && entry->model_lights_serial != constants_serial)
@@ -4630,6 +7114,8 @@ static struct program_entry *prepare_draw(BOOL immediate)
 		}
 		memcpy(&inputs[count], height_fade_value, sizeof(height_fade_value));
 		count += 4;
+		inputs[count++] = D3D__RenderState[D3DRS_SOLIDOFFSETENABLE];
+		inputs[count++] = D3D__RenderState[D3DRS_POLYGONOFFSETZOFFSET];
 		if (!draw_uniforms_serial || !words_equal(inputs, draw_uniform_inputs, sizeof(inputs)))
 		{
 			struct draw_uniforms *converted = &draw_uniforms;
@@ -4669,6 +7155,13 @@ static struct program_entry *prepare_draw(BOOL immediate)
 			}
 			converted->screen_offset = (float)UI_OFFSET;
 			memcpy(converted->height_fade, height_fade_value, sizeof(converted->height_fade));
+			/* (display.reversed_depth: the z bias's units, the Xbox's depth
+			units toward the camera, in the depth the vertex program writes:
+			one is 1 / viewport_scale.z, the depth buffer's range over the
+			viewport's) */
+			converted->depth_bias = xgpu_reversed_depth && D3D__RenderState[D3DRS_SOLIDOFFSETENABLE] &&
+				device.viewport_scale[2] != 0.0f ?
+				-dword_to_float(D3D__RenderState[D3DRS_POLYGONOFFSETZOFFSET]) / device.viewport_scale[2] : 0.0f;
 		}
 	}
 	/* and a program that has had them since needs none of them */
@@ -4699,6 +7192,7 @@ static struct program_entry *prepare_draw(BOOL immediate)
 	uniform_float(entry->screen_offset, &entry->uniforms.screen_offset, draw_uniforms.screen_offset);
 	uniform_vec4(entry->texture_lod_bias, entry->uniforms.texture_lod_bias, draw_uniforms.texture_lod_bias, 1);
 	uniform_vec4(entry->height_fade, entry->uniforms.height_fade, draw_uniforms.height_fade, 1);
+	uniform_float(entry->depth_bias, &entry->uniforms.depth_bias, draw_uniforms.depth_bias);
 #ifdef HALO_IOS_GUEST
 	host_frame_phase(8,1);
 #endif
@@ -4715,6 +7209,11 @@ static struct program_entry * prepare_draw(BOOL immediate)
     return result;
 }
 #endif
+
+void render_material_prepare_draw(void)
+{
+	if (material_preparing) prepare_draw(FALSE);
+}
 
 /* ---------- tracing (debug.gpu_trace_frame) */
 
@@ -5026,6 +7525,13 @@ static BOOL mirror_range(unsigned long address, unsigned long size, GLuint *buff
 	unsigned long segment, first, last, page, oldest = ~0UL, newest = 0;
 	BOOL present = TRUE;
 
+#ifdef HALO_ANDROID
+#ifndef HALO_IOS_GUEST
+	/* Affected and unknown chips use static buffers or current CPU bytes. */
+	if (android_geometry_fixes)
+		return FALSE;
+#endif
+#endif
 	if (!size || address < PLATFORM_CONTIGUOUS_BASE || start + size > PLATFORM_CONTIGUOUS_SIZE)
 		return FALSE;
 	segment = start / MIRROR_SEGMENT_SIZE;
@@ -5139,9 +7645,411 @@ static void index_extent(const WORD *indices, unsigned long count, unsigned long
     host_frame_phase(10,1);
 }
 #endif
+#ifdef HALO_ANDROID
+/* ---------- static geometry
+
+When Android's geometry fixes are enabled, mirror_range declines the
+contiguous window, so draws stream their vertices and indices. Geometry the game writes once and
+never again gets GL buffers of its own instead, filled the first time a draw
+reads it and never written after, so nothing tracks writes and no queued
+draw can read a buffer while it changes:
+- the vertex and index buffers rasterizer_vertex_buffer_new and
+  rasterizer_triangle_buffer_new make (Custom Edition and mod models, a
+  Custom Edition map's BSP), one each (xgpu_static_buffer_add);
+- an Xbox map's model geometry in its tags, and its BSP's in the BSP, from
+  the first buffer to the end of the tags or the BSP (xgpu_static_buffers_add):
+  the cache files hold the buffers there, written only as the map loads.
+An entry goes when the game releases or unloads it; its GL buffer is
+deleted at the next Present. */
+
+#define STATIC_SAMPLES 128
+/* (a registration or release of at least this many bytes is logged: a map's) */
+#define STATIC_LOG_SIZE 0x40000
+
+struct static_buffer
+{
+	unsigned long start;
+	unsigned long size;
+	GLuint buffer;
+	/* (GL had no storage for it: it streams, as before, and is not tried
+	again) */
+	BOOL failed;
+	/* (a value of its own, for index_extent's cache of this range) */
+	unsigned long serial;
+	/* words of the range's memory as the buffer was filled, to tell a later
+	map's bytes in the same place (static_buffers_verify) */
+	unsigned long sample_count;
+	unsigned long samples[STATIC_SAMPLES];
+	/* the frame it was registered in, and how often its buffer has been made
+	again because the memory changed under it */
+	unsigned long frame;
+	unsigned long retired;
+};
+
+/* sorted by start, one list of vertices (0) and one of indices (1); the
+ranges of a list are separate memory */
+static struct static_buffer_list
+{
+	struct static_buffer *entries;
+	unsigned long count;
+	unsigned long capacity;
+} static_buffer_lists[2];
+
+static struct
+{
+	unsigned long serial;
+	unsigned long frame;
+	GLuint *doomed;
+	unsigned long doomed_count;
+	unsigned long doomed_capacity;
+} static_buffers;
+
+/* the first entry of the list whose start is above address */
+static unsigned long static_buffer_upper(const struct static_buffer_list *list, unsigned long address)
+{
+	unsigned long low = 0, high = list->count;
+
+	while (low < high)
+	{
+		unsigned long middle = (low + high) / 2;
+
+		if (list->entries[middle].start <= address)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	return low;
+}
+
+/* a resource's bytes in memory: vertex buffers carry a physical address,
+index buffers a virtual one (d3d8_resources.c) */
+static unsigned long static_buffer_start(const void *resource, BOOL indices)
+{
+	DWORD data = ((const DWORD *)resource)[1];
+
+	if (!data)
+		return 0;
+	return indices ? (unsigned long)data : (unsigned long)PLATFORM_PHYSICAL_TO_VIRTUAL(data);
+}
+
+/* an entry's GL buffer, deleted at the next Present (from the thread that draws) */
+static void static_buffer_doom(struct static_buffer *entry)
+{
+	if (!entry->buffer)
+		return;
+	if (static_buffers.doomed_count == static_buffers.doomed_capacity)
+	{
+		unsigned long capacity = static_buffers.doomed_capacity ? static_buffers.doomed_capacity * 2 : 64;
+		GLuint *doomed = realloc(static_buffers.doomed, capacity * sizeof(*doomed));
+
+		if (doomed)
+		{
+			static_buffers.doomed = doomed;
+			static_buffers.doomed_capacity = capacity;
+		}
+	}
+	if (static_buffers.doomed_count < static_buffers.doomed_capacity)
+		static_buffers.doomed[static_buffers.doomed_count++] = entry->buffer;
+	entry->buffer = 0;
+}
+
+/* BOOL: an entry was there */
+static BOOL static_buffer_forget(struct static_buffer_list *list, unsigned long start)
+{
+	unsigned long index = static_buffer_upper(list, start);
+	struct static_buffer *entry;
+
+	if (!index || list->entries[index - 1].start != start)
+		return FALSE;
+	entry = &list->entries[index - 1];
+	if (debug_settings.statistics && entry->size >= STATIC_LOG_SIZE)
+	{
+		platform_log("GPU: static %s range %08lx+%lu released (frame %lu, %lu left)",
+			list == &static_buffer_lists[1] ? "index" : "vertex", entry->start, entry->size, static_buffers.frame,
+			list->count - 1);
+	}
+	static_buffer_doom(entry);
+	memmove(entry, entry + 1, (list->count - index) * sizeof(*entry));
+	list->count--;
+	return TRUE;
+}
+
+/* The loader is about to replace these bytes, or start a new map (NULL).
+A partial write invalidates the whole GL buffer, including its index extent. */
+void xgpu_static_buffers_invalidate(const void *address, unsigned long size)
+{
+	unsigned long start = (unsigned long)address;
+	unsigned long kind;
+
+	if (address && !size)
+		return;
+	for (kind = 0; kind < 2; kind++)
+	{
+		struct static_buffer_list *list = &static_buffer_lists[kind];
+		unsigned long index = list->count;
+
+		while (index)
+		{
+			struct static_buffer *entry = &list->entries[--index];
+
+			if (!address || (entry->start < start ? start - entry->start < entry->size :
+				entry->start - start < size))
+				static_buffer_forget(list, entry->start);
+		}
+	}
+}
+
+static void static_buffer_note(struct static_buffer_list *list, unsigned long start, unsigned long size)
+{
+	unsigned long index;
+	struct static_buffer *entry;
+
+	if (!android_geometry_fixes || !start || !size)
+		return;
+	static_buffer_forget(list, start);
+	index = static_buffer_upper(list, start);
+	/* (a bsp's vertices and lightmap vertices both run to its end: the one
+	that starts lower covers the other. Both are registered in one load: a
+	range of an earlier frame that runs to the same end is the last map's, and
+	its bytes are gone) */
+	if (index && list->entries[index - 1].start + list->entries[index - 1].size == start + size &&
+		list->entries[index - 1].frame == static_buffers.frame)
+	{
+		return;
+	}
+	if (index < list->count && list->entries[index].start + list->entries[index].size == start + size)
+		static_buffer_forget(list, list->entries[index].start);
+	/* (a range that overlaps another: the loader says this memory holds new
+	bytes now, so the other, whose buffer has old ones, goes: left in place,
+	draws inside it would read the old map's geometry) */
+	while ((index && list->entries[index - 1].start + list->entries[index - 1].size > start) ||
+		(index < list->count && start + size > list->entries[index].start))
+	{
+		unsigned long other = (index && list->entries[index - 1].start + list->entries[index - 1].size > start) ?
+			list->entries[index - 1].start : list->entries[index].start;
+
+		if (debug_settings.statistics)
+		{
+			platform_log("GPU: static %s range %08lx+%lu replaces an older one at %08lx (frame %lu)",
+				list == &static_buffer_lists[1] ? "index" : "vertex", start, size, other, static_buffers.frame);
+		}
+		static_buffer_forget(list, other);
+		index = static_buffer_upper(list, start);
+	}
+	if (list->count == list->capacity)
+	{
+		unsigned long capacity = list->capacity ? list->capacity * 2 : 256;
+		struct static_buffer *entries = realloc(list->entries, capacity * sizeof(*entries));
+
+		if (!entries)
+			return;
+		list->entries = entries;
+		list->capacity = capacity;
+	}
+	memmove(&list->entries[index + 1], &list->entries[index], (list->count - index) * sizeof(*entry));
+	list->count++;
+	entry = &list->entries[index];
+	entry->start = start;
+	entry->size = size;
+	entry->buffer = 0;
+	entry->failed = FALSE;
+	entry->serial = ++static_buffers.serial;
+	entry->sample_count = 0;
+	entry->frame = static_buffers.frame;
+	entry->retired = 0;
+	if (debug_settings.statistics && size >= STATIC_LOG_SIZE)
+	{
+		platform_log("GPU: static %s range %08lx+%lu registered (frame %lu, %lu in the list)",
+			list == &static_buffer_lists[1] ? "index" : "vertex", start, size, static_buffers.frame, list->count);
+	}
+}
+
+void xgpu_static_buffer_add(const void *resource, unsigned long size, int indices)
+{
+	if (resource)
+		static_buffer_note(&static_buffer_lists[indices != 0], static_buffer_start(resource, indices != 0), size);
+}
+
+void xgpu_static_buffer_remove(const void *resource, int indices)
+{
+	if (resource)
+		static_buffer_forget(&static_buffer_lists[indices != 0], static_buffer_start(resource, indices != 0));
+}
+
+/* the lowest data of count resources, stride bytes apart; 0 without */
+static unsigned long static_buffers_first(const void *buffers, long count, unsigned long stride, BOOL indices)
+{
+	unsigned long first = 0;
+	long index;
+
+	for (index = 0; buffers && index < count; index++)
+	{
+		unsigned long start = static_buffer_start((const unsigned char *)buffers + index * stride, indices);
+
+		if (start && (!first || start < first))
+			first = start;
+	}
+	return first;
+}
+
+void xgpu_static_buffers_add(const void *buffers, long count, unsigned long stride, int indices, const void *end)
+{
+	unsigned long first = static_buffers_first(buffers, count, stride, indices != 0);
+
+	if (first && (unsigned long)end > first)
+		static_buffer_note(&static_buffer_lists[indices != 0], first, (unsigned long)end - first);
+}
+
+void xgpu_static_buffers_remove(const void *buffers, long count, unsigned long stride, int indices)
+{
+	unsigned long first = static_buffers_first(buffers, count, stride, indices != 0);
+
+	if (first && !static_buffer_forget(&static_buffer_lists[indices != 0], first) && count > 1 && debug_settings.statistics)
+	{
+		/* (its range was covered by another's, or is not the one registered) */
+		platform_log("GPU: no static %s range starts at %08lx to release (frame %lu)", indices ? "index" : "vertex",
+			first, static_buffers.frame);
+	}
+}
+
+void xgpu_static_range_add(const void *start, unsigned long size, int indices)
+{
+	static_buffer_note(&static_buffer_lists[indices != 0], (unsigned long)start, size);
+}
+
+void xgpu_static_range_remove(const void *start, int indices)
+{
+	static_buffer_forget(&static_buffer_lists[indices != 0], (unsigned long)start);
+}
+
+/* the GL buffers of released resources, deleted; the state cache forgets
+them, as GL unbinds them and may give their names to new buffers */
+static void static_buffers_collect(void)
+{
+	if (!static_buffers.doomed_count)
+		return;
+	glDeleteBuffers((GLsizei)static_buffers.doomed_count, static_buffers.doomed);
+	static_buffers.doomed_count = 0;
+	xgpu_gl_state_invalidate();
+}
+
+/* up to STATIC_SAMPLES words of the entry's memory, spread over all of it */
+static unsigned long static_buffer_sample(const struct static_buffer *entry, unsigned long *words)
+{
+	unsigned long total = entry->size / sizeof(unsigned long);
+	unsigned long count = total < STATIC_SAMPLES ? total : STATIC_SAMPLES;
+	unsigned long step = count ? total / count : 0;
+	unsigned long index;
+
+	for (index = 0; index < count; index++)
+		memcpy(&words[index], (const unsigned char *)entry->start + index * step * sizeof(unsigned long), sizeof(unsigned long));
+	return count;
+}
+
+/* Map loads invalidate their ranges before writing. If a sampled word of
+another registered resource changes in place, discard its buffer too. */
+static void static_buffers_verify(unsigned long frame)
+{
+	unsigned long kind, index, word, count, changed;
+	unsigned long words[STATIC_SAMPLES];
+
+	static_buffers.frame = frame;
+	for (kind = 0; kind < 2; kind++)
+	{
+		struct static_buffer_list *list = &static_buffer_lists[kind];
+
+		for (index = 0; index < list->count; index++)
+		{
+			struct static_buffer *entry = &list->entries[index];
+
+			if (!entry->buffer || !entry->sample_count)
+				continue;
+			count = static_buffer_sample(entry, words);
+			for (word = 0, changed = 0; word < count; word++)
+			{
+				if (words[word] != entry->samples[word])
+					changed++;
+			}
+			if (!changed)
+				continue;
+			if (debug_settings.statistics)
+			{
+				platform_log("GPU: static %s range %08lx+%lu changed in %lu of %lu sampled words (frame %lu)",
+					kind ? "index" : "vertex", entry->start, entry->size, changed, count, frame);
+			}
+			static_buffer_doom(entry);
+			entry->sample_count = 0;
+			entry->failed = ++entry->retired > 3;
+			entry->serial = ++static_buffers.serial;
+		}
+	}
+}
+
+/* as mirror_range, for [address, address + size) inside one static range
+of the kind asked for: the GL buffer that holds it (filled now if no draw
+has read it yet), the range's offset in it and the range's serial */
+static BOOL static_buffer_range(unsigned long address, unsigned long size, BOOL indices, GLuint *buffer,
+	unsigned long *offset, unsigned long *serial)
+{
+	struct static_buffer_list *list = &static_buffer_lists[indices != 0];
+	unsigned long index = static_buffer_upper(list, address);
+	struct static_buffer *entry;
+
+	if (!android_geometry_fixes || !index || !size)
+		return FALSE;
+	entry = &list->entries[index - 1];
+	if (address - entry->start > entry->size || size > entry->size - (address - entry->start))
+		return FALSE;
+	if (!entry->buffer)
+	{
+		int pending;
+
+		if (entry->failed)
+			return FALSE;
+		glGenBuffers(1, &entry->buffer);
+		if (!entry->buffer)
+		{
+			entry->failed = TRUE;
+			return FALSE;
+		}
+		/* (the errors already queued, so that the upload's own are read) */
+		for (pending = 0; pending < 8 && glGetError() != GL_NO_ERROR; pending++)
+			;
+		if (indices)
+		{
+			state_element_array_buffer(entry->buffer);
+			glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)entry->size, (const void *)entry->start, GL_STATIC_DRAW);
+		}
+		else
+		{
+			state_array_buffer(entry->buffer);
+			glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)entry->size, (const void *)entry->start, GL_STATIC_DRAW);
+		}
+		if (glGetError() != GL_NO_ERROR)
+		{
+			/* (no storage, GL_OUT_OF_MEMORY: the buffer goes, unbinding
+			itself, and the range streams from now on) */
+			platform_log("GPU: no storage for %lu bytes of static %s; they are streamed", entry->size,
+				indices ? "indices" : "vertices");
+			glDeleteBuffers(1, &entry->buffer);
+			entry->buffer = 0;
+			entry->failed = TRUE;
+			xgpu_gl_state_invalidate();
+			return FALSE;
+		}
+		entry->sample_count = static_buffer_sample(entry, entry->samples);
+	}
+	*buffer = entry->buffer;
+	*offset = address - entry->start;
+	if (serial)
+		*serial = entry->serial;
+	return TRUE;
+}
+#endif
+
 /* ---------- vertex data */
 
-#ifdef HALO_WEB
+#ifdef HALO_GLES
 /* port: WebGL on Metal (Chrome's and Safari's ANGLE) waits for the GPU to
 finish everything queued before it writes a buffer that a queued draw reads
 (without its shadow buffers, which Chrome leaves off): a glBufferSubData
@@ -5150,9 +8058,22 @@ some 2000 a frame, the frame rate a few frames each second. So each draw's
 uploads go into a buffer of their own that no queued draw reads, taken from
 pools of a few sizes, one set for each frame of the ring: a buffer is
 written again only STREAM_BUFFER_RING frames on, when the GPU is done with
-it. */
+it. Android does the same: on Snapdragon, vertices and indices written
+(unsynchronized) into the frame's one stream buffer, which draws earlier
+in the frame read, were sometimes drawn wrong, as long spikes, and
+glBufferSubData into that buffer made the driver copy all of it each
+time. */
 #define WEB_CHUNK_SHIFT 12 /* 4 KB */
 #define WEB_CHUNK_CLASSES 14 /* to 32 MB */
+
+static BOOL stream_uses_chunks(void)
+{
+#ifdef HALO_ANDROID
+	return android_geometry_fixes;
+#else
+	return TRUE;
+#endif
+}
 
 static struct web_chunks
 {
@@ -5206,6 +8127,8 @@ static void web_chunks_begin_frame(void)
 {
 	int indices, chunk_class;
 
+	if (!stream_uses_chunks())
+		return;
 	for (indices = 0; indices < 2; indices++)
 	{
 		for (chunk_class = 0; chunk_class < WEB_CHUNK_CLASSES; chunk_class++)
@@ -5222,15 +8145,19 @@ between two of them would leave the attributes already pointed at the
 buffer reading its new, empty storage. */
 static void stream_reserve(unsigned long size)
 {
-#ifdef HALO_WEB
+#ifdef HALO_GLES
 	/* (a new buffer when a draw since the latest write may read this one) */
-	if (size && (device.stream_offset + size > device.stream_capacity ||
-		(device.stream_offset && device.stream_serial != device.draw_serial)))
+	if (stream_uses_chunks())
 	{
-		device.stream_buffer = web_chunk_get(0, size, &device.stream_capacity);
-		device.stream_offset = 0;
+		if (size && (device.stream_offset + size > device.stream_capacity ||
+			(device.stream_offset && device.stream_serial != device.draw_serial)))
+		{
+			device.stream_buffer = web_chunk_get(0, size, &device.stream_capacity);
+			device.stream_offset = 0;
+		}
+		return;
 	}
-#else
+#endif
 	if (device.stream_offset + size > STREAM_BUFFER_SIZE)
 	{
 		/* orphan the buffer and start again */
@@ -5238,7 +8165,6 @@ static void stream_reserve(unsigned long size)
 		glBufferData(GL_ARRAY_BUFFER, STREAM_BUFFER_SIZE, NULL, GL_STREAM_DRAW);
 		device.stream_offset = 0;
 	}
-#endif
 }
 
 static unsigned long stream_upload(const void *data, unsigned long size);
@@ -5263,12 +8189,18 @@ static unsigned long stream_upload(const void *data, unsigned long size)
 	stream_reserve(size);
 	offset = device.stream_offset;
 	state_array_buffer(device.stream_buffer);
-#ifdef HALO_GLES
+#ifdef HALO_WEB
 	host_gl_buffer_write(GL_ARRAY_BUFFER, (unsigned int)offset, (unsigned int)length, data);
+#elif defined(HALO_GLES)
+	/* (into a pooled buffer that no queued draw reads, web_chunk_get) */
+	if (stream_uses_chunks())
+		glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)offset, (GLsizeiptr)length, data);
+	else
+		host_gl_buffer_write(GL_ARRAY_BUFFER, (unsigned int)offset, (unsigned int)length, data);
 #else
 	buffer_upload(GL_ARRAY_BUFFER, offset, length, data);
 #endif
-#ifdef HALO_WEB
+#ifdef HALO_GLES
 	device.stream_serial = device.draw_serial;
 #endif
 	device.stream_offset += size;
@@ -5303,6 +8235,12 @@ static unsigned long stream_upload_swizzled(const struct vertex_shader_object *d
 		free(scratch);
 		scratch_size = size + 65536;
 		scratch = malloc(scratch_size);
+		/* (out of memory: the colours go up unswapped) */
+		if (!scratch)
+		{
+			scratch_size = 0;
+			return stream_upload(data, size);
+		}
 	}
 #ifdef HALO_IOS_GUEST
     extern int host_vertex_color_swizzle(unsigned int,unsigned int,unsigned int,unsigned int,unsigned int,unsigned int);
@@ -5337,6 +8275,27 @@ static unsigned long stream_upload_swizzled(const struct vertex_shader_object *d
 #endif
 #endif
 
+#ifdef HALO_WINDOWS
+struct bsp_light_indices
+{
+	const void *base;
+	unsigned long size, offset, first, end, last_end, run_bytes, run_count;
+	BOOL uploaded;
+};
+
+static struct bsp_light_indices bsp_index_batch;
+
+void bsp_light_index_batch_set(const void *base, unsigned long size)
+{
+	bsp_index_batch.last_end = 0;
+	bsp_index_batch.run_bytes = 0;
+	bsp_index_batch.run_count = 0;
+	bsp_index_batch.base = base;
+	bsp_index_batch.size = size < INDEX_BUFFER_SIZE ? size : 0;
+	bsp_index_batch.uploaded = FALSE;
+}
+#endif
+
 static unsigned long index_upload(const void *data, unsigned long size)
 {
 	unsigned long offset;
@@ -5346,35 +8305,90 @@ static unsigned long index_upload(const void *data, unsigned long size)
 	unsigned long length = size;
 
 	size = (size + 15) & ~15UL;
-#ifdef HALO_WEB
-	/* (as stream_reserve) */
-	if (device.index_offset + size > device.index_capacity ||
-		(device.index_offset && device.index_serial != device.draw_serial))
-	{
-		device.index_buffer = web_chunk_get(1, size, &device.index_capacity);
-		device.index_offset = 0;
-	}
-	state_element_array_buffer(device.index_buffer);
-#else
-	state_element_array_buffer(device.index_buffer);
-	if (device.index_offset + size > INDEX_BUFFER_SIZE)
-	{
-		glBufferData(GL_ELEMENT_ARRAY_BUFFER, INDEX_BUFFER_SIZE, NULL, GL_STREAM_DRAW);
-		device.index_offset = 0;
-	}
-#endif
-	offset = device.index_offset;
 #ifdef HALO_GLES
+	/* (as stream_reserve) */
+	if (stream_uses_chunks())
+	{
+		if (device.index_offset + size > device.index_capacity ||
+			(device.index_offset && device.index_serial != device.draw_serial))
+		{
+			device.index_buffer = web_chunk_get(1, size, &device.index_capacity);
+			device.index_offset = 0;
+		}
+		state_element_array_buffer(device.index_buffer);
+	}
+	else
+#endif
+	{
+		state_element_array_buffer(device.index_buffer);
+		if (device.index_offset + size > INDEX_BUFFER_SIZE)
+		{
+#ifdef HALO_WINDOWS
+			/* Orphaning the ring also discards the current light's uploaded range. */
+			bsp_index_batch.uploaded = FALSE;
+#endif
+			glBufferData(GL_ELEMENT_ARRAY_BUFFER, INDEX_BUFFER_SIZE, NULL, GL_STREAM_DRAW);
+			device.index_offset = 0;
+		}
+	}
+	offset = device.index_offset;
+#ifdef HALO_WEB
 	host_gl_buffer_write(GL_ELEMENT_ARRAY_BUFFER, (unsigned int)offset, (unsigned int)length, data);
+#elif defined(HALO_GLES)
+	/* (into a pooled buffer that no queued draw reads, web_chunk_get) */
+	if (stream_uses_chunks())
+		glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, (GLintptr)offset, (GLsizeiptr)length, data);
+	else
+		host_gl_buffer_write(GL_ELEMENT_ARRAY_BUFFER, (unsigned int)offset, (unsigned int)length, data);
 #else
 	buffer_upload(GL_ELEMENT_ARRAY_BUFFER, offset, length, data);
 #endif
-#ifdef HALO_WEB
+#ifdef HALO_GLES
 	device.index_serial = device.draw_serial;
 #endif
 	device.index_offset += size;
 	return offset;
 }
+
+#ifdef HALO_WINDOWS
+static unsigned long bsp_light_index_upload(const void *source, unsigned long size)
+{
+	unsigned long relative = (unsigned long)source - (unsigned long)bsp_index_batch.base;
+	unsigned long bytes = size;
+	if (!bsp_index_batch.base || relative > bsp_index_batch.size || size > bsp_index_batch.size - relative)
+		return index_upload(source, size);
+
+	if (relative != bsp_index_batch.last_end)
+	{
+		bsp_index_batch.run_count = 0;
+		bsp_index_batch.run_bytes = 0;
+	}
+	bsp_index_batch.last_end = relative + size;
+	bsp_index_batch.run_bytes += size;
+	bsp_index_batch.run_count++;
+	if (bsp_index_batch.uploaded && relative >= bsp_index_batch.first &&
+		relative + size <= bsp_index_batch.end)
+	{
+		/* DrawIndexedVertices counted this material before checking the ring. */
+		stats.streamed_bytes -= size;
+		state_element_array_buffer(device.index_buffer);
+		return bsp_index_batch.offset + (relative - bsp_index_batch.first);
+	}
+	/* Sparse or unrelated slices upload exactly their original bytes. After three
+	   adjacent draws, look ahead by at most the bytes already used in this run. */
+	if (bsp_index_batch.run_count >= 3)
+	{
+		unsigned long remaining = bsp_index_batch.size - (relative + size);
+		bytes += remaining < bsp_index_batch.run_bytes ? remaining : bsp_index_batch.run_bytes;
+	}
+	bsp_index_batch.first = relative;
+	bsp_index_batch.end = relative + bytes;
+	stats.streamed_bytes += bytes - size;
+	bsp_index_batch.offset = index_upload(source, bytes);
+	bsp_index_batch.uploaded = TRUE;
+	return bsp_index_batch.offset;
+}
+#endif
 
 static void attribute_format(const struct vertex_element *element, GLint *size, GLenum *type, GLboolean *normalized)
 {
@@ -5651,6 +8665,14 @@ static void setup_streams(unsigned long first, unsigned long count)
 		placed[stream] = TRUE;
 		stream_buffers[stream] = 0;
 		base = (unsigned long)PLATFORM_PHYSICAL_TO_VIRTUAL(device.streams[stream].data) + first * stride;
+#ifdef HALO_ANDROID
+		/* (a model's or the BSP's vertices, uploaded once) */
+		if (!stream_has_colors(declaration, stream) &&
+			static_buffer_range(base, bytes, FALSE, &stream_buffers[stream], &stream_offsets[stream], NULL))
+		{
+			continue;
+		}
+#endif
 #ifdef HALO_GLES
 		if (!stream_has_colors(declaration, stream))
 #endif
@@ -5795,6 +8817,10 @@ static WORD *quad_indices(const WORD *indices, unsigned long count, unsigned lon
 	WORD *result = malloc(quads * 6 * sizeof(WORD) + 2);
 	unsigned long quad;
 
+	/* (out of memory: none, and the draw is dropped) */
+	*out_count = 0;
+	if (!result)
+		return NULL;
 	for (quad = 0; quad < quads; quad++)
 	{
 		WORD v0 = indices ? indices[quad * 4] : (WORD)(quad * 4);
@@ -5811,6 +8837,60 @@ static WORD *quad_indices(const WORD *indices, unsigned long count, unsigned lon
 	}
 	*out_count = quads * 6;
 	return result;
+}
+
+#ifndef HALO_GLES
+/* Every unindexed quad uses the same two triangles. A 16-bit index can
+   address 65,536 vertices, so one device-lifetime buffer covers them all. */
+#define SEQUENTIAL_QUAD_VERTICES 65536u
+
+static GLuint create_sequential_quad_buffer(void)
+{
+	unsigned long count;
+	WORD *indices = quad_indices(NULL, SEQUENTIAL_QUAD_VERTICES, &count);
+	GLuint buffer = 0;
+	GLint bytes = 0;
+
+	if (!indices)
+		return 0;
+	glGenBuffers(1, &buffer);
+	if (buffer)
+	{
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, count * sizeof(WORD), indices, GL_STATIC_DRAW);
+		glGetBufferParameteriv(GL_ELEMENT_ARRAY_BUFFER, GL_BUFFER_SIZE, &bytes);
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, device.index_buffer);
+		if (bytes != (GLint)(count * sizeof(WORD)))
+		{
+			glDeleteBuffers(1, &buffer);
+			buffer = 0;
+		}
+	}
+	free(indices);
+	return buffer;
+}
+#endif
+
+static void draw_sequential_quads(unsigned long vertices)
+{
+	unsigned long count;
+	WORD *indices;
+
+#ifndef HALO_GLES
+	if (device.sequential_quad_buffer && vertices <= SEQUENTIAL_QUAD_VERTICES)
+	{
+		state_element_array_buffer(device.sequential_quad_buffer);
+		glDrawElements(GL_TRIANGLES, (GLsizei)(vertices / 4 * 6), GL_UNSIGNED_SHORT, NULL);
+		return;
+	}
+#endif
+	indices = quad_indices(NULL, vertices, &count);
+	if (indices)
+	{
+		glDrawElements(GL_TRIANGLES, (GLsizei)count, GL_UNSIGNED_SHORT,
+			(const void *)index_upload(indices, count * sizeof(WORD)));
+		free(indices);
+	}
 }
 
 void WINAPI D3DDevice_SetStreamSource(UINT stream_number, D3DVertexBuffer *stream_data, UINT stride)
@@ -5854,12 +8934,7 @@ void WINAPI D3DDevice_DrawVertices(D3DPRIMITIVETYPE primitive_type, UINT start_v
 #endif
 	if (primitive_type == D3DPT_QUADLIST)
 	{
-		unsigned long count;
-		WORD *indices = quad_indices(NULL, vertex_count, &count);
-
-		glDrawElements(GL_TRIANGLES, (GLsizei)count, GL_UNSIGNED_SHORT,
-			(const void *)index_upload(indices, count * sizeof(WORD)));
-		free(indices);
+		draw_sequential_quads(vertex_count);
 	}
 	else
 	{
@@ -6063,6 +9138,15 @@ void WINAPI D3DDevice_DrawIndexedVertices(D3DPRIMITIVETYPE primitive_type, UINT 
 		xgpu_capabilities.base_vertex &&
 #endif
 		mirror_range((unsigned long)index_data, vertex_count * sizeof(WORD), &index_buffer, &index_offset, &generation);
+#ifdef HALO_ANDROID
+	/* (a model's or the BSP's indices, uploaded once: drawn as the mirror's
+	are, their extent cached under the buffer's serial) */
+	if (!mirrored && primitive_type != D3DPT_QUADLIST && xgpu_capabilities.base_vertex)
+	{
+		mirrored = static_buffer_range((unsigned long)index_data, vertex_count * sizeof(WORD), TRUE, &index_buffer,
+			&index_offset, &generation);
+	}
+#endif
 #ifdef HALO_WEB
 	if (!mirrored && primitive_type != D3DPT_QUADLIST &&
 		index_cache_get(index_data, vertex_count, &minimum, &maximum, &index_offset))
@@ -6094,6 +9178,8 @@ void WINAPI D3DDevice_DrawIndexedVertices(D3DPRIMITIVETYPE primitive_type, UINT 
 	if (primitive_type == D3DPT_QUADLIST)
 	{
 		indices = quad_indices(index_data, vertex_count, &count);
+		if (!indices)
+			return;
 		source = indices;
 	}
 #ifdef HALO_GLES
@@ -6102,6 +9188,11 @@ void WINAPI D3DDevice_DrawIndexedVertices(D3DPRIMITIVETYPE primitive_type, UINT 
 		/* the indices are copied anyway: rebase them */
 		WORD *rebased = malloc(count * sizeof(WORD) + 2);
 
+		if (!rebased)
+		{
+			free(indices);
+			return;
+		}
 		for (index = 0; index < count; index++)
 			rebased[index] = (WORD)(source[index] - minimum);
 		glDrawElements(primitive_mode(primitive_type), (GLsizei)count, GL_UNSIGNED_SHORT,
@@ -6112,10 +9203,104 @@ void WINAPI D3DDevice_DrawIndexedVertices(D3DPRIMITIVETYPE primitive_type, UINT 
 	}
 #endif
 	(void)index;
+#ifdef HALO_WINDOWS
+	index_offset = bsp_light_index_upload(source, count * sizeof(WORD));
+#else
+	index_offset = index_upload(source, count * sizeof(WORD));
+#endif
 	glDrawElementsBaseVertex(primitive_mode(primitive_type), (GLsizei)count, GL_UNSIGNED_SHORT,
-		(const void *)index_upload(source, count * sizeof(WORD)), -(GLint)minimum);
+		(const void *)index_offset, -(GLint)minimum);
 	free(indices);
 }
+
+#ifndef HALO_GLES
+void xgpu_begin_flare_visibility(long candidate_count)
+{
+	/* A few hardware queries cost less than clearing and copying the batch counters. */
+	device.use_flare_batch = candidate_count > 6;
+}
+
+void xgpu_draw_flare_visibility(void)
+{
+	static struct vertex_array_entry *array;
+	unsigned long count = device.flare_draw_count;
+	unsigned long offset, first_test;
+	const GLuint zero = 0;
+
+	if (!count)
+		return;
+	if (!array)
+	{
+		struct vertex_layout layout = {0};
+
+		layout_attribute(&layout, 0, 0, 4, GL_FLOAT, GL_FALSE, FALSE, 0);
+		array = vertex_array_get(&layout);
+	}
+	glClearNamedBufferSubData(device.flare_counter_buffer, GL_R32UI, 0, count * sizeof(GLuint),
+		GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
+	offset = stream_upload(device.flare_vertices, count * sizeof(device.flare_vertices[0]));
+	state_vertex_array(array);
+	state_vertex_buffer(0, device.stream_buffer, offset, 4 * sizeof(float));
+	draw_sequential_quads(4 * count);
+	glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+	first_test = device.visibility_batch * VISIBILITY_TEST_SLOTS +
+		device.visibility_batches[device.visibility_batch].count - count;
+	glCopyNamedBufferSubData(device.flare_counter_buffer, device.visibility_buffer, 0,
+		first_test * sizeof(GLuint), count * sizeof(GLuint));
+	device.flare_draw_count = 0;
+}
+
+int xgpu_submit_flare_visibility(short x0, short y0, short x1, short y1, float depth, unsigned long slot)
+{
+	struct visibility_batch *batch;
+	unsigned long test;
+	float (*vertices)[4];
+
+	if (!device.use_flare_batch || !device.visibility_mapped || !device.flare_counter_buffer ||
+		device.flare_shader_failed ||
+		device.visibility_batch >= VISIBILITY_BATCH_COUNT)
+		return FALSE;
+	batch = &device.visibility_batches[device.visibility_batch];
+	if (batch->count >= VISIBILITY_TEST_SLOTS)
+	{
+		xgpu_draw_flare_visibility();
+		return FALSE;
+	}
+	test = device.visibility_batch * VISIBILITY_TEST_SLOTS + batch->count;
+	if (!device.flare_draw_count)
+	{
+		struct program_entry *entry;
+
+		device.preparing_flare_draw = TRUE;
+		entry = prepare_draw(TRUE);
+		device.preparing_flare_draw = FALSE;
+		if (!entry)
+		{
+			device.flare_shader_failed = TRUE;
+			platform_log("GPU: flare visibility uses individual queries");
+			return FALSE;
+		}
+		glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, device.flare_counter_buffer);
+	}
+	vertices = device.flare_vertices[device.flare_draw_count++];
+	vertices[0][0] = vertices[3][0] = x0;
+	vertices[1][0] = vertices[2][0] = x1;
+	vertices[0][1] = vertices[1][1] = y0;
+	vertices[2][1] = vertices[3][1] = y1;
+	vertices[0][2] = vertices[1][2] = vertices[2][2] = vertices[3][2] = depth;
+	vertices[0][3] = vertices[1][3] = vertices[2][3] = vertices[3][3] = 1.0f;
+	/* A sequential counter per submission, even when a slot is tested twice. */
+	slot %= VISIBILITY_TEST_SLOTS;
+	device.visibility_mapped[test] = VISIBILITY_UNCOPIED;
+	device.query_pending[slot] = TRUE;
+	batch->has_flare_counts = TRUE;
+	batch->flare[batch->count] = TRUE;
+	batch->slots[batch->count] = (unsigned short)slot;
+	batch->tests[batch->count] = ++device.visibility_ended[slot];
+	batch->areas[batch->count++] = target_scale[0] * target_scale[1] * (float)target_samples;
+	return TRUE;
+}
+#endif
 
 /* ---------- immediate mode */
 
@@ -6125,6 +9310,7 @@ void WINAPI D3DDevice_Begin(D3DPRIMITIVETYPE primitive_type)
 	device.immediate_type = primitive_type;
 	device.immediate_count = 0;
 	device.immediate_written = 0;
+	device.immediate_register_count = 0;
 }
 
 static void immediate_emit(void)
@@ -6142,8 +9328,33 @@ static void immediate_emit(void)
 		device.immediate_vertices = vertices;
 		device.immediate_capacity = capacity;
 	}
-	memcpy(device.immediate_vertices + device.immediate_count * floats, device.attributes, floats * sizeof(float));
+	/* Only the registers written since Begin: End reads no others from the
+	vertices (most draws write 3 of the 16, and all of them are 256 bytes) */
+	{
+		float *vertex = device.immediate_vertices + device.immediate_count * floats;
+		unsigned long slot;
+
+		for (slot = 0; slot < device.immediate_register_count; slot++)
+		{
+			unsigned long reg = device.immediate_registers[slot];
+
+			memcpy(vertex + reg * 4, device.attributes[reg], 4 * sizeof(float));
+		}
+	}
 	device.immediate_count++;
+}
+
+/* a register's first write since Begin: the vertices before it were given
+its value from before the write, which it still holds */
+static void immediate_first_write(unsigned long reg)
+{
+	unsigned long floats = XGPU_VERTEX_ATTRIBUTE_COUNT * 4;
+	unsigned long vertex;
+
+	for (vertex = 0; vertex < device.immediate_count; vertex++)
+		memcpy(device.immediate_vertices + vertex * floats + reg * 4, device.attributes[reg], 4 * sizeof(float));
+	device.immediate_written |= 1UL << reg;
+	device.immediate_registers[device.immediate_register_count++] = (unsigned char)reg;
 }
 
 void WINAPI D3DDevice_End(void)
@@ -6158,6 +9369,13 @@ void WINAPI D3DDevice_End(void)
 	device.immediate_active = FALSE;
 	if (!count || !prepare_draw(TRUE))
 		return;
+	/* (the registers not written, which the vertices were not given: the
+	first vertex's for the trace, which reads all of them) */
+	for (index = 0; index < XGPU_VERTEX_ATTRIBUTE_COUNT; index++)
+	{
+		if (!(device.immediate_written & (1UL << index)))
+			memcpy(device.immediate_vertices + index * 4, device.attributes[index], 4 * sizeof(float));
+	}
 	/* (the fixed-function pipeline's: positions into clip space) */
 	if (device.fixed_function)
 	{
@@ -6306,31 +9524,26 @@ void WINAPI D3DDevice_End(void)
 #ifdef HALO_IOS_GUEST
     if(ios_draw_wireframe(type,(UINT)count,NULL,0))return;
 #endif
-	if (type == D3DPT_QUADLIST)
+	if (type == D3DPT_QUADLIST && first_vertex)
 	{
+		/* (the indices from the first vertex on, past what 16 bits hold) */
 		unsigned long index_count;
 		WORD *indices = quad_indices(NULL, count, &index_count);
+		GLuint *placed = indices ? malloc(index_count * sizeof(GLuint)) : NULL;
 
-		if (first_vertex)
+		if (placed)
 		{
-			/* (the indices from the first vertex on, past what 16 bits hold) */
-			GLuint *placed = indices ? malloc(index_count * sizeof(GLuint)) : NULL;
-
-			if (placed)
-			{
-				for (index = 0; index < index_count; index++)
-					placed[index] = (GLuint)(first_vertex + indices[index]);
-				glDrawElements(GL_TRIANGLES, (GLsizei)index_count, GL_UNSIGNED_INT,
-					(const void *)index_upload(placed, index_count * sizeof(GLuint)));
-				free(placed);
-			}
-		}
-		else
-		{
-			glDrawElements(GL_TRIANGLES, (GLsizei)index_count, GL_UNSIGNED_SHORT,
-				(const void *)index_upload(indices, index_count * sizeof(WORD)));
+			for (index = 0; index < index_count; index++)
+				placed[index] = (GLuint)(first_vertex + indices[index]);
+			glDrawElements(GL_TRIANGLES, (GLsizei)index_count, GL_UNSIGNED_INT,
+				(const void *)index_upload(placed, index_count * sizeof(GLuint)));
+			free(placed);
 		}
 		free(indices);
+	}
+	else if (type == D3DPT_QUADLIST)
+	{
+		draw_sequential_quads(count);
 	}
 	else
 	{
@@ -6350,12 +9563,12 @@ static void set_attribute(INT reg, float a, float b, float c, float d)
 	}
 	if (reg < 0 || reg >= XGPU_VERTEX_ATTRIBUTE_COUNT)
 		return;
+	if (device.immediate_active && !(device.immediate_written & (1UL << reg)))
+		immediate_first_write((unsigned long)reg);
 	device.attributes[reg][0] = a;
 	device.attributes[reg][1] = b;
 	device.attributes[reg][2] = c;
 	device.attributes[reg][3] = d;
-	if (device.immediate_active)
-		device.immediate_written |= 1UL << reg;
 	/* like the hardware, writing register 0 completes a vertex */
 	if (device.immediate_active && (emit || reg == 0))
 		immediate_emit();
@@ -6432,7 +9645,7 @@ void WINAPI D3DDevice_Clear(DWORD count, CONST D3DRECT *rectangles, DWORD flags,
 	if (has_depth && (flags & D3DCLEAR_ZBUFFER))
 	{
 		glDepthMask(GL_TRUE);
-		glClearDepth(z);
+		glClearDepth(xgpu_reversed_depth ? 1.0f - z : z);
 		mask |= GL_DEPTH_BUFFER_BIT;
 	}
 	if (has_depth && (flags & D3DCLEAR_STENCIL))
@@ -6481,7 +9694,40 @@ void WINAPI D3DDevice_Clear(DWORD count, CONST D3DRECT *rectangles, DWORD flags,
 	clear_state_forget();
 }
 
-/* ---------- the anti-aliasing passes */
+/* ---------- the scene's post-processing passes */
+
+int halo_screen_bloom_active(void)
+{
+	return bloom_active && device.gl_ready;
+}
+
+void halo_screen_bloom(short x0, short y0, short x1, short y1)
+{
+	struct render_target_entry *entry;
+	struct xgpu_render_target *target;
+	GLuint destination;
+	GLint corners[4];
+
+	if (!bloom_active || !device.gl_ready)
+		return;
+	entry = render_target_get(&device.back_buffer);
+	if (!entry)
+		return;
+	target = &entry->target;
+	corners[0] = scaled_pixel(x0, target->scale[0]);
+	corners[1] = scaled_pixel(y0, target->scale[1]);
+	corners[2] = scaled_pixel(x1, target->scale[0]);
+	corners[3] = scaled_pixel(y1, target->scale[1]);
+	render_target_resolve(target);
+	destination = target->samples ? multisample_framebuffer(target->multisample, NULL) : framebuffer_get(target->texture, 0);
+	if (!xgpu_post_bloom(target->texture, destination, target->gl_width, target->gl_height, corners,
+		target->format, hdr.active))
+		bloom_active = FALSE;
+	else if (target->samples && !hdr.active)
+		target->unresolved = TRUE;
+	glBindVertexArray(device.vertex_array);
+	xgpu_gl_state_invalidate();
+}
 
 /* display.anti_aliasing's pass over a window's 3D view, before the HUD and
 menus are drawn over it (source/render/render.c); the window's bounds in the
@@ -6532,14 +9778,55 @@ void halo_screen_tone_map(short x0, short y0, short x1, short y1)
 	render_target_resolve(&target->target);
 	/* (both found first: making a framebuffer binds it) */
 	source = framebuffer_get(target->target.texture, 0);
-	destination = target->target.samples ? framebuffer_find(target->target.multisample, 0, TRUE) : source;
+	destination = target->target.samples ? multisample_framebuffer(target->target.multisample, NULL) : source;
 	if (xgpu_post_tone_map(source, target->target.texture, destination, target->target.gl_width,
-		target->target.gl_height, corners, &hdr.tone_mapping) && target->target.samples)
+		target->target.gl_height, corners, &hdr.tone_mapping, bloom_active) && target->target.samples)
 	{
 		target->target.unresolved = TRUE;
 	}
 	glBindVertexArray(device.vertex_array);
 	xgpu_gl_state_invalidate();
+}
+
+/* the blur of a shadow map larger than the Xbox's (rasterizer_shadow_convolve):
+source's map blurred into destination's, at the shadow being drawn's scale,
+in two passes of the port's (xgpu_post_shadow_blur) for the game's three
+or more; from SHADOW_MAP_BLUR_HALVED_FROM, averaged down to the destination's
+half size first, and blurred at that size. FALSE where it is not drawn so:
+the game's passes draw it. */
+int halo_shadow_map_blur(const void *source, const void *destination)
+{
+#ifdef HALO_GLES
+	(void)source;
+	(void)destination;
+	return FALSE;
+#else
+	struct render_target_entry *from, *to;
+	BOOL blurred;
+
+	if (!device.gl_ready)
+		return FALSE;
+	from = render_target_get((const D3DSurface *)source);
+	to = render_target_get((const D3DSurface *)destination);
+	if (!from || !to || from->kind != _render_target_shadow_map || to->kind != _render_target_shadow_map ||
+		(from->target.gl_width != to->target.gl_width && from->target.gl_width != 2 * to->target.gl_width) ||
+		from->target.gl_width * to->target.gl_height != from->target.gl_height * to->target.gl_width)
+	{
+		return FALSE;
+	}
+	/* (the blur's width in the destination's texels: its scale's) */
+	blurred = xgpu_post_shadow_blur(from->target.texture, from->target.gl_width, to->target.texture,
+		framebuffer_get(to->target.texture, 0), to->target.gl_width, to->target.gl_height,
+		(long)to->target.scale[0]);
+	if (blurred)
+	{
+		to->last_rendered = device.frame + 1;
+		to->target.written = ++render_target_write_serial;
+	}
+	glBindVertexArray(device.vertex_array);
+	xgpu_gl_state_invalidate();
+	return blurred;
+#endif
 }
 
 /* ---------- presentation */
@@ -6657,6 +9944,8 @@ static void write_screenshot(struct render_target_entry *target)
 	if (!directory)
 		return;
 	pixels = malloc(image_size);
+	if (!pixels)
+		return;
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer_get(target->target.texture, 0));
 #ifdef HALO_GLES
 	/* (OpenGL ES reads a half float target only as floats) */
@@ -6664,6 +9953,11 @@ static void write_screenshot(struct render_target_entry *target)
 	{
 		float *texels = malloc(image_size * sizeof(float));
 
+		if (!texels)
+		{
+			free(pixels);
+			return;
+		}
 		glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGBA, GL_FLOAT, texels);
 		for (row = 0; row < image_size; row++)
 		{
@@ -6709,35 +10003,99 @@ static void write_screenshot(struct render_target_entry *target)
 }
 
 #ifndef HALO_GLES
+/* the counts read from each query, as with AMD's driver, once a batch's
+copies into the buffer have failed: a batch that fails is not used again,
+and with the buffer the readback would stop once all of them had. The
+batches still waiting keep their queries and are read from them. */
+static void visibility_fall_back_to_queries(void)
+{
+	unsigned long i;
+
+	for (i = 0; i < VISIBILITY_BATCH_COUNT; i++)
+	{
+		if (device.visibility_batches[i].fence)
+			glDeleteSync(device.visibility_batches[i].fence);
+		device.visibility_batches[i].fence = NULL;
+	}
+	device.visibility_mapped = NULL;
+	platform_log("GPU: visibility test counts read from each query from now on");
+}
+
+/* this frame's batch sent, before the swap. A copy into the buffer right
+after each test stopped the GPU until that test's draws were through,
+hundreds of times a frame in The Library; the GPU copies a batch's counts
+when its frame is presented, over the CPU's VISIBILITY_UNCOPIED, with a
+fence after the copies. Nothing here waits for an answer from the driver:
+with a threaded driver (NVIDIA's) any such call waits until its thread has
+carried out the whole frame queued before it, and here, before the swap,
+that held the frame back every time. GL errors are asked for with
+debug.gl_debug; the swap, next, sends the commands to the GPU. */
+static void visibility_send_batch(void)
+{
+	struct visibility_batch *batch;
+	unsigned long i;
+
+	if (device.visibility_unavailable || device.visibility_batch >= VISIBILITY_BATCH_COUNT)
+		return;
+	batch = &device.visibility_batches[device.visibility_batch];
+	if (!batch->count)
+		return;
+	if (device.visibility_mapped && (batch->has_flare_counts || !device.visibility_cpu_queries))
+	{
+		volatile GLuint *counts = device.visibility_mapped + device.visibility_batch * VISIBILITY_TEST_SLOTS;
+
+		if (device.visibility_logging)
+			visibility_readback_gl_ok("before query copies");
+		/* (the coherent mapping makes these writes visible to the copies
+		sent after them; a place that still holds VISIBILITY_UNCOPIED
+		once the fence has passed is a copy that failed) */
+		if (!device.visibility_cpu_queries)
+		{
+			for (i = 0; i < batch->count; i++)
+				if (!batch->flare[i])
+					counts[i] = VISIBILITY_UNCOPIED;
+			for (i = 0; i < batch->count; i++)
+				if (!batch->flare[i])
+					glGetQueryBufferObjectuiv(batch->queries[i], device.visibility_buffer, GL_QUERY_RESULT,
+						(GLintptr)((device.visibility_batch * VISIBILITY_TEST_SLOTS + i) * sizeof(GLuint)));
+		}
+		batch->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		if (!batch->fence || (device.visibility_logging && !visibility_readback_gl_ok("query copies")))
+		{
+			batch->failed = TRUE;
+			device.visibility_stats.failures++;
+			if (batch->fence)
+				glDeleteSync(batch->fence);
+			batch->fence = NULL;
+			platform_log("GPU: visibility test batch %lu dropped: its counts could not be copied",
+				device.visibility_batch);
+			visibility_fall_back_to_queries();
+		}
+	}
+	batch->sealed = TRUE;
+	batch->serial = ++device.visibility_serial;
+	batch->frame = device.frame;
+	device.visibility_batch = VISIBILITY_BATCH_COUNT;
+	device.visibility_stats.submitted++;
+}
+
 /* the counts of earlier frames' tests, read into their slots oldest batch
-first, and this frame's batch sent. A copy into the buffer right after each
-test stopped the GPU until that test's draws were through, hundreds of times
-a frame in The Library; the GPU copies a batch's counts when its frame is
-presented, and the CPU reads them once the fence after the copies has
-passed, a frame or more later. With AMD's driver the CPU reads each query
-once it says it is available. A batch is not reused until all its counts
-have been read. */
+first once the fence after their copies has passed, after the swap, when
+the driver has the least queued before the question; with AMD's driver the
+CPU reads each query once it says it is available. A batch is not reused
+until all its counts have been read; one the GPU is late with is waited for
+at the next presents, however long (its slots keep their earlier counts
+meanwhile, and with every batch waiting, tests are dropped). */
 static void visibility_read_batch(void)
 {
 	struct visibility_batch *batch;
 	unsigned long i, oldest, pending = 0, oldest_age = 0;
 	GLint binding = 0;
-	BOOL bound = TRUE;
+	BOOL query_buffer_unbound = FALSE, fall_back = FALSE;
 
 	if (device.visibility_unavailable)
 		return;
-	/* (unbound: a query read with a query buffer bound takes its pointer for
-	an offset into it) */
-	if (!device.visibility_mapped)
-	{
-		visibility_readback_gl_ok("before readback");
-		glGetIntegerv(GL_QUERY_BUFFER_BINDING, &binding);
-		if (!visibility_readback_gl_ok("read binding"))
-			return;
-		glBindBuffer(GL_QUERY_BUFFER, 0);
-		bound = visibility_readback_gl_ok("unbind query buffer");
-	}
-	while (bound)
+	for (;;)
 	{
 		oldest = VISIBILITY_BATCH_COUNT;
 		for (i = 0; i < VISIBILITY_BATCH_COUNT; i++)
@@ -6750,17 +10108,21 @@ static void visibility_read_batch(void)
 		if (oldest == VISIBILITY_BATCH_COUNT)
 			break;
 		batch = &device.visibility_batches[oldest];
-		if (device.visibility_mapped)
+		/* (the batch this present sent: looked for from the next one) */
+		if (batch->frame == device.frame)
+			break;
+		if (device.visibility_mapped && batch->fence)
 		{
-			GLenum status = glClientWaitSync(batch->fence, 0, 0);
-			BOOL success = visibility_readback_gl_ok("copy completion");
+			/* (the flush makes sure the fence reaches the GPU without
+			counting on the swap's; after the swap it has nothing to send) */
+			GLenum status = glClientWaitSync(batch->fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
 
-			if (success && status == GL_TIMEOUT_EXPIRED)
+			if (status == GL_TIMEOUT_EXPIRED)
 			{
 				device.visibility_stats.unavailable++;
 				break;
 			}
-			if (!success || (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED))
+			if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED)
 			{
 				batch->failed = TRUE;
 				device.visibility_stats.failures++;
@@ -6769,7 +10131,10 @@ static void visibility_read_batch(void)
 			glDeleteSync(batch->fence);
 			batch->fence = NULL;
 			if (batch->failed)
-				continue;
+			{
+				fall_back = TRUE;
+				break;
+			}
 		}
 		while (batch->read < batch->count)
 		{
@@ -6777,10 +10142,39 @@ static void visibility_read_batch(void)
 			GLuint available = 0, samples = 0;
 			float area = batch->areas[test];
 
-			if (device.visibility_mapped)
+			/* With the mapping lost, only individual queries still have a count. */
+			if (batch->flare[test] && !device.visibility_mapped)
+			{
+				batch->read++;
+				continue;
+			}
+			if (device.visibility_mapped && (batch->flare[test] || !device.visibility_cpu_queries))
+			{
 				samples = device.visibility_mapped[oldest * VISIBILITY_TEST_SLOTS + test];
+				if (samples == VISIBILITY_UNCOPIED)
+				{
+					batch->failed = TRUE;
+					device.visibility_stats.failures++;
+					break;
+				}
+			}
 			else
 			{
+				/* With a query buffer bound, the pointer would be taken for an offset. */
+				if (!query_buffer_unbound)
+				{
+					visibility_readback_gl_ok("before readback");
+					glGetIntegerv(GL_QUERY_BUFFER_BINDING, &binding);
+					if (!visibility_readback_gl_ok("read binding"))
+						return;
+					glBindBuffer(GL_QUERY_BUFFER, 0);
+					if (!visibility_readback_gl_ok("unbind query buffer"))
+					{
+						glBindBuffer(GL_QUERY_BUFFER, (GLuint)binding);
+						return;
+					}
+					query_buffer_unbound = TRUE;
+				}
 				glGetQueryObjectuiv(batch->queries[test], GL_QUERY_RESULT_AVAILABLE, &available);
 				if (!visibility_readback_gl_ok("availability"))
 				{
@@ -6801,6 +10195,7 @@ static void visibility_read_batch(void)
 			}
 			device.visibility_known[batch->slots[test]] = area > 1.0f ?
 				(GLuint)(samples / area + 0.5f) : samples;
+			device.visibility_counted[batch->slots[test]] = batch->tests[test];
 			device.visibility_stats.samples++;
 			device.visibility_stats.nonzero += samples != 0;
 			if (samples > device.visibility_stats.maximum)
@@ -6811,56 +10206,29 @@ static void visibility_read_batch(void)
 		{
 			/* (its slots keep their earlier counts, and its queries, whose
 			state is unknown, are not used again) */
-			platform_log("GPU: visibility test batch %lu dropped: its queries could not be read", oldest);
+			platform_log("GPU: visibility test batch %lu dropped: its counts could not be read", oldest);
+			if (device.visibility_mapped)
+			{
+				fall_back = TRUE;
+				break;
+			}
 			continue;
 		}
 		if (batch->read < batch->count)
 			break;
 		device.visibility_stats.completed++;
 		batch->count = batch->read = 0;
-		batch->sealed = FALSE;
+		batch->sealed = batch->has_flare_counts = FALSE;
 	}
-	if (!device.visibility_mapped)
+	if (query_buffer_unbound)
 	{
 		glBindBuffer(GL_QUERY_BUFFER, (GLuint)binding);
 		visibility_readback_gl_ok("restore query buffer");
 	}
-	if (device.visibility_batch < VISIBILITY_BATCH_COUNT)
-	{
-		batch = &device.visibility_batches[device.visibility_batch];
-		if (batch->count)
-		{
-			if (device.visibility_mapped)
-			{
-				BOOL success;
-
-				visibility_readback_gl_ok("before query copies");
-				for (i = 0; i < batch->count; i++)
-					glGetQueryBufferObjectuiv(batch->queries[i], device.visibility_buffer, GL_QUERY_RESULT,
-						(GLintptr)((device.visibility_batch * VISIBILITY_TEST_SLOTS + i) * sizeof(GLuint)));
-				batch->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-				success = visibility_readback_gl_ok("query copies");
-				if (!success || !batch->fence)
-				{
-					batch->failed = TRUE;
-					device.visibility_stats.failures++;
-					if (batch->fence)
-						glDeleteSync(batch->fence);
-					batch->fence = NULL;
-					platform_log("GPU: visibility test batch %lu dropped: its counts could not be copied",
-						device.visibility_batch);
-				}
-			}
-			batch->sealed = TRUE;
-			batch->serial = ++device.visibility_serial;
-			batch->frame = device.frame;
-			device.visibility_batch = VISIBILITY_BATCH_COUNT;
-			device.visibility_stats.submitted++;
-			/* (sent to the GPU now, whether or not presenting flushes: the
-			counts are first looked for at the next present) */
-			glFlush();
-		}
-	}
+	/* (after the reads from the buffer: those from each query unbind it
+	first, from the next present) */
+	if (fall_back)
+		visibility_fall_back_to_queries();
 	for (i = 0; i < VISIBILITY_BATCH_COUNT; i++)
 	{
 		batch = &device.visibility_batches[i];
@@ -6891,7 +10259,9 @@ reads back (GetBackBuffer with -1, progress_bar.c) and draws again blurred,
 a little larger and fainter, under each new frame: the trails of its light.
 Here it is a render target of the menus' 640x480, which takes the 640
 columns in the middle of the frame (where the loading screen draws, as the
-menus do on a wide screen) once the loading screen has drawn it, while the
+menus do on a wide screen), or the whole width while widescreen loading is
+active. The effect and its feedback stay in their original 640x480 space;
+only their horizontal presentation changes. Capture happens while the
 screen asks for it: at its BlockUntilVerticalBlank, its last call, so that
 what is drawn over it after (the download screen's words) leaves no trail. */
 
@@ -6969,6 +10339,13 @@ static void front_buffer_take(void)
 		left = 0;
 		width = (GLint)back_buffer->target.gl_width;
 	}
+	/* The loading feature expands the original effect across this width.
+	Capture all of it back into the stock feedback texture, not its centre. */
+	if (loading_widescreen_active())
+	{
+		left = 0;
+		width = (GLint)back_buffer->target.gl_width;
+	}
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
 	glDisable(GL_SCISSOR_TEST);
@@ -6980,6 +10357,28 @@ static void front_buffer_take(void)
 	front->target.written = ++render_target_write_serial;
 	device.front_buffer_taken = device.frame + 1;
 }
+
+#ifndef HALO_GLES
+/* after the swap: this frame's fence, then a wait for the frame
+frame_pacing.limit before it (a second at most: a GPU that slow is not
+waited for longer) */
+static void frame_pacing_wait(void)
+{
+	GLsync *slot;
+
+	if (!frame_pacing.limit)
+		return;
+	frame_pacing.fences[frame_pacing.next] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	frame_pacing.next = (frame_pacing.next + 1) % frame_pacing.limit;
+	slot = &frame_pacing.fences[frame_pacing.next];
+	if (*slot)
+	{
+		glClientWaitSync(*slot, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+		glDeleteSync(*slot);
+		*slot = NULL;
+	}
+}
+#endif
 
 void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destination_rectangle,
 	void *unused, void *unused2)
@@ -7008,7 +10407,7 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 				back_buffer->target.texture);
 		render_target_resolve(&back_buffer->target);
 #ifndef HALO_GLES
-		visibility_read_batch();
+		visibility_send_batch();
 #endif
 		if (screenshot_every > 0 && device.frame % (unsigned long)screenshot_every == 0)
 			write_screenshot(back_buffer);
@@ -7033,20 +10432,41 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 		glClear(GL_COLOR_BUFFER_BIT);
-		/* (display.hdr's back buffer, or display.hdr_output's window, by a
-		shader: a blit neither makes the pixels linear nor, on OpenGL ES,
-		converts half floats) */
-		if (!((back_buffer->target.format == GL_RGBA16F || hdr.float_window) &&
+		/* (display.hdr's back buffer, display.hdr_output's window, or
+		display.dithering, by a shader: a blit neither makes the pixels linear
+		nor dithers them nor, on OpenGL ES, converts half floats) */
+		if (!((back_buffer->target.format == GL_RGBA16F || hdr.float_window || hdr.dithering) &&
 			xgpu_post_present(back_buffer->target.texture, x, y, width, height,
-				hdr.float_window ? hdr.sdr_white : 0.0f)))
+				hdr.float_window ? hdr.sdr_white : 0.0f, hdr.dithering ? hdr.window_steps : 0.0f)))
 		{
 			glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer_get(back_buffer->target.texture, 0));
+			/* Creating the source framebuffer binds both targets. A cached
+			map can reach this first blit without a loading-screen draw. */
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 			/* row 0 of the render target is the top of the picture */
 			glBlitFramebuffer(0, 0, (GLint)back_buffer->target.gl_width, (GLint)back_buffer->target.gl_height,
 				x, y + height, x + width, y, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 		}
+		/* (the HDR calibration screen's pattern, brighter than the back
+		buffer's white can be) */
+		if (hdr_calibration_shown(FALSE) && hdr.display_on)
+		{
+			int window[4];
+
+			window[0] = x;
+			window[1] = y;
+			window[2] = width;
+			window[3] = height;
+			hdr_calibration_draw(back_buffer, window);
+		}
 		glBindVertexArray(device.vertex_array);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 		platform_video_swap();
+#ifndef HALO_GLES
+		frame_pacing_wait();
+		visibility_read_batch();
+#endif
+		hud_hires_mod_end_frame();
 		xgpu_gl_state_invalidate();
 		memory_watch_begin_frame();
 		xgpu_texture_cache_begin_frame();
@@ -7064,6 +10484,10 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 			glBindBuffer(GL_COPY_READ_BUFFER, 0);
 			glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
 		}
+#ifdef HALO_ANDROID
+		static_buffers_verify(device.frame);
+		static_buffers_collect();
+#endif
 		host_gl_fence_frame((unsigned int)device.buffer_ring);
 		device.buffer_ring = (device.buffer_ring + 1) % STREAM_BUFFER_RING;
 		host_gl_wait_frame((unsigned int)device.buffer_ring);
@@ -7080,19 +10504,22 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 			{
 				device.visibility_latest[device.ring_tests[ring][test][0]] =
 					device.counter_values[device.ring_tests[ring][test][1]];
+				device.visibility_counted[device.ring_tests[ring][test][0]] =
+					device.ring_test_numbers[ring][test];
 			}
 			device.ring_test_count[ring] = 0;
 		}
+#else
+		if (++device.buffer_ring == (unsigned long)device.stream_buffer_count)
+			device.buffer_ring = 0;
+#endif
 		device.stream_buffer = device.stream_buffers[device.buffer_ring];
 		device.index_buffer = device.index_buffers[device.buffer_ring];
-		device.stream_offset = 0;
-		device.index_offset = 0;
-#ifdef HALO_WEB
+		/* (a single pair starts full so its first uploads orphan it) */
+		device.stream_offset = device.stream_buffer_count == 1 ? STREAM_BUFFER_SIZE : 0;
+		device.index_offset = device.stream_buffer_count == 1 ? INDEX_BUFFER_SIZE : 0;
+#ifdef HALO_GLES
 		web_chunks_begin_frame();
-#endif
-#else
-		device.stream_offset = STREAM_BUFFER_SIZE; /* orphan next frame */
-		device.index_offset = INDEX_BUFFER_SIZE;
 #endif
 	}
 #ifdef HALO_IOS_GUEST
@@ -7138,6 +10565,18 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 			stats.mirrored_bytes / stats.presents / 1024, stats.streamed_bytes / stats.presents / 1024,
 			stats.texture_uploads, stats.texture_upload_bytes / 1024, stats.most_draws, stats.slowest_frame);
 		memset(&stats, 0, sizeof(stats));
+#ifndef HALO_GLES
+		{
+			static unsigned long shown = ~0UL;
+
+			if (program_cache.loaded + program_cache.linked != shown)
+			{
+				shown = program_cache.loaded + program_cache.linked;
+				platform_log("programs: %lu from the shader cache, %lu linked (%lu written to it, %lu refused by the driver)",
+					program_cache.loaded, program_cache.linked, program_cache.written, program_cache.refused);
+			}
+		}
+#endif
 	}
 	platform_pump_events();
 

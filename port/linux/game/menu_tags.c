@@ -42,7 +42,16 @@ menu gets FRIENDLY FIRE too.
 #include "rasterizer/xbox/rasterizer_xbox_hardware_bitmaps.h"
 
 #include "halo_menus.h"
+#include "map_loading.h"
+#include "modern_shadows.h"
+#include "mcc_ui.h"
+#include "mcc_cache.h"
+#include "mcc_menu_preview.h"
 #include "custom_edition_cache.h"
+#include "networking/network_game_manager.h"
+#include "game/game_engine.h"
+#include "game_modes.h"
+#include "menu_switch.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +67,7 @@ int platform_audio_devices(int recording, char (*names)[128], int maximum);
 /* the game's network server (this machine hosts: network_game_globals.c) */
 void *global_network_game_server_get(void);
 boolean network_game_is_active(void);
+struct network_game *network_game_get_game(void);
 
 /* cache_files.c's (port) */
 void *cache_files_tag_instances(long *count);
@@ -70,8 +80,12 @@ char const *ui_widget_event_handler_function_name(long function_index);
 void menu_tags_loaded(char const *map_name);
 void menu_tags_unloaded(void);
 char const *pc_menus_root_name(void);
+char const *menu_tags_main_menu_name(void);
+boolean menu_tags_pc_chosen(void);
 char const *pc_menu_function_name(long function_index);
 char const *pc_menu_game_data_input_name(long function_index);
+boolean pc_menu_custom_reticle_size(char *value, char *label, unsigned int capacity);
+boolean pc_menu_custom_draw_distance(char *value, unsigned int capacity);
 boolean pc_menu_tag(long tag_index);
 boolean pc_menu_frame_placement(struct bitmap_data const *bitmap, short *x, short *y, short *width, short *height);
 
@@ -85,7 +99,8 @@ adds to */
 #define CAMPAIGN_PAUSE_SCREEN "ui\\shell\\solo_game\\pause_game\\pause_game"
 /* the tags pause_patch or pause_campaign_patch adds: two buttons and their
 texts (SETTINGS, and END GAME or FRIENDLY FIRE) */
-#define PAUSE_PATCH_TAGS 4
+#define PAUSE_PATCH_TAGS 40
+#define PAUSE_MAXIMUM_ADDED 3
 /* what a frame of ui.map's is drawn as in a game map, which has not got it */
 #define BLANK_PNG "ce/port/blank__0.png"
 #define UI_WIDGET_DEFINITION_TAG 'DeLa'
@@ -269,6 +284,9 @@ struct pc_menu_setting
 	long value_count;
 	char const *values[MAXIMUM_STRINGS];
 	short loaded_index;
+	/* the value to show when the screen is gone back to, else NONE */
+	short kept_index;
+	short previous_index;
 };
 
 /* ---------- globals */
@@ -356,7 +374,7 @@ static char const *const port_function_names[] =
 	"direct ip connect go", "direct ip edit field", "network settings edit a port", "network settings defaults",
 	"load game menu delete request", "load game menu delete finish",
 	"initialize sp level list solo", "dispose sp level list", "solo level set map", "set difficulty",
-	"port settings save", "port settings defaults", "controls binding slot",
+	"port settings save", "port settings defaults", "port settings keep", "controls binding slot",
 	"color picker menu initialize", "color picker menu dispose", "color picker select color",
 	"player profile list initialize", "player profile list dispose", "request del player profile",
 	"final del player profile",
@@ -366,10 +384,18 @@ static char const *const port_function_names[] =
 	"port setup edit",
 	"port setup options init", "port setup options save",
 	"port map list back",
+	"port mcc solo folder back", "port mcc host folder back",
+	"port mcc share download", "port mcc share workshop", "port mcc share browser", "port mcc share cancel", "port mcc share closed",
+	"port mcc downloads open", "port mcc downloads previous", "port mcc downloads next", "port mcc downloads remove",
+	/* the Steam Workshop (menu_functions.c's steam_*) */
+	"port steam init", "port steam close", "port steam choose", "port steam back",
 	"port pause end game", "port coop friendly fire",
 	"port coop begin", "port coop player 2 list initialize", "port coop player 2",
-	"port lobby open", "port lobby add player", "port lobby join", "port lobby leave",
-	"port lobby player list initialize", "port lobby player choose",
+	"port browser page", "port browser favourite", "port lobby open", "port lobby page", "port lobby setup", "port lobby add player", "port lobby join", "port lobby leave",
+	"port join4 open", "port join4 back", "port join4 done", "port join4 playing", "port join4 opener",
+	"port join4 select", "port join4 join", "port join4 choosing", "port join4 leave", "port join4 ready",
+	"port join4 unready",
+	"port lobby player list initialize", "port lobby player choose", "port lobby column",
 	"port lobby preview add", "port lobby preview leave",
 	/* (the gametype editor's: the Xbox's walk their rows by place, which the
 	PC version's screens changed) */
@@ -380,6 +406,8 @@ static char const *const port_function_names[] =
 	"mp profile init indicator opts", "mp profile set ctf rules", "mp profile set koth rules",
 	"mp profile set slayer rules", "mp profile set oddball rules", "mp profile set racing rules",
 	"mp profile set player options", "mp profile set item options", "mp profile set indicator opts",
+	/* (the gametype editor's OPENCE OPTIONS: OpenCE's gametypes, game_modes.c) */
+	"mp profile init opence options", "mp profile set opence options",
 	/* (Settings' OK: the Xbox's fails when the profile has no changes, the
 	settings' screens having written theirs to config.toml) */
 	"player profile save changes",
@@ -393,6 +421,14 @@ static char const *const port_function_names[] =
 	/* (the main menu's Mods: menu_functions.c) */
 	"port mods init", "port mods close", "port mods toggle", "port mods move up", "port mods move down",
 	"port mods save",
+	"port community download", "port community host", "port community cancel", "port community closed",
+	"port controller init", "port controller close", "port controller defaults", "port controller save", "port controller bind", "port controller left", "port controller right",
+	/* (a dedicated server's map vote: menu_functions.c) */
+	"port map vote open", "port map vote choose", "port map vote move",
+	"port controller clear", "port controller cancel",
+	"port team red", "port team blue",
+	"port lan direct init", "port lan direct submit", "port lan direct dispose",
+	"port map vote dispose", "port lobby dispose",
 };
 
 /* the PC version's game data functions that the Xbox's have not, from
@@ -406,7 +442,7 @@ static char const *const port_game_data_input_names[] =
 	"mp map list update", "gt select list update", "gt edit list update", "load game list update",
 	"direct ip connect update", "network settings update",
 	"port settings help", "color picker update", "3wide player profile list update", "port lobby update",
-	"port lobby preview update",
+	"port lobby preview update", "port join4 update",
 	/* (the gametype editor's: the Xbox's stops the game on the buttons'
 	row; the Xbox's read only player_ui's gametype, not Server Setup's) */
 	"game settings lists text update", "get edit game settings name", "mp edit profile set rule text",
@@ -416,8 +452,20 @@ static char const *const port_game_data_input_names[] =
 	"port gamepad layout preview",
 	/* (the main menu's Mods) */
 	"port mods update",
+	"port mcc share update", "port mcc share text",
+	"port mcc downloads update", "port mcc downloads text",
+	/* (the Steam Workshop's rows: menu_functions.c's steam_update) */
+	"port steam update",
 	/* (network co-op's pause menu's FRIENDLY FIRE: its text, ON or OFF) */
 	"port coop friendly fire text",
+	/* (the gametype editor's description, with OPENCE OPTIONS' row) */
+	"port playlist edit desc",
+	"port controller update",
+	/* (a dedicated server's map vote's screen) */
+	"port map vote update",
+	/* (HDR Calibration's patterns, drawn by the renderer) */
+	"port hdr calibration",
+	"port shadow rows",
 };
 
 static struct
@@ -584,8 +632,9 @@ static long map_tag(long group_tag, char const *name, char const *file, long lin
 {
 	long index = tag_loaded(group_tag, name);
 
-	/* (a game map has few of ui.map's: those are none) */
-	if (index == NONE && !build.game_map)
+	/* (the choose team screen's prompts and button picture are a game map's: ui.map need not have them) */
+	if (index == NONE && !build.game_map && strcmp(name, "ui\\shell\\main_menu\\button_key_sm") &&
+		strcmp(name, "ui\\shell\\bitmaps\\menu_bkds"))
 		problem(file, line, "the map has no tag", name);
 	return index;
 }
@@ -790,6 +839,26 @@ static long spinner_split(struct halo_menu_widget const *widget, boolean values,
 	long widths[MAXIMUM_STRINGS], heights[MAXIMUM_STRINGS];
 	long added, index;
 
+	/* Soft is the last choice. Trim the labels and saved values together. */
+	if (widget->setting && !strcmp(widget->setting, "display.modern_shadows") &&
+		count == 3 && !modern_shadows_soft_available())
+		return 2;
+	if (widget->setting && !strcmp(widget->setting, "display.reticle_scale") && count < MAXIMUM_STRINGS)
+	{
+		char value[24], label[24];
+
+		if (pc_menu_custom_reticle_size(value, label, sizeof(value)))
+			count += split(values ? value : label, pieces + count);
+		return count;
+	}
+	if (widget->setting && !strcmp(widget->setting, "display.draw_distance") && count < MAXIMUM_STRINGS)
+	{
+		char value[24];
+
+		if (pc_menu_custom_draw_distance(value, sizeof(value)))
+			count += split(value, pieces + count);
+		return count;
+	}
 	if (widget->setting && (!strcmp(widget->setting, "audio.output_device") ||
 		!strcmp(widget->setting, "audio.input_device")))
 	{
@@ -1100,6 +1169,7 @@ static void setting_add(struct halo_menu_widget const *source, long definition_i
 	setting->definition_index = definition_index;
 	setting->setting = source->setting;
 	setting->loaded_index = NONE;
+	setting->kept_index = NONE;
 	setting->value_count = spinner_split(source, TRUE, setting->values);
 }
 
@@ -1606,40 +1676,167 @@ static void *pause_button(struct cache_file_tag_instance *instances, struct ui_w
 	button->event_handlers.address = handlers;
 	return button;
 }
+/* the PC version's functions of the choose team button (157) and restart
+(163), and the Xbox's of New Game (31): found by the function a widget runs,
+which protected maps cannot hide */
+#define PAUSE_FUNCTION_CHOOSE_TEAM 157
+#define PAUSE_FUNCTION_RESTART 163
+#define PAUSE_FUNCTION_NEW_GAME 31
+#define PAUSE_TEAM_SCREEN "pause/choose_team/choose_team_screen"
 
-/* the list's buttons: SETTINGS, and the host's END GAME or network co-op's
-FRIENDLY FIRE (whose text says the machine's choice: menu_functions.c), put
-before LEAVE GAME or REVERT TO SAVED (quit); returns how many were added, and
-how much taller the list grew for them (growth) */
+/* whether the widget, its children, or the screens its handlers open run the function */
+static boolean definition_runs(struct ui_widget_definition const *definition, long function, long depth)
+{
+	struct ui_widget_event_handler_reference const *handlers = definition->event_handlers.address;
+	struct ui_widget_child_reference const *children = definition->child_widgets.address;
+	long index;
+
+	if (depth > 5)
+		return FALSE;
+	for (index = 0; index < definition->event_handlers.count; index++)
+	{
+		long target = handlers[index].widget_tag.index;
+
+		if (TEST_FLAG(handlers[index].flags, _event_handler_run_function_bit) && handlers[index].function == function)
+			return TRUE;
+		if (TEST_FLAG(handlers[index].flags, _event_handler_open_widget_bit) && target != NONE &&
+			DATUM_INDEX_TO_ABSOLUTE_INDEX(target) < build.first_index &&
+			definition_runs(tag_get(UI_WIDGET_DEFINITION_TAG, target), function, depth + 1))
+		{
+			return TRUE;
+		}
+	}
+	for (index = 0; index < definition->child_widgets.count; index++)
+	{
+		long child = children[index].widget_tag.index;
+
+		if (child != NONE && DATUM_INDEX_TO_ABSOLUTE_INDEX(child) < build.first_index &&
+			definition_runs(tag_get(UI_WIDGET_DEFINITION_TAG, child), function, depth + 1))
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* the game's teams can be chosen: a team game, no auto balance, not Infection */
+static boolean pause_team_enabled(void)
+{
+	struct network_game *game = network_game_get_game();
+
+	return game && game->variant.universal_variant.teams && !game->variant_options.auto_team_balance &&
+		game->variant_options.mode != _game_mode_infection;
+}
+
+static void pause_widget_grey(struct ui_widget_definition *widget, long depth)
+{
+	struct ui_widget_child_reference const *children = widget->child_widgets.address;
+	long child;
+
+	if (widget->type == _widget_type_text_box)
+	{
+		widget->text_color.alpha = 0.4f;
+		widget->text_color.red = widget->text_color.green = widget->text_color.blue = 0.6f;
+	}
+	for (child = 0; depth < 3 && child < widget->child_widgets.count; child++)
+	{
+		if (children[child].widget_tag.index != NONE)
+			pause_widget_grey(tag_get(UI_WIDGET_DEFINITION_TAG, children[child].widget_tag.index), depth + 1);
+	}
+}
+
+/* a button kept in its list but greyed out, taking no events */
+static void pause_button_disable(struct ui_widget_definition *button)
+{
+	button->event_handlers.count = 0;
+	pause_widget_grey(button, 0);
+}
+
+/* the list's buttons that run a function: choose team in a game that has no
+choice, restart and new game on a machine that is not the host's */
+static void pause_restrict(struct ui_widget_definition const *list, boolean host)
+{
+	struct ui_widget_child_reference const *children = list->child_widgets.address;
+	long child;
+
+	for (child = 0; child < list->child_widgets.count; child++)
+	{
+		struct ui_widget_definition *button;
+
+		if (children[child].widget_tag.index == NONE ||
+			DATUM_INDEX_TO_ABSOLUTE_INDEX(children[child].widget_tag.index) >= build.first_index)
+		{
+			continue;
+		}
+		button = tag_get(UI_WIDGET_DEFINITION_TAG, children[child].widget_tag.index);
+		if ((!pause_team_enabled() && definition_runs(button, PAUSE_FUNCTION_CHOOSE_TEAM, 0)) ||
+			(!host && (definition_runs(button, PAUSE_FUNCTION_RESTART, 0) ||
+				definition_runs(button, PAUSE_FUNCTION_NEW_GAME, 0))))
+		{
+			pause_button_disable(button);
+		}
+	}
+}
+
 static long pause_list_patch(struct cache_file_tag_instance *instances, struct ui_widget_definition *list, long quit,
-	boolean host, short *growth)
+	boolean host, boolean authored_settings, short *growth)
 {
 	struct ui_widget_child_reference *children = list->child_widgets.address;
-	long count = list->child_widgets.count, added = host || build.coop ? 2 : 1, child;
-	struct ui_widget_child_reference *grown = allocate((count + added) * sizeof(struct ui_widget_child_reference));
+	long count = list->child_widgets.count, added = 0, child;
+	struct ui_widget_child_reference *grown;
 	struct ui_widget_definition const *model = tag_get(UI_WIDGET_DEFINITION_TAG, children[quit].widget_tag.index);
 	long settings_widget = widget_named(PAUSE_SETTINGS_SCREEN);
 	short spacing = count >= 2 ? (short)(children[count - 1].vertical_offset - children[count - 2].vertical_offset) :
 		PAUSE_BUTTON_SPACING;
-	char const *names[2];
-	void *buttons[2];
-	long tags[2];
+	boolean inject_team = custom_edition_cache_tags_loaded() && !build.campaign && !build.coop && !definition_runs(list, PAUSE_FUNCTION_CHOOSE_TEAM, 0);
+	char const *names[PAUSE_MAXIMUM_ADDED];
+	void *buttons[PAUSE_MAXIMUM_ADDED];
+	long tags[PAUSE_MAXIMUM_ADDED];
 
-	if (!grown || settings_widget == NONE || spacing <= 0)
+	if (settings_widget == NONE || spacing <= 0)
 		return 0;
-	names[0] = "pause/settings_button";
-	tags[0] = next_tag();
-	buttons[0] = pause_button(instances, model, names[0], "SETTINGS",
-		function_index("profile set edit begin", "pause", 0), build.widget_tags[settings_widget], NULL, NONE);
-	names[1] = build.coop ? "pause/friendly_fire_button" : "pause/end_game_button";
-	tags[1] = added > 1 ? next_tag() : NONE;
-	buttons[1] = build.coop ?
-		pause_button(instances, model, names[1], "FRIENDLY FIRE ON",
+	if (!authored_settings)
+	{
+		names[added] = "pause/settings_button";
+		tags[added] = next_tag();
+		buttons[added++] = pause_button(instances, model, "pause/settings_button", "SETTINGS",
+			function_index("profile set edit begin", "pause", 0), build.widget_tags[settings_widget], NULL, NONE);
+	}
+	if (inject_team && widget_named(PAUSE_TEAM_SCREEN) != NONE)
+	{
+		names[added] = "pause/choose_team_button";
+		tags[added] = next_tag();
+		buttons[added] = pause_button(instances, model, names[added], "CHOOSE TEAM",
+			function_index("unwired choose team", "pause", 0), build.widget_tags[widget_named(PAUSE_TEAM_SCREEN)],
+			NULL, NONE);
+		if (buttons[added] && !pause_team_enabled())
+			pause_button_disable(buttons[added]);
+		added++;
+	}
+	if (!authored_settings && build.coop)
+	{
+		names[added] = "pause/friendly_fire_button";
+		tags[added] = next_tag();
+		buttons[added++] = pause_button(instances, model, "pause/friendly_fire_button", "FRIENDLY FIRE ON",
 			function_index("port coop friendly fire", "pause", 0), NONE, "FRIENDLY FIRE OFF",
-			game_data_input_index("port coop friendly fire text", "pause", 0)) :
-		host ? pause_button(instances, model, names[1], "END GAME",
-			function_index("port pause end game", "pause", 0), NONE, NULL, NONE) : NULL;
-	if (!buttons[0] || (added > 1 && !buttons[1]))
+			game_data_input_index("port coop friendly fire text", "pause", 0));
+	}
+	else if (!authored_settings && host)
+	{
+		names[added] = "pause/end_game_button";
+		tags[added] = next_tag();
+		buttons[added++] = pause_button(instances, model, "pause/end_game_button", "END GAME",
+			function_index("port pause end game", "pause", 0), NONE, NULL, NONE);
+	}
+	if (!added)
+		return 0;
+	for (child = 0; child < added; child++)
+	{
+		if (!buttons[child])
+			return 0;
+	}
+	grown = allocate((count + added) * sizeof(struct ui_widget_child_reference));
+	if (!grown)
 		return 0;
 	for (child = 0; child < added; child++)
 		instance_set(instances, UI_WIDGET_DEFINITION_TAG, tags[child], names[child], "", buttons[child]);
@@ -1663,13 +1860,28 @@ static long pause_list_patch(struct cache_file_tag_instance *instances, struct u
 	Xbox's of two rows does, and draws within its bounds) */
 	{
 		short room = (short)(list->bounds.y1 - list->bounds.y0);
-		short column = (short)((count + added - 1) * spacing + model->bounds.y1 - model->bounds.y0);
+		short height = (short)(model->bounds.y1 - model->bounds.y0);
+		short column = (short)((count + added - 1) * spacing + height);
+		short old_column = (short)((count - 1) * spacing + height);
+		short off_centre = (short)(children[0].vertical_offset - (room - old_column) / 2);
 
 		*growth = 0;
-		if (column <= room)
+		if (column <= room && (!custom_edition_cache_tags_loaded() || (off_centre >= -4 && off_centre <= 4)))
 		{
 			for (child = 0; child < count + added; child++)
 				grown[child].vertical_offset = (short)((room - column) / 2 + child * spacing);
+		}
+		else if (column <= room)
+		{
+			/* the map placed its own rows (a staircase, say): they keep their places,
+			and the new buttons follow the same steps */
+			short step = count >= 2 ?
+				(short)(children[count - 1].horizontal_offset - children[count - 2].horizontal_offset) : 0;
+
+			for (child = 0; child < added; child++)
+				grown[quit + child].horizontal_offset = (short)(children[quit].horizontal_offset + child * step);
+			for (child = quit + added; child < count + added; child++)
+				grown[child].horizontal_offset = (short)(children[child - added].horizontal_offset + added * step);
 		}
 		else
 		{
@@ -1690,12 +1902,20 @@ static boolean pause_box_stock(struct ui_widget_definition const *box)
 		tag_name_ends(pieces[2].widget_tag.index, "\\pausebox2_right");
 }
 
+/* the port's box's height for the number of buttons (tools/port_settings.py's
+pause_box_height: the Xbox's of two is 159), and its footer band, the button
+key's, at its bottom */
+#define PAUSE_LIST_IN_BOX 25
+#define PAUSE_BOX_HEIGHT(buttons) (159 + (MIN((buttons), 4) - 2) * PAUSE_BUTTON_SPACING)
+#define PAUSE_BOX_FOOTER 28
+
 /* the stock box's pieces drawn with the port's taller box: its frame for
-the number of buttons */
-static void pause_box_redraw(struct ui_widget_definition const *box, long buttons)
+the number of buttons; the box's height */
+static short pause_box_redraw(struct ui_widget_definition const *box, long buttons)
 {
 	static char const *const names[] = { "pause/pausebox_left", "pause/pausebox_center", "pause/pausebox_right" };
 	struct ui_widget_child_reference const *pieces = box->child_widgets.address;
+	short height = (short)PAUSE_BOX_HEIGHT(PAUSE_BOX_FIRST_BUTTONS);
 	long piece;
 
 	for (piece = 0; piece < 3; piece++)
@@ -1710,12 +1930,298 @@ static void pause_box_redraw(struct ui_widget_definition const *box, long button
 		group = bitmap_group_get(build.bitmap_tags[bitmap]);
 		sequence = group->sequences.address;
 		/* (one frame: the one for the number of buttons) */
-		sequence->first_bitmap_index = (short)PIN(buttons - PAUSE_BOX_FIRST_BUTTONS, 0, group->bitmaps.count - 1);
+		sequence->first_bitmap_index = (short)PIN(MIN(buttons, 4) - PAUSE_BOX_FIRST_BUTTONS, 0, group->bitmaps.count - 1);
 		sequence->bitmap_count = 1;
 		reference_set(&definition->background_bitmap, BITMAP_GROUP_TAG, build.bitmap_tags[bitmap]);
-		definition->bounds.y1 = (short)(definition->bounds.y0 + 256);
+		/* (as high as the box: its texture's rows below it, empty, cropped,
+		as a split screen's 240 lines would squeeze the whole 256) */
+		height = (short)PAUSE_BOX_HEIGHT(PAUSE_BOX_FIRST_BUTTONS + sequence->first_bitmap_index);
+		definition->bounds.y1 = (short)(definition->bounds.y0 + height);
+	}
+	return height;
+}
+
+/* the stock screen's box within the screen (a split screen's is 240 high:
+the box of four buttons is taller than the room under the Xbox's place for
+it), moved up with its list as far as it must, and the button key (what is
+below the list) in the box's footer band, where the Xbox's stood under its
+shorter box */
+static void pause_box_fit(struct ui_widget_definition *screen, long box_child, long list_child, short list_top,
+	short height)
+{
+	struct ui_widget_child_reference *children = screen->child_widgets.address;
+	short room = (short)(screen->bounds.y1 - screen->bounds.y0);
+	short top = children[box_child].vertical_offset;
+	short up = (short)MAX(0, MIN(top - 2, top + height - room));
+	long child;
+
+	if (custom_edition_cache_tags_loaded())
+	{
+		top = (short)MAX(2, (room - height) / 2);
+		children[list_child].vertical_offset = (short)(top + PAUSE_LIST_IN_BOX);
+		children[box_child].vertical_offset = top;
+	}
+	else
+	{
+		children[box_child].vertical_offset -= up;
+		children[list_child].vertical_offset -= up;
+		top = children[box_child].vertical_offset;
+	}
+	for (child = 0; child < screen->child_widgets.count; child++)
+	{
+		struct ui_widget_definition const *widget;
+
+		if (child == box_child || child == list_child || children[child].widget_tag.index == NONE ||
+			children[child].vertical_offset <= list_top)
+		{
+			continue;
+		}
+		widget = tag_get(UI_WIDGET_DEFINITION_TAG, children[child].widget_tag.index);
+		children[child].vertical_offset = (short)(top + height - PAUSE_BOX_FOOTER +
+			(PAUSE_BOX_FOOTER - (widget->bounds.y1 - widget->bounds.y0)) / 2);
 	}
 }
+
+
+
+/* ---------- a Custom Edition map's own pause screens
+
+The PC version had no split screen: a Custom Edition map's half and quarter
+screen pause screens were never shown, and its box (200 high) is taller than
+the half screen's room under it; a protected map's are scrambled (Lefty's
+box is a 640x480 picture of its own, its buttons far outside the screen).
+Such a map's screens are laid out as the Xbox's are (pause_rebuild), with
+the port's box, the list in it and the button key in its footer band (a
+screen without one, as the full screen's, gets the half screen's), so that
+pause_patch fits them as it does the Xbox's. Not a map whose list has more
+buttons than the port's box holds. */
+
+#define PAUSE_LIST_WIDTH 202
+#define PAUSE_LIST_HEIGHT 145
+#define PAUSE_BOX_WIDTH 226
+/* (the Xbox's: the list 8 in from the box, 43 down; the key 25 in) */
+#define PAUSE_LIST_LEFT 8
+#define PAUSE_LIST_TOP PAUSE_LIST_IN_BOX
+#define PAUSE_KEY_LEFT 25
+#define PAUSE_BOX_MOST_BUTTONS 5
+
+/* the screen's box: a widget of three pieces (the Xbox's pausebox2, Custom
+Edition's pausebox4), else NONE */
+static long pause_box_child(struct ui_widget_definition const *screen, long list_child)
+{
+	struct ui_widget_child_reference const *children = screen->child_widgets.address;
+	long child;
+
+	for (child = 0; child < screen->child_widgets.count; child++)
+	{
+		struct ui_widget_definition const *box;
+		struct ui_widget_child_reference const *pieces;
+
+		if (child == list_child || children[child].widget_tag.index == NONE)
+			continue;
+		box = tag_get(UI_WIDGET_DEFINITION_TAG, children[child].widget_tag.index);
+		pieces = box->child_widgets.address;
+		if (box->child_widgets.count == 3 && tag_name_ends(pieces[0].widget_tag.index, "_left") &&
+			tag_name_ends(pieces[1].widget_tag.index, "_left_center") &&
+			tag_name_ends(pieces[2].widget_tag.index, "_right"))
+		{
+			return child;
+		}
+	}
+	return NONE;
+}
+
+/* the screen's pause list (a column list with the quit button), else NONE */
+static long pause_list_child(struct ui_widget_definition const *screen, long quit_function)
+{
+	struct ui_widget_child_reference const *children = screen->child_widgets.address;
+	long child;
+
+	for (child = 0; child < screen->child_widgets.count; child++)
+	{
+		struct ui_widget_definition const *list;
+
+		if (children[child].widget_tag.index == NONE)
+			continue;
+		list = tag_get(UI_WIDGET_DEFINITION_TAG, children[child].widget_tag.index);
+		if (list->type == _widget_type_column_list && pause_quit_button(list, quit_function) != NONE)
+			return child;
+	}
+	return NONE;
+}
+
+/* the screen's button key (what is below its list), else NONE */
+static long pause_key_child(struct ui_widget_definition const *screen, long list_child, long box_child)
+{
+	struct ui_widget_child_reference const *children = screen->child_widgets.address;
+	long child;
+
+	for (child = 0; child < screen->child_widgets.count; child++)
+	{
+		if (child != list_child && child != box_child && children[child].widget_tag.index != NONE &&
+			children[child].vertical_offset > children[list_child].vertical_offset)
+		{
+			return child;
+		}
+	}
+	return NONE;
+}
+
+/* the multiplayer pause screens laid out as the Xbox's (above), if they are a
+Custom Edition map's; TRUE if they are */
+static boolean pause_rebuild(struct tag_block const *screens, long quit_function, long added)
+{
+	long screen, key_tag = NONE;
+	long large_font = tag_loaded('font', "ui\\large_ui");
+	long highlight = tag_loaded(BITMAP_GROUP_TAG, "ui\\shell\\bitmaps\\menu_bkds");
+	boolean rebuilt = FALSE;
+
+	/* (any screen's list and box will do: the screens share them) */
+	for (screen = 0; screen < screens->count; screen++)
+	{
+		long screen_tag = ((struct tag_reference const *)screens->address)[screen].index;
+		struct ui_widget_definition const *definition;
+		long list_child, box_child, key;
+
+		if (screen_tag == NONE)
+			continue;
+		definition = tag_get(UI_WIDGET_DEFINITION_TAG, screen_tag);
+		if ((list_child = pause_list_child(definition, quit_function)) == NONE ||
+			(box_child = pause_box_child(definition, list_child)) == NONE)
+		{
+			continue;
+		}
+		if (pause_box_stock(tag_get(UI_WIDGET_DEFINITION_TAG,
+			((struct ui_widget_child_reference const *)definition->child_widgets.address)[box_child].widget_tag.index)))
+		{
+			return FALSE;
+		}
+		{
+			struct ui_widget_definition const *list = tag_get(UI_WIDGET_DEFINITION_TAG,
+				((struct ui_widget_child_reference const *)definition->child_widgets.address)[list_child].widget_tag.index);
+
+			if (list->child_widgets.count + added > PAUSE_BOX_MOST_BUTTONS)
+				return FALSE;
+		}
+		key = pause_key_child(definition, list_child, box_child);
+		if (key != NONE && key_tag == NONE)
+			key_tag = ((struct ui_widget_child_reference const *)definition->child_widgets.address)[key].widget_tag.index;
+		rebuilt = TRUE;
+	}
+	if (!rebuilt)
+		return FALSE;
+	for (screen = 0; screen < screens->count; screen++)
+	{
+		long screen_tag = ((struct tag_reference const *)screens->address)[screen].index;
+		struct ui_widget_definition *definition, *list, *box;
+		struct ui_widget_child_reference *children, *rows, *pieces;
+		long list_child, box_child, key, child;
+		short width, height, box_x, box_y, piece_x;
+
+		if (screen_tag == NONE)
+			continue;
+		definition = tag_get(UI_WIDGET_DEFINITION_TAG, screen_tag);
+		if ((list_child = pause_list_child(definition, quit_function)) == NONE ||
+			(box_child = pause_box_child(definition, list_child)) == NONE)
+		{
+			continue;
+		}
+		children = definition->child_widgets.address;
+		list = tag_get(UI_WIDGET_DEFINITION_TAG, children[list_child].widget_tag.index);
+		box = tag_get(UI_WIDGET_DEFINITION_TAG, children[box_child].widget_tag.index);
+		width = (short)(definition->bounds.x1 - definition->bounds.x0);
+		height = (short)(definition->bounds.y1 - definition->bounds.y0);
+		/* the list: the Xbox's size, its buttons centred across it and the
+		Xbox's pitch apart (pause_list_patch centres them down it) */
+		list->bounds.x0 = list->bounds.y0 = 0;
+		list->bounds.x1 = PAUSE_LIST_WIDTH;
+		list->bounds.y1 = PAUSE_LIST_HEIGHT;
+		rows = list->child_widgets.address;
+		for (child = 0; child < list->child_widgets.count; child++)
+		{
+			struct ui_widget_definition *row = rows[child].widget_tag.index == NONE ? NULL :
+				tag_get(UI_WIDGET_DEFINITION_TAG, rows[child].widget_tag.index);
+			short row_width = row ? (short)(row->bounds.x1 - row->bounds.x0) : PAUSE_LIST_WIDTH;
+
+			/* (a protected map's: Lefty's text is see-through, and its font and
+			the highlight renamed, which the stock ones replace; the buttons
+			pause_list_patch adds copy them) */
+			if (row && row->type == _widget_type_text_box)
+			{
+				if (row->text_color.alpha <= 0.0f)
+					row->text_color.alpha = 1.0f;
+				if (row->text_font.index != NONE && !strchr(tag_get_name(row->text_font.index), '\\') &&
+					large_font != NONE)
+				{
+					reference_set(&row->text_font, 'font', large_font);
+				}
+				if (row->background_bitmap.index != NONE &&
+					!strchr(tag_get_name(row->background_bitmap.index), '\\') && highlight != NONE)
+				{
+					reference_set(&row->background_bitmap, BITMAP_GROUP_TAG, highlight);
+				}
+			}
+
+			rows[child].horizontal_offset = (short)MAX(0, (PAUSE_LIST_WIDTH - row_width) / 2);
+			rows[child].vertical_offset = (short)(child * PAUSE_BUTTON_SPACING);
+		}
+		/* the box: the Xbox's pieces' places (pause_box_redraw draws them), no
+		picture of its own (Lefty's covers the screen) */
+		reference_clear(&box->background_bitmap, BITMAP_GROUP_TAG);
+		box->bounds.x0 = box->bounds.y0 = 0;
+		box->bounds.x1 = PAUSE_BOX_WIDTH;
+		box->bounds.y1 = (short)PAUSE_BOX_HEIGHT(PAUSE_BOX_MOST_BUTTONS);
+		pieces = box->child_widgets.address;
+		for (child = 0, piece_x = 0; child < 3; child++)
+		{
+			struct ui_widget_definition *piece = tag_get(UI_WIDGET_DEFINITION_TAG, pieces[child].widget_tag.index);
+			short piece_width = (short)(child == 1 ? PAUSE_BOX_WIDTH - 32 : 16);
+
+			pieces[child].horizontal_offset = piece_x;
+			pieces[child].vertical_offset = 0;
+			piece->bounds.x0 = piece->bounds.y0 = 0;
+			piece->bounds.x1 = piece_width;
+			piece->bounds.y1 = (short)PAUSE_BOX_HEIGHT(PAUSE_BOX_MOST_BUTTONS);
+			piece_x = (short)(piece_x + piece_width);
+		}
+		/* centred in the screen, the list in the box (pause_box_fit fits a
+		box taller than the room) */
+		box_x = (short)MAX(0, (width - PAUSE_BOX_WIDTH) / 2);
+		box_y = (short)MAX(2, (height - PAUSE_BOX_HEIGHT(PIN(list->child_widgets.count + added,
+			PAUSE_BOX_FIRST_BUTTONS, PAUSE_BOX_MOST_BUTTONS))) / 2);
+		children[box_child].horizontal_offset = box_x;
+		children[box_child].vertical_offset = box_y;
+		children[list_child].horizontal_offset = (short)(box_x + PAUSE_LIST_LEFT);
+		children[list_child].vertical_offset = (short)(box_y + PAUSE_LIST_TOP);
+		/* the button key, under the list (pause_box_fit puts it in the box's
+		footer band); a screen without one gets another screen's */
+		key = pause_key_child(definition, list_child, box_child);
+		if (key == NONE && key_tag != NONE)
+		{
+			struct ui_widget_child_reference *grown =
+				allocate((definition->child_widgets.count + 1) * sizeof(struct ui_widget_child_reference));
+
+			if (grown)
+			{
+				memcpy(grown, children, definition->child_widgets.count * sizeof(*grown));
+				memset(&grown[definition->child_widgets.count], 0, sizeof(*grown));
+				reference_set(&grown[definition->child_widgets.count].widget_tag, UI_WIDGET_DEFINITION_TAG, key_tag);
+				key = definition->child_widgets.count;
+				definition->child_widgets.address = children = grown;
+				definition->child_widgets.count++;
+			}
+		}
+		if (key != NONE)
+		{
+			children[key].horizontal_offset = (short)(box_x + PAUSE_KEY_LEFT);
+			children[key].vertical_offset = (short)(box_y + PAUSE_LIST_TOP + PAUSE_LIST_HEIGHT);
+		}
+	}
+	platform_log("menus: the map's pause screens laid out as the Xbox's");
+	return TRUE;
+}
+
+#include "custom_edition_menu_tags.inl"
 
 static void pause_patch(struct cache_file_tag_instance *instances)
 {
@@ -1724,12 +2230,17 @@ static void pause_patch(struct cache_file_tag_instance *instances)
 	boolean host = global_network_game_server_get() != NULL;
 	struct tag_block const *screens;
 	long patched_list = NONE, added = 0, buttons = 0, screen;
-	short grow = 0;
-	boolean box_redrawn = FALSE;
+	short grow = 0, box_height = 0;
+	boolean box_redrawn = FALSE, rebuilt, authored_settings;
 
+	/* MCC supplies its own Settings and game-options buttons. */
+	if (mcc_cache_tags_loaded())
+		return;
 	if (collection == NONE || quit_function == NONE)
 		return;
 	screens = tag_get('Soul', collection);
+	authored_settings = custom_edition_pause_has_settings(screens, quit_function);
+	rebuilt = !authored_settings && pause_rebuild(screens, quit_function, (host || build.coop ? 2 : 1) + (custom_edition_cache_tags_loaded() && !build.coop));
 	for (screen = 0; screen < screens->count; screen++)
 	{
 		long screen_tag = ((struct tag_reference const *)screens->address)[screen].index;
@@ -1761,14 +2272,18 @@ static void pause_patch(struct cache_file_tag_instance *instances)
 			quit = pause_quit_button(list, quit_function);
 			if (quit == NONE || patched_list != NONE)
 				continue;
-			added = pause_list_patch(instances, list, quit, host, &grow);
+			added = pause_list_patch(instances, list, quit, host, authored_settings, &grow);
 			if (!added)
 				return;
 			buttons = list->child_widgets.count;
+			if (custom_edition_cache_tags_loaded())
+				pause_restrict(list, host);
 			patched_list = children[child].widget_tag.index;
 			list_child = child;
 		}
 		if (list_child == NONE)
+			continue;
+		if (authored_settings && custom_edition_pause_center(definition, list_child))
 			continue;
 		for (child = 0; child < definition->child_widgets.count; child++)
 		{
@@ -1778,6 +2293,9 @@ static void pause_patch(struct cache_file_tag_instance *instances)
 				box_child = child;
 			}
 		}
+		/* (a Custom Edition map's, laid out as the Xbox's: pause_rebuild) */
+		if (box_child == NONE && rebuilt)
+			box_child = pause_box_child(definition, list_child);
 		/* the stock box: taller, centred where it was, the list with it, and
 		what is below it moved down; else only what is below the list (as far
 		as the list grew) */
@@ -1789,10 +2307,16 @@ static void pause_patch(struct cache_file_tag_instance *instances)
 			else if (children[child].vertical_offset > list_top)
 				children[child].vertical_offset += box_child != NONE ? grow - grow / 2 : grow;
 		}
-		if (box_child != NONE && !box_redrawn)
+		if (box_child != NONE)
 		{
-			pause_box_redraw(tag_get(UI_WIDGET_DEFINITION_TAG, children[box_child].widget_tag.index), buttons);
-			box_redrawn = TRUE;
+			/* (the pieces are the screens' own: drawn once) */
+			if (!box_redrawn)
+			{
+				box_height = pause_box_redraw(tag_get(UI_WIDGET_DEFINITION_TAG, children[box_child].widget_tag.index),
+					buttons);
+				box_redrawn = TRUE;
+			}
+			pause_box_fit(definition, box_child, list_child, list_top, box_height);
 		}
 	}
 	if (patched_list != NONE)
@@ -1971,10 +2495,10 @@ static boolean pause_settings_item_hidden(long tag_index)
 }
 
 /* in a game (a multiplayer map's pause menu, a campaign's in co-op),
-Network Setup opens its pages alone (PAUSE_NETWORK_SCREEN: map sharing, the
-multiplayer HUD and the text chat, streamer mode: tools/port_settings.py),
-not the rows that would drop the game (internet play) or are for the main
-menu (the router, the clipboard, the updates) */
+Network Setup opens its pages alone (PAUSE_NETWORK_SCREEN: map sharing,
+streamer mode, the Discord account: tools/port_settings.py), not the rows
+that would drop the game (internet play) or are for the main menu (the
+router, the clipboard, the updates) */
 static void pause_network_patch(void)
 {
 	long item_widget = widget_named(PAUSE_NETWORK_ITEM);
@@ -2084,7 +2608,7 @@ static void pause_campaign_patch(struct cache_file_tag_instance *instances)
 		span = (short)(rows[list->child_widgets.count - 1].vertical_offset - rows[0].vertical_offset);
 		top = rows[0].vertical_offset;
 		bottom = list->bounds.y1;
-		if (pause_list_patch(instances, list, revert, FALSE, &grow))
+		if (pause_list_patch(instances, list, revert, FALSE, FALSE, &grow))
 		{
 			struct ui_widget_child_reference *placed = list->child_widgets.address;
 			struct ui_widget_definition const *button =
@@ -2141,8 +2665,9 @@ static boolean network_coop_campaign_map(void)
 }
 
 /* whether display.menus asks for the PC version's menus: "pc" in any case
-(a value neither "pc" nor "xbox" is said once in the log, and is the Xbox's) */
-static boolean menus_pc_chosen(void)
+(a value neither "pc" nor "xbox" is said once in the log, and is the Xbox's;
+menu_switch.c's too) */
+boolean menu_tags_pc_chosen(void)
 {
 	static boolean said;
 	char const *value = config_string("display.menus");
@@ -2185,16 +2710,31 @@ void menu_tags_loaded(
 	boolean game_map = strcmp(map_name, "ui") != 0;
 	boolean campaign = game_map && full_screen_campaign_map();
 	boolean coop = game_map && network_coop_campaign_map();
+	boolean pc_menus = menu_switch_pc_for_map(!game_map);
 
+	/* MCC owns its pause menus and uses these native Settings screens.
+	Do not patch embedded MCC campaign widgets. */
+	if (mcc_cache_tags_loaded())
+	{
+		if (mcc_ui_settings_needed(map_name))
+		{
+			campaign = FALSE;
+			goto mcc_settings;
+		}
+		return;
+	}
 	/* (ui.map, and a multiplayer map: its pause menu's SETTINGS; a
 	campaign's too, single player's or network co-op's, which also gets
 	FRIENDLY FIRE) */
 	if ((game_map && tag_loaded('Soul', MULTIPLAYER_COLLECTION) == NONE && !campaign) ||
-		!menus_pc_chosen())
+		!pc_menus)
 	{
 		return;
 	}
+mcc_settings:
+	map_loading_pulse();
 	menus = halo_menus_load();
+	map_loading_pulse();
 	if (!menus)
 		return;
 	memset(&build, 0, sizeof(build));
@@ -2203,6 +2743,9 @@ void menu_tags_loaded(
 	/* Settings must not pause the simulation in a network campaign. */
 	build.campaign = campaign && game_connection() == _game_connection_local &&
 		!network_game_is_active() && !game_is_cooperative();
+	/* MCC owns this decision; only its local campaign Settings pause time. */
+	if (mcc_cache_tags_loaded())
+		build.campaign = mcc_ui_settings_pause_game();
 	build.coop = coop;
 	widget_count = menus->widget_count;
 	build.widget_tags = malloc((widget_count + 1) * sizeof(long));
@@ -2245,6 +2788,7 @@ void menu_tags_loaded(
 	}
 	/* (the PC version's strings in the language of the Custom Edition the
 	maps come from, its loc.map's, unless English is chosen) */
+	map_loading_pulse();
 	locale = menus_language_maps() && custom_edition_locale_open();
 	for (index = 0; index < menus->string_list_count && !build.failed; index++)
 	{
@@ -2300,6 +2844,10 @@ void menu_tags_loaded(
 		pause_patch(instances);
 		if (campaign)
 			pause_campaign_patch(instances);
+		/* MCC owns the pause layout; reuse only upstream's in-game Settings
+		filter and profile-save behavior, without patching map widgets. */
+		if (mcc_cache_tags_loaded())
+			pause_settings_patch();
 		pause_network_patch();
 		if (build.failed)
 			goto failed;
@@ -2340,6 +2888,7 @@ done:
 void menu_tags_unloaded(
 	void)
 {
+	mcc_menu_preview_clear();
 	if (menu_tags.loaded || menu_tags.block_count)
 		menu_tags_release();
 }
@@ -2365,18 +2914,39 @@ char const *pc_menus_root_name(
 		if (tag_loaded(UI_WIDGET_DEFINITION_TAG, name) != NONE)
 		{
 			extern boolean pc_menu_profile_edit_begin(void);
+			extern boolean ui_widget_port_wait_for_profiles(void);
 
+			if (!ui_widget_port_wait_for_profiles())
+				return menu_tags_main_menu_name();
 			pc_menu_profile_edit_begin();
 			return name;
 		}
 		platform_log("menus: debug.menu_open: there is no widget named %s", open);
 	}
+	return menu_tags_main_menu_name();
+}
+
+/* the main menu's screen: the PC version's, when they are there, else the
+Xbox's */
+char const *menu_tags_main_menu_name(
+	void)
+{
 	return menu_tags.loaded && menu_tags.root[0] ? menu_tags.root : "ui\\shell\\main_menu\\main_menu";
+}
+
+boolean menu_tags_pc_loaded(void)
+{
+	return menu_tags.loaded;
 }
 
 boolean pc_menu_tag(
 	long tag_index)
 {
+	/* MCC's independently generated pause widgets use stock widget behavior. */
+	{
+		extern boolean mcc_pause_owns(long);
+		if (mcc_pause_owns(tag_index)) return FALSE;
+	}
 	return menu_tags.loaded && tag_index != NONE &&
 		DATUM_INDEX_TO_ABSOLUTE_INDEX(tag_index) >= menu_tags.original_count;
 }
@@ -2470,4 +3040,26 @@ struct pc_menu_setting *pc_menu_setting_get(
 			return &menu_tags.settings[index];
 	}
 	return NULL;
+}
+
+/* Menu layout readers use this module's existing tag definition, not a second
+ * private structure or hard-coded field offsets in the glyph feature. */
+void pc_menu_widget_text_bounds(long tag, rectangle2d *bounds, short *text_offset)
+{
+    struct ui_widget_definition const *definition = tag_get(UI_WIDGET_DEFINITION_TAG, tag);
+    *bounds = definition->bounds;
+    *text_offset = definition->horizontal_offset;
+}
+
+/* each choice owns its definition so the hit area can follow the
+card when the next ballot has a different number of choices */
+void pc_menu_widget_set_size(long tag, short width, short height)
+{
+	struct ui_widget_definition *definition;
+
+	if (!pc_menu_tag(tag))
+		return;
+	definition = tag_get(UI_WIDGET_DEFINITION_TAG, tag);
+	definition->bounds.x1 = definition->bounds.x0 + width;
+	definition->bounds.y1 = definition->bounds.y0 + height;
 }

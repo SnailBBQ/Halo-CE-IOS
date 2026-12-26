@@ -120,6 +120,7 @@ struct game_options;
 
 #include "cseries/cseries.h"
 #include "game/game.h"
+#include "game_modes.h" /* port: port/linux/game/game_modes.c */
 #include "ai/ai.h"
 #include "bink/bink_playback.h"
 #include "bungie_net/network/transport.h"
@@ -174,6 +175,7 @@ struct game_options;
 #include "saved games/game_state.h"
 #include "saved games/saved_game_files.h"
 #include "scenario/scenario.h"
+#include "modern_shadows.h" /* port: latch desktop shadow mode at actual map boundaries */
 #include "shaders/shaders.h"
 #include "sound/game_sound.h"
 #include "sound/sound_classes.h"
@@ -181,7 +183,11 @@ struct game_options;
 #include "structures/structures.h"
 #include "units/units.h"
 #include "units/vehicles.h"
+#include "units/bipeds.h" /* port: bipeds_riding_latch */
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
+#include "custom_edition_cache.h" /* port: port/linux/game/custom_edition_cache.c */
+#include "mcc_loading.h" /* port: port/linux/game/mcc_loading.c */
+#include "map_loading.h" /* port: port/linux/game/map_loading.c */
 #ifdef HALO_PROFILE
 #include "profile_console.h" /* port: port/linux/game/profile_console.c */
 #endif
@@ -385,7 +391,11 @@ void game_tick(
 	them would place the map's actors and objects a second time and make
 	decisions that belong to the host. */
 	if (!(network_game_distributed_client() && network_coop_active()))
+	{
 		profile_scope(game_tick_hs_section, hs_update();)
+		/* port: what they set of the game's rules a client keeps (cheats.c) */
+		cheats_network_client_scripts_ran();
+	}
 	profile_scope(game_tick_recorded_animations_section, recorded_animations_update();)
 	profile_scope(game_tick_objects_section, objects_update();)
 	profile_scope(game_tick_players_after_section, players_update_after_game();)
@@ -425,6 +435,11 @@ void game_initial_pulse(
 	void)
 {
 	struct data_iterator iterator;
+
+	/* port: the map's declared value before scripts run; a load must not read
+	it again (vehicle_riding.c) */
+	vehicle_riding_map_start();
+	bipeds_riding_latch();
 
 	data_iterator_new(&iterator, player_data);
 	while (data_iterator_next(&iterator))
@@ -491,7 +506,11 @@ void game_set_game_variant_options(
 	struct game_variant_options const *options)
 {
 	if (options)
+	{
 		game_variant_options_global = *options;
+		/* port: OpenCE's options in range (another machine's: game_modes.c) */
+		game_modes_options_sanitize(&game_variant_options_global);
+	}
 	else
 		game_variant_options_default(&game_variant_global, &game_variant_options_global);
 
@@ -635,15 +654,24 @@ boolean game_load(
 	IOS_STAGE("Scenario and assets", 0);
 #endif
 	random_seed_debug_log(TRUE);
+	render_prepare_end(); /* port: clear recipes even when the next load fails */
+	mcc_loading_begin(options->map_name); /* port: no-op for Xbox/CE loads */
 	csmemcpy(&game_globals->options, options, sizeof(*options));
 	if (scenario_load(options->map_name))
 	{
 		game_globals->map_loaded = TRUE;
+		modern_shadows_map_loaded(!game_time_menu_scene()); /* port: next-map shadow preference */
+		render_prepare_map(options->map_name); /* port: optional map-scoped shader preparation */
+		texture_prepare_map(); /* port: optional bounded Xbox/CE texture preparation */
 	}
 #ifdef HALO_IOS_GUEST
 	IOS_STAGE("Scenario and assets", 1);
 #endif
 
+	mcc_loading_end(); /* port: MCC network pulses end with conversion */
+	/* port: an initial shadow pass keeps the same loading screen through object placement */
+	if (!game_globals->map_loaded || !modern_shadows_enabled())
+		map_loading_end(game_globals->map_loaded);
 	return game_globals->map_loaded;
 }
 
@@ -847,6 +875,8 @@ void game_initialize_for_new_map(
 #ifdef HALO_IOS_GUEST
 	IOS_STAGE("Game engine", 0);
 #endif
+	/* port: install local Forge placements before the gametype takes its flag and spawn locations */
+	forge_sidecar_prepare_map(game_globals->options.map_name);
 	game_engine_initialize_for_new_map();
 #ifdef HALO_IOS_GUEST
 	IOS_STAGE("Game engine", 1);
@@ -944,6 +974,8 @@ void game_initialize_for_new_map(
 	from now on go elsewhere, port/linux/game/network_objects.c) */
 	network_objects_placed();
 	ui_widgets_safe_to_load(TRUE);
+	material_prepare_map(); /* port: select optional material shaders before gameplay */
+	map_loading_end(TRUE); /* port: release initial loading feedback before players enter */
 #ifdef HALO_IOS_GUEST
 	IOS_STAGE("Map initialized", 0);
 	IOS_STAGE("Map initialized", 1);
@@ -966,7 +998,7 @@ boolean game_map_loading_in_progress(
 	struct game_runtime_globals_prefix *globals = game_globals;
 
 	if (progress)
-		*progress = globals->loading_progress;
+		*progress = map_loading_conversion_fraction(globals->loading_progress); /* port: the copy's share of the bar */
 
 	return globals->map_load_in_progress;
 }
@@ -974,6 +1006,7 @@ boolean game_map_loading_in_progress(
 void game_unload(
 	void)
 {
+	render_prepare_end(); /* port: save observed recipes and release unused prepared programs */
 	if (cache_files_precache_in_progress())
 	{
 		long map_status;
@@ -1003,6 +1036,7 @@ void game_unload(
 
 	if (game_globals->map_loaded)
 	{
+		modern_shadows_map_loaded(FALSE); /* port: discard the map-scoped shadow preference */
 		scenario_unload();
 		random_seed_debug_log(FALSE);
 		game_globals->map_loaded = FALSE;
@@ -1014,6 +1048,7 @@ void game_unload(
 void game_dispose(
 	void)
 {
+	render_prepare_end(); /* port: release optional preparation before renderer shutdown */
 	recorded_animations_dispose();
 	cinematic_dispose();
 	hs_dispose();
@@ -1060,7 +1095,11 @@ void game_precache_new_map(
 {
 	long map_status;
 
-	if (!cache_files_precache_map_loaded(map_name))
+	/* port: no disc copy for Custom Edition. Its loader checks the
+	   file even if it disappeared after selection. */
+	boolean custom_edition = custom_edition_level_name(map_name);
+
+	if (!custom_edition && !cache_files_precache_map_loaded(map_name))
 	{
 		if (cache_files_precache_in_progress() &&
 			!cache_files_precache_is_copying_map(map_name))
@@ -1097,6 +1136,7 @@ void game_precache_new_map(
 		if (blocking)
 		{
 			struct game_runtime_globals_prefix *globals = game_globals;
+			boolean shadow_loading; /* port: carry this copy's screen into the initial shadow pass */
 
 			globals->map_load_in_progress = TRUE;
 			globals->loading_progress = 0.0f;
@@ -1106,7 +1146,10 @@ void game_precache_new_map(
 				cache_files_precache_in_progress() &&
 					cache_files_precache_is_copying_map(map_name));
 			ui_widget_load_progress_widget();
-			progress_bar_begin(global_scenario_index != NONE);
+			shadow_loading = modern_shadows_requested_mode() &&
+				map_loading_begin(global_scenario_index != NONE, TRUE);
+			if (!shadow_loading)
+				progress_bar_begin(global_scenario_index != NONE);
 			do
 			{
 				map_status = cache_files_precache_map_status(
@@ -1117,7 +1160,10 @@ void game_precache_new_map(
 			}
 			while (!map_status);
 
-			progress_bar_end();
+			if (!shadow_loading)
+				progress_bar_end();
+			else if (map_status == _cached_map_file_failed)
+				map_loading_end(FALSE);
 			ui_widgets_close_all();
 			if (map_status == _cached_map_file_failed)
 				display_error_damaged_media();
@@ -1137,7 +1183,7 @@ void game_precache_new_map(
 		match_assert(
 			"c:\\halo\\SOURCE\\game\\game.c",
 			0x123,
-			cache_files_precache_map_loaded(map_name));
+			custom_edition || cache_files_precache_map_loaded(map_name)); /* port: read in place */
 		main_save_current_solo_map(map_name);
 		main_queue_map_name(NULL);
 		if (cache_files_precache_in_progress())
@@ -1183,6 +1229,8 @@ void game_dispose_from_old_map(
 	game_allegiance_dispose_from_old_map();
 	update_server_delete();
 	game_engine_dispose_from_old_map();
+	/* port: release the local variant after the gametype has finished with its placements */
+	forge_sidecar_dispose_map();
 	scenario_dispose_from_old_map();
 	game_time_dispose_from_old_map();
 	ui_widgets_close_all();

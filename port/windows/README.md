@@ -1,7 +1,7 @@
 # Windows
 
 `ninja windows` compiles the game with clang for 32-bit x86 Windows. The
-result is a native executable, `build/windows/halo.exe`, with `SDL3.dll`
+result is a native executable, `build/windows/OpenCE.exe`, with `SDL3.dll`
 next to it. You must build on Windows.
 
 The Windows build uses the platform layer of the Linux build
@@ -28,7 +28,25 @@ You do not need the Xbox SDK.
 2. Enter `python configure.py`.
 3. Enter `ninja windows`.
 
-`configure.py` generates the Windows build only on Windows.
+`configure.py` generates the Windows build only on Windows, and with
+`--windows-cross`, which cross-compiles it from Linux: the same clang and
+lld build against an MSVC toolchain, whose directories
+`--windows-vctools-dir` (the versioned folder under `VC/Tools/MSVC`, the
+one with `include` and `lib`) and `--windows-sdk-dir` (the SDK folder with
+`Include` and `Lib`) name, or `VCToolsInstallDir` and `WindowsSdkDir`. The
+build passes them to clang in `INCLUDE` and `LIB`. `--windows-cc` names
+the cross compiler (a run-of-the-mill clang by default).
+
+    python configure.py --windows-cross \
+        --windows-vctools-dir "$VCToolsInstallDir" \
+        --windows-sdk-dir "$WindowsSdkDir"
+    ninja windows
+
+The toolchain can be an [msvc-wine](https://github.com/mstorsjo/msvc-wine)
+install or an unmodified MSVC from a Windows install (from an NTFS volume,
+for instance). The SDK must have a versioned folder in each of `Include`
+and `Lib` (`Include/<version>/um`): a plain `xwin splat` does not, a splat
+made with `xwin splat --use-winsysroot-style` does.
 
 The build uses all the instructions of the processor of the computer that
 builds it (`-march=native`). Such a build does not always start on a
@@ -42,20 +60,27 @@ LLVM for Windows supplies this runtime only for x86-64.
 
 ## Start the game
 
-Enter `build\windows\halo.exe`.
+Enter `build\windows\OpenCE.exe`. Old shortcuts to `halo.exe` still work
+when the two files are together. If you use per-game graphics settings,
+overlays or firewall rules, point them at `OpenCE.exe`.
 
 The game finds the game data as on Linux. Refer to "Start the game" in
 [port/linux/README.md](../linux/README.md#start-the-game).
 
 | Item | Location |
 | --- | --- |
-| Settings | `config.toml` next to `halo.exe` |
+| Settings | `config.toml` next to `OpenCE.exe` |
 | Saved games | `%APPDATA%\halo`, or `paths.saves` in `config.toml` |
 | Log | `debug.txt` in the data root (the folder that contains `maps\`) |
-| Log of the port | The console. The release build has no console: `halo.log` next to `halo.exe` |
-| Crash reports | `crashes\` next to `halo.exe`, until the game sends them |
+| Log of the port | The console. The release build has no console: `halo.log` next to `OpenCE.exe` |
+| Crash reports | `crashes\` next to `OpenCE.exe`, until the game sends them |
 
 ## How the port operates
+
+In a multiplayer game, open chat with T or Y and type with a Windows input
+method. Confirm the candidate before pressing Enter to send. The chat HUD
+uses SimSun from the Windows Fonts folder for Chinese glyphs. If the font
+is unavailable or lacks a character, the Windows HUD shows `?` for it.
 
 The game is 32-bit code, as on Linux, because its data contains 32-bit
 pointers. The clang target `i686-pc-windows-msvc` gives the ABI of MSVC:
@@ -64,6 +89,14 @@ Thus the Windows build needs fewer changes than the Linux build.
 
 The executable is large-address-aware, because the platform layer reserves
 the Xbox memory at `0x80000000`.
+
+`SDL3.dll` is delay-loaded with the MSVC `delayimp` helper. This lets
+`mcc_window_initialize` reserve MCC's `0x50000000` tag window before the
+first SDL call, including the early settings read for Custom Edition.
+The shipped SDL DLL keeps ASLR enabled. A reservation failure is reported
+once logging is connected, and map loading retries without replacing other
+allocations. See [MCC map limits](../../docs/mcc_maps.md) for the remaining
+address-space constraints.
 
 ### Headers
 
@@ -117,9 +150,9 @@ A crash writes the faulting address and the calls that led to it to
 `debug.txt` and to the log. The builds of the workflow (the releases)
 also send a crash report to the Sentry project of the developers:
 
-1. The game starts a second copy of `halo.exe` (`halo.exe --crash-report`).
+1. The game starts a second copy of `OpenCE.exe` (`OpenCE.exe --crash-report`).
    This copy writes a minidump of the game to `crashes\` next to
-   `halo.exe`, and the game stops. A minidump contains the stacks and the
+   `OpenCE.exe`, and the game stops. A minidump contains the stacks and the
    registers of the threads, and the list of the modules. It does not
    contain the other memory of the game.
 2. At the first crash, the copy asks the player whether to send crash
@@ -130,11 +163,11 @@ also send a crash report to the Sentry project of the developers:
 3. The copy sends the minidump and a copy of `halo.log` to Sentry, then
    deletes them. If it cannot send them (for example, with no network
    connection), the game sends them when it starts the next time
-   (`halo.exe --crash-upload`, in the background). `crashes\` keeps at
+   (`OpenCE.exe --crash-upload`, in the background). `crashes\` keeps at
    most 8 reports.
 
 Sentry finds the function names and the source lines of the minidump in
-the PDBs (`halo.pdb`, `SDL3.pdb`). The `release` job of the workflow
+the PDBs (`OpenCE.pdb`, `SDL3.pdb`). The `release` job of the workflow
 uploads the PDBs and the executables of each build of main to Sentry. This
 needs the `SENTRY_AUTH_TOKEN` secret of the repository: an organization
 auth token from the settings of the Sentry organization (the token gives
@@ -149,10 +182,10 @@ Each release also has the PDBs as `halo-windows-<configuration>-symbols.zip`.
 source lines to the crash lines of a `debug.txt` or a `halo.log`:
 
 ```
-python tools/symbolize_crash.py debug.txt halo.exe
+python tools/symbolize_crash.py debug.txt OpenCE.exe
 ```
 
-Give the `halo.exe` of the build that crashed, with its `halo.pdb` next to
+Give the `OpenCE.exe` of the build that crashed, with its `OpenCE.pdb` next to
 it. The tool needs `llvm-symbolizer` (LLVM).
 
 Builds without a build number (a local build, or a build of a branch other

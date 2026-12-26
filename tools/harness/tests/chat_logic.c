@@ -21,6 +21,14 @@ code (under_test.inc).
 #define csstrncpy strncpy
 
 #include "config.inc"
+#define csmemcpy memcpy
+enum { _game_connection_network_client, _game_connection_network_server };
+static short connection = _game_connection_network_client;
+static boolean chat_off_noticed;
+static short game_connection(void) { return connection; }
+static boolean chat_host(void) { return connection == _game_connection_network_server; }
+static byte chat_host_config_flags(void) { return FLAG(_chat_config_allowed_bit); }
+
 #include "under_test.inc"
 
 /* the text cleaned from a source of size bytes */
@@ -46,7 +54,71 @@ int main(int argc, char **argv)
 		CHECK(clean(text, "a~!{}", 64) == 5 && !strcmp(text, "a~!{}"), "'%s'", text);
 	}
 
-	/* control characters, DEL and bytes past ASCII never reach the screen */
+	/* an OP's line: the tag before its text */
+	CASE("op-line")
+	{
+		long taken = chat_op_line(text, sizeof(text), "hello");
+
+		CHECK(!strcmp(text, "[OP] hello"), "'%s'", text);
+		CHECK(taken == 5, "took %ld", taken);
+	}
+
+	/* a long line goes on in the next, all of it said and none overrun */
+	CASE("op-line-long")
+	{
+		static char const *const lines[] =
+		{
+			"one two three four five six seven eight nine ten eleven twelve",
+			"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk",
+		};
+		short index;
+
+		for (index = 0; index < 2; index++)
+		{
+			char const *rest = lines[index];
+			char said[256] = "";
+			short parts = 0;
+
+			while (*rest && parts < 8)
+			{
+				rest += chat_op_line(text, sizeof(text), rest);
+				CHECK(strlen(text) < sizeof(text), "overran");
+				CHECK(!strncmp(text, "[OP] ", 5), "'%s'", text);
+				if (said[0] && index == 0)
+					strcat(said, " ");
+				strcat(said, text + 5);
+				parts++;
+			}
+			CHECK(parts == 2, "%d parts", parts);
+			CHECK(!strcmp(said, lines[index]), "'%s'", said);
+		}
+	}
+
+	/* a line that claims the tag: at its start, after spaces, in either case */
+	CASE("op-text-claim")
+	{
+		CHECK(chat_text_claims_op("[OP] hello"), "the tag");
+		CHECK(chat_text_claims_op("  [op]hello"), "after spaces, in lower case");
+		CHECK(chat_text_claims_op("[Op]"), "alone");
+		CHECK(!chat_text_claims_op("hello [OP]"), "later in the line");
+		CHECK(!chat_text_claims_op("OP hello"), "the word");
+		CHECK(!chat_text_claims_op("[OP"), "half of it");
+		CHECK(!chat_text_claims_op(""), "no line");
+	}
+
+	/* a name that claims the tag, wherever and in either case */
+	CASE("op-name-claim")
+	{
+		CHECK(chat_name_claims_op("[OP] Guven"), "the tag");
+		CHECK(chat_name_claims_op("[op]Guven"), "in lower case");
+		CHECK(chat_name_claims_op("x[Op]"), "at the end");
+		CHECK(!chat_name_claims_op("Guven"), "a name");
+		CHECK(!chat_name_claims_op("OP"), "the word");
+		CHECK(!chat_name_claims_op("[OP"), "half of it");
+		CHECK(!chat_name_claims_op(""), "no name");
+	}
+
+	/* controls, DEL and invalid UTF-8 never reach the screen */
 	CASE("text-control-characters")
 	{
 		CHECK(clean(text, "a\tb\x1b" "c\x7f" "d\xe9", 64) == 8, "length %d", (int)strlen(text));
@@ -84,7 +156,7 @@ int main(int argc, char **argv)
 		CHECK(clean(text, "", 64) == 0, "'%s'", text);
 	}
 
-	/* typing and pasting: printable ASCII only, no further than a line holds */
+	/* typing and pasting: controls omitted, no further than a line holds */
 	CASE("append")
 	{
 		char line[CHAT_TEXT_SIZE] = "hi";
@@ -95,6 +167,59 @@ int main(int argc, char **argv)
 		source[200] = 0;
 		chat_text_append(line, source);
 		CHECK(strlen(line) == CHAT_TEXT_SIZE - 1, "length %d", (int)strlen(line));
+	}
+
+	CASE("ascii-fallback")
+	{
+		CHECK(!chat_ascii_line(text, "hello!") && !strcmp(text, "hello!"), "ASCII changed");
+		CHECK(chat_ascii_line(text, "Hi \xe4\xb8\xad\xf0\x9f\x98\x80\xe2\x9d\xa4\xef\xb8\x8f"), "not converted");
+		CHECK(!strcmp(text, "Hi ?:D<3"), "wrong legacy text: %s", text);
+	}
+	CASE("op-utf8")
+	{
+		long taken;
+
+		memset(source, 'a', 57);
+		strcpy(source + 57, "\xf0\x9f\x98\x80" "ab");
+		taken = chat_op_line(text, sizeof(text), source);
+		CHECK(taken == 57 && strlen(text) == 62, "partial character");
+		chat_op_line(text, sizeof(text), source + taken);
+		CHECK(!strcmp(text, "[OP] \xf0\x9f\x98\x80" "ab"), "lost next character");
+	}
+	CASE("text-utf8")
+	{
+		char const mixed[] = "go \xe4\xb8\xad\xe6\x96\x87\xf0\xa0\x80\x80";
+		char line[CHAT_TEXT_SIZE] = "";
+
+		CHECK(clean(text, mixed, sizeof(mixed)) == sizeof(mixed) - 1 && !strcmp(text, mixed), "%s", text);
+		CHECK(clean(text, "\xed\xa0\x80\xc0\xaf\xe4\xb8", 7) == 7 && !strcmp(text, "???????"), "%s", text);
+		chat_text_append(line, mixed);
+		CHECK(!strcmp(line, mixed), "%s", line);
+	}
+
+	CASE("text-utf8-bounds")
+	{
+		char line[CHAT_TEXT_SIZE + 4];
+		char const character[] = "\xe4\xb8\xad";
+
+		memset(source, 'x', CHAT_TEXT_SIZE - 2);
+		memcpy(source + CHAT_TEXT_SIZE - 2, character, sizeof(character));
+		CHECK(clean(line, source, CHAT_TEXT_SIZE + 2) == CHAT_TEXT_SIZE - 2, "%s", line);
+		chat_text_append(line, character);
+		CHECK(strlen(line) == CHAT_TEXT_SIZE - 2, "%s", line);
+		memset(source, 'x', CHAT_TEXT_SIZE - 4);
+		memcpy(source + CHAT_TEXT_SIZE - 4, character, sizeof(character));
+		CHECK(clean(line, source, CHAT_TEXT_SIZE) == CHAT_TEXT_SIZE - 1, "%s", line);
+		CHECK(!strcmp(line + CHAT_TEXT_SIZE - 4, character), "%s", line);
+	}
+
+	CASE("text-utf8-filter")
+	{
+		char line[] = "\xe4\xb8\xad" "a" "\xe6\x96\x87";
+		unsigned char marked[] = { 1, 1, 0 };
+
+		chat_filter_star(line, marked, sizeof(line));
+		CHECK(!strcmp(line, "**\xe6\x96\x87"), "%s", line);
 	}
 
 	/* CHAT_BURST lines at once, then one a period */
@@ -432,8 +557,28 @@ int main(int argc, char **argv)
 			CHECK(!chat_text_has_link(lines[index]), "a link: '%s'", lines[index]);
 	}
 
-	/* the host's settings: no chat refuses every line; links refused unless
-	allowed */
+	CASE("join-settings")
+	{
+		struct distributed_chat_config config = { 0 };
+		char const *reason = chat_refused(chat_config_flags(), "");
+		CHECK(reason && !strcmp(reason, "Waiting for host chat settings"), "opening chat before settings arrive");
+		reason = chat_refused(chat_config_flags(), "hello");
+		CHECK(reason && !strcmp(reason, "Waiting for host chat settings"), "sending before settings arrive");
+
+		chat_off_noticed = TRUE;
+		network_chat_handle_config(&config, TRUE);
+		reason = chat_refused(chat_config_flags(), "");
+		CHECK(reason && !strcmp(reason, "Text chat is off in this game"), "host explicitly disabled chat");
+		CHECK(!chat_off_noticed, "waiting notice suppressed the confirmed off notice");
+		config.flags = FLAG(_chat_config_allowed_bit);
+		network_chat_handle_config(&config, TRUE);
+		CHECK(!chat_refused(chat_config_flags(), "") && !chat_refused(chat_config_flags(), "hello"),
+			"enabled host blocked chat");
+		connection = _game_connection_network_server;
+		chat_config.known = FALSE;
+		CHECK(!chat_refused(chat_config_flags(), "hello"), "host waited for its own settings");
+	}
+	/* the host's settings: no chat refuses every line; links refused unless allowed */
 	CASE("refused")
 	{
 		byte on = (byte)FLAG(_chat_config_allowed_bit);
@@ -444,6 +589,27 @@ int main(int argc, char **argv)
 		CHECK(chat_refused(on, "hello") == NULL, "a line refused with the chat on");
 		CHECK(chat_refused(on, "see discord.gg/x") != NULL, "a link taken where links are refused");
 		CHECK(chat_refused(links, "see discord.gg/x") == NULL, "a link refused where links are allowed");
+	}
+
+	/* the server's word filter: its modes and levels as server.chat_filter*
+	spell them (in either case; anything else off), and a line's marked
+	characters starred, its spaces kept */
+	CASE("filter")
+	{
+		char line[] = "you are a bad word ok";
+		unsigned char marked[sizeof(line)] = { 0 };
+		long index;
+
+		CHECK(chat_filter_mode("censor") == _chat_filter_censor && chat_filter_mode("BLOCK") == _chat_filter_block &&
+			chat_filter_mode("off") == _chat_filter_off && chat_filter_mode("nonsense") == _chat_filter_off &&
+			chat_filter_mode(NULL) == _chat_filter_off, "the modes");
+		CHECK(chat_filter_level("mild") == _text_filter_mild && chat_filter_level("Strong") == _text_filter_strong &&
+			chat_filter_level("severe") == _text_filter_severe && chat_filter_level("off") == _text_filter_off &&
+			chat_filter_level("") == _text_filter_off, "the levels");
+		for (index = 10; index < 18; index++)
+			marked[index] = 1;
+		chat_filter_star(line, marked, (long)sizeof(line));
+		CHECK(!strcmp(line, "you are a *** **** ok"), "'%s'", line);
 	}
 
 	/* the on-screen keyboard's characters: a letter in capitals with shift,

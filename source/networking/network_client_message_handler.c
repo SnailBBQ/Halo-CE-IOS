@@ -199,6 +199,7 @@ symbols in this file:
 #include "networking/network_client_manager.h"
 #include "networking/network_client_message_handler.h"
 #include "networking/network_game_manager.h"
+#include "network_preview.h" /* port: port/linux/game/network_preview.c */
 #include "networking/network_messages.h"
 
 /* port/linux/game/network_distributed.c's */
@@ -480,6 +481,13 @@ boolean network_game_client_handle_message(
 	if (GET_MESSAGE_FLAGS(*message))
 	{
 		network_event("client received client message with invalid flags");
+	}
+	/* port: only a solicited preview can update the menu, never game state */
+	else if (message_type == _message_type_packet && network_connection_last_read_was_unreliable() &&
+		((byte *)message)[message_size - 1] == _message_server_preview)
+	{
+		network_preview_receive(client, source_address, message, message_size);
+		return TRUE;
 	}
 	/* port: the host sends every message of the game over its connection,
 	only its advertisement and its answer to a ping in datagrams (and the
@@ -795,7 +803,7 @@ static boolean network_game_client_handle_message_server_game_advertise(
 		{
 			if (transport_is_nonce(&advertisement, TRANSPORT_NONCE_LENGTH))
 			{
-				network_game_client_new_advertised_game(client, &advertisement);
+				network_game_client_new_advertised_game(client, &advertisement, source_address); /* port: preview */
 			}
 		}
 		else
@@ -949,6 +957,15 @@ static boolean network_game_client_handle_message_server_machine_rejected(
 piece is in */
 static struct network_game network_game_client_settings_staging;
 static long network_game_client_settings_staging_size = 0;
+static long network_game_client_settings_staging_total = 0; /* port: pin a fragmented layout */
+
+/* port: the record may be incomplete when its connection is disposed. */
+void network_game_client_reset_settings_staging(void)
+{
+	csmemset(&network_game_client_settings_staging, 0, sizeof(network_game_client_settings_staging));
+	network_game_client_settings_staging_size = 0;
+	network_game_client_settings_staging_total = 0;
+}
 
 static boolean network_game_client_receive_game_settings_piece(
 	struct network_game_client *client,
@@ -956,9 +973,10 @@ static boolean network_game_client_receive_game_settings_piece(
 {
 	boolean result = TRUE;
 
-	if (piece->total_size != sizeof(network_game_client_settings_staging) ||
+	if (piece->total_size != sizeof(network_game_client_settings_staging) || /* port: one complete versioned record */
+		!piece->length ||
 		piece->length > sizeof(piece->data) ||
-		piece->offset + piece->length > sizeof(network_game_client_settings_staging))
+		piece->offset + piece->length > piece->total_size)
 	{
 		network_event("got a message_server_game_settings_update piece for a different game layout");
 		network_game_client_settings_staging_size = 0;
@@ -969,9 +987,13 @@ static boolean network_game_client_receive_game_settings_piece(
 		/* each record is sent in order from its start, over a stream */
 		if (piece->offset == 0)
 		{
+			/* port: never retain bytes from the preceding settings record. */
+			csmemset(&network_game_client_settings_staging, 0, sizeof(network_game_client_settings_staging));
+			network_game_client_settings_staging_total = piece->total_size;
 			network_game_client_settings_staging_size = 0;
 		}
-		if (piece->offset != network_game_client_settings_staging_size)
+		if (piece->offset != network_game_client_settings_staging_size ||
+			piece->total_size != network_game_client_settings_staging_total)
 		{
 			network_event("got a message_server_game_settings_update piece out of order; waiting for the next record");
 			network_game_client_settings_staging_size = 0;
@@ -986,7 +1008,10 @@ static boolean network_game_client_receive_game_settings_piece(
 			if (network_game_client_settings_staging_size == piece->total_size)
 			{
 				network_game_client_settings_staging_size = 0;
-				result = network_game_client_game_settings_updated(client, &network_game_client_settings_staging);
+				/* port: validate the bounded name before any string consumers. */
+				result = memchr(network_game_client_settings_staging.map.name, 0,
+					sizeof(network_game_client_settings_staging.map.name)) != NULL &&
+					network_game_client_game_settings_updated(client, &network_game_client_settings_staging);
 				if (!result)
 				{
 					network_event("network_game_client_game_settings_updated() failed");

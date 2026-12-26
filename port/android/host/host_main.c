@@ -20,6 +20,7 @@ that runs here.
 */
 
 #include "host.h"
+#include "host_mcc_memory.h"
 #include "tomlc17.h"
 
 #include <SDL3/SDL.h>
@@ -58,14 +59,15 @@ void host_log(int priority, const char *text)
 
 void host_fatal(const char *format, ...)
 {
-	char message[1024];
+	/* (room for host_memory_unavailable_reason's lines too) */
+	char message[2048];
 	va_list arguments;
 
 	va_start(arguments, format);
 	vsnprintf(message, sizeof(message), format, arguments);
 	va_end(arguments);
 	__android_log_write(ANDROID_LOG_FATAL, "halo", message);
-	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", message, NULL);
+	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OpenCE", message, NULL);
 	_exit(1);
 }
 
@@ -286,7 +288,7 @@ static uint32_t make_boot(const struct environment *environment)
 
 	if (!memory)
 		host_fatal("cannot allocate the guest's environment");
-	strcpy(strings, "halo");
+	strcpy(strings, "opence");
 	argv[0] = (uint32_t)(uintptr_t)strings;
 	argv[1] = 0;
 	strings += strlen(strings) + 1;
@@ -311,6 +313,18 @@ static uint32_t make_boot(const struct environment *environment)
 /* ---------- main */
 
 #define MAIN_STACK_SIZE (16 * 1024 * 1024)
+
+static void unpack_asset(const char *name)
+{
+	char path[600];
+	size_t size = 0;
+	void *data = SDL_LoadFile(name, &size);
+
+	snprintf(path, sizeof(path), "%s/%s", data_root, name);
+	if (!data || !SDL_SaveFile(path, data, size))
+		host_logf(HOST_LOG_ERROR, "cannot write %s: %s", path, SDL_GetError());
+	SDL_free(data);
+}
 
 /* the thread that runs the game: passes the display and its density, the
 time zone and the data and save folders to the guest through its
@@ -350,6 +364,7 @@ static void *game_main(void *unused)
 		(landscape) unless display.screen_width says otherwise (d3d8_gl.c) */
 		const SDL_DisplayMode *mode;
 		char width[16];
+		char refresh[16];
 
 		SDL_InitSubSystem(SDL_INIT_VIDEO);
 		mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
@@ -361,6 +376,13 @@ static void *game_main(void *unused)
 			snprintf(width, sizeof(width), "%d", (480 * longer / shorter) & ~1);
 			environment_set(&environment, "HALO_DISPLAY_WIDTH", width);
 			host_logf(HOST_LOG_INFO, "display %dx%d: rendering %sx480", mode->w, mode->h, width);
+		}
+		if (mode)
+		{
+			/* display.max_fps's "twice the refresh rate" (sdl_platform.c):
+			the guest cannot ask SDL for the display mode */
+			snprintf(refresh, sizeof(refresh), "%g", mode->refresh_rate > 0.0f ? mode->refresh_rate : 60.0f);
+			environment_set(&environment, "HALO_DISPLAY_REFRESH", refresh);
 		}
 		{
 			/* dp for the touch controls (port/linux/src/touch_input.c): SDL
@@ -381,23 +403,18 @@ static void *game_main(void *unused)
 	/* internet play's MQTT brokers (network.brokers_file): the APK's list,
 	written beside config.toml at each start, as a desktop update replaces
 	the file beside its game */
-	{
-		size_t brokers_size = 0;
-		void *brokers = SDL_LoadFile("brokers.txt", &brokers_size);
-
-		snprintf(path, sizeof(path), "%s/brokers.txt", data_root);
-		if (!brokers || !SDL_SaveFile(path, brokers, brokers_size))
-			host_logf(HOST_LOG_ERROR, "cannot write %s: %s", path, SDL_GetError());
-		SDL_free(brokers);
-	}
+	unpack_asset("brokers.txt");
+	unpack_asset("talking-timer.bin");
+	unpack_asset("talking-timer-voice-LICENSE.txt");
 	snprintf(path, sizeof(path), "%s/config.toml", data_root);
 
-	image = SDL_LoadFile("halo_guest.elf", &image_size);
+	image = SDL_LoadFile("opence_guest.elf", &image_size);
 	if (!image)
 		host_fatal("cannot read the game image from the APK: %s", SDL_GetError());
 	if (host_load_image(image, image_size) != 0)
 	{
 		FILE *report;
+		char reason[700];
 
 		if (!host_memory_fixed_unavailable())
 			host_fatal("cannot load the game image; see logcat (tag \"halo\") for details");
@@ -407,9 +424,12 @@ static void *game_main(void *unused)
 		host_memory_report_low_mappings(report);
 		if (report)
 			fclose(report);
-		host_fatal("The game cannot start: the memory it needs at 0x80000000 is taken by Android's "
-			"Java runtime on this device.\n\nRestarting the device may help. Please report it with "
-			"memory_map.txt from\n%s\n(or adb logcat -s halo).", data_root);
+		/* (the reason on the screen itself: a screenshot of it is often all
+		a report has, and Android/data cannot be opened on newer devices) */
+		host_memory_unavailable_reason(reason, sizeof(reason));
+		host_fatal("The game cannot start: the memory it needs at 0x80000000 is in use on this device.\n\n"
+			"%s\n\nRestarting the device may help. Please report it with a screenshot of this message "
+			"(or memory_map.txt from %s).", reason, data_root);
 	}
 	SDL_free(image);
 
@@ -447,6 +467,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved)
 	(void)vm;
 	(void)reserved;
 	host_memory_reserve_early();
+	/* MCC must reserve before the guest and renderer make allocations. */
+	host_mcc_memory_initialize();
 	return JNI_VERSION_1_6;
 }
 
@@ -454,7 +476,7 @@ int main(int argc, char *argv[])
 {
 	(void)argc;
 	(void)argv;
-	host_logf(HOST_LOG_INFO, "Halo for Android starting");
+	host_logf(HOST_LOG_INFO, "OpenCE for Android starting");
 	host_install_signal_handlers();
 	if (host_native_thread_create(game_main, NULL, MAIN_STACK_SIZE) != 0)
 		host_fatal("cannot start the game thread");

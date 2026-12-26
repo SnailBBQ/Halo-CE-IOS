@@ -40,7 +40,7 @@ def graph(release=False, emcc="/opt/emsdk/upstream/emscripten/emcc"):
     sln = SimpleNamespace(build_dir=Path("build"), web_emcc=emcc, port_release=release, port_profile=False,
                           compiler_launcher=None)
     web_build.generate_web_build(ninja_syntax.Writer(out), sln)
-    return re.sub(r" \$\n +", " ", out.getvalue())
+    return re.sub(r" \$\n +", " ", out.getvalue()).replace("\\", "/")
 
 
 def compile_flags(text, source):
@@ -131,8 +131,11 @@ def test_the_memory_layout_agrees_with_the_sources():
                       r"(0x[0-9A-Fa-f]+)", platform, re.S)
     assert sizes, "platform.h gives the web build the 128 MB window"
     assert web_build.WEB_MEMORY_BYTES == base + int(sizes.group(1), 16)
-    main = (ROOT / "port/web/src/web_main.c").read_text()
-    assert int(re.search(r"#define WEB_HEAP_LIMIT (0x[0-9A-Fa-f]+)", main).group(1), 16) == base
+    memory = (ROOT / "port/web/src/web_memory.h").read_text()
+    assert "#define WEB_HEAP_LIMIT CUSTOM_EDITION_TAG_CACHE_ADDRESS" in memory
+    formats = (ROOT / "port/linux/game/cache_file_formats.h").read_text()
+    ce = int(re.search(r"#define CUSTOM_EDITION_TAG_CACHE_ADDRESS (0x[0-9A-Fa-f]+)", formats).group(1), 16)
+    assert ce < 0x42000000 < 0x74000000 < base
     app = (ROOT / "port/web/site/app.js").read_text()
     assert int(re.search(r"const WEB_MEMORY_BYTES = (0x[0-9A-Fa-f]+)", app).group(1), 16) == web_build.WEB_MEMORY_BYTES
 
@@ -158,15 +161,24 @@ def test_version_json_names_the_build_and_its_files(tmp_path, monkeypatch):
     (site / "icons" / "icon.png").write_bytes(b"png")
     (site / ".nojekyll").write_text("")
     monkeypatch.setenv("HALO_BUILD_NUMBER", "321")
+    monkeypatch.setenv("HALO_BUILD_VERSION", "1.0.9")
     monkeypatch.setenv("GITHUB_SHA", "0123abc")
     version = stamp_version.stamp(site / "version.json", [site / "halo.js", site / "icons" / "icon.png",
                                                           site / ".nojekyll"], "release")
     written = json.loads((site / "version.json").read_text())
     assert written == version
+    assert written["release"] == "1.0.9"
     assert written["build"] == 321 and written["commit"] == "0123abc" and written["flavor"] == "release"
     assert written["files"] == ["halo.js", "icons/icon.png"]
     limits = (ROOT / "port/linux/include/halo_port_limits.h").read_text()
     assert written["network_version"] == int(re.search(r"HALO_PORT_NETWORK_VERSION (\d+)", limits).group(1))
+    assert written["network_version_min"] == max(int(re.search(rf"HALO_PORT_NETWORK_VERSION_{name} (\d+)", limits).group(1))
+                                                 for name in ("OLDEST", "OLDEST_MCC"))
+    monkeypatch.setenv("HALO_BUILD_VERSION", "1.0.9a")
+    hotfix = stamp_version.stamp(site / "version.json", [site / "halo.js", site / "icons" / "icon.png",
+                                                         site / ".nojekyll"], "release")
+    assert hotfix["version"] != written["version"]
+    monkeypatch.setenv("HALO_BUILD_VERSION", "1.0.9")
     (site / "halo.js").write_text("js changed")
     again = stamp_version.stamp(site / "version.json", [site / "halo.js", site / "icons" / "icon.png"], "release")
     assert again["version"] != written["version"]

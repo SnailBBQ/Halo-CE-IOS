@@ -34,6 +34,11 @@ the SDK headers are read, exactly as game code sees them. */
 /* prints "halo-linux: <message>" to stderr */
 void platform_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
+/* opens the url in the system's browser (a Discord link's page: player_link.c);
+in the web build, the page offers it to be opened (a page may open a tab only
+when it is clicked) */
+void platform_open_url(const char *url);
+
 /* reports an SDK entry point the Linux port does not implement, once per
 name; the caller then behaves as a failing or empty call */
 void platform_unimplemented(const char *name);
@@ -98,8 +103,7 @@ host path below the data root. Components are matched case-insensitively
 against what exists on disk, as the Xbox file system is case-insensitive. */
 void platform_translate_path(const char *xbox_path, char *host_path, unsigned long host_path_size);
 const char *platform_data_root(void);
-/* the Halo Custom Edition install the Xbox drive h:\ is (paths.custom_edition),
-or "" when none is set or it has no maps folder */
+/* the configured or detected Halo Custom Edition install (h:\), or "" */
 const char *platform_custom_edition_root(void);
 /* on the desktop, when the data root has no maps folder: offers to copy it
 out of an Xbox disc image into destination (sdl_platform.c), and quits if
@@ -178,6 +182,7 @@ void *halo_custom_edition_tag_cache(void);
 /* which textures hold their channels where Halo PC keeps them
 (xbox_textures.c; also declared for the game there) */
 void halo_custom_edition_texels_channels(const void *texels, unsigned char channel_order);
+void halo_custom_edition_texels_register(const void *texels, unsigned char channel_order, int normalized);
 void halo_custom_edition_texels_forget(void);
 
 /* ---------- guest memory write tracking (memory_watch.c)

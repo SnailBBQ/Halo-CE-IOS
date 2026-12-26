@@ -5,7 +5,11 @@ OBJECTS.C
 /* ---------- headers */
 
 #include "cseries.h"
+#include "infection.h" /* port: port/linux/game/infection.c */
+#include "headhunter.h" /* port: port/linux/game/headhunter.c */
 #include "objects.h"
+#include "mcc_object_names.h" /* port: port/linux/game/mcc_object_names.c */
+#include "mcc_objects.h" /* port: port/linux/game/mcc_objects.c */
 #include "coop_pickups.h" /* port: the host's extra campaign pickups */
 #include "coop_vehicles.h" /* port: the host's extra campaign vehicles */
 
@@ -56,8 +60,9 @@ OBJECTS.C
 #include "sound/game_sound.h"
 #include "structures/structure_bsp_definitions.h"
 #include "units/units.h"
+#include "units/bipeds.h" /* port: vehicle riding */
 /* port: object_bounds_cache.c's */
-void object_bounds_cache_update(long object_index, real_point3d const *center, real radius);
+void object_bounds_cache_update(long object_index, short type, real_point3d const *center, real radius);
 /* port: port/linux/game/first_person_legs.c's */
 void first_person_legs_reset(void);
 
@@ -95,6 +100,20 @@ index, which reads no function: 0 */
 (object)->object.incoming_function_values[(index)-1])
 
 #define OBJECT_FRAME_INDEX_GET(object_index) ((object_index) + game_time_get())
+
+/* port: set while a frame is drawn, so a function read for the picture is
+the tick's value moved into the frame */
+static int object_function_render_depth = 0;
+
+static real object_function_addition(
+	struct object_datum *object,
+	struct object_function_definition *function,
+	real huh,
+	real const *incoming,
+	real const *outgoing,
+	boolean *active);
+static real object_function_wrap(
+	real value);
 
 /* ---------- structures */
 
@@ -139,6 +158,23 @@ struct dump_datum
 	short dead_count;
 	short outside_map_count;
 	short at_rest_count;
+};
+
+/* port: the incoming values an object's functions were last computed from
+(object_compute_function_values), from which its picture's values are made
+(object_function_values_for_render). By the time a frame is drawn, an
+invisible weapon has written its own values into its parent's (as the
+original does, after the parent's functions are computed:
+weapon_export_function_values, a vehicle's gun), and read as the parent's
+own they put the gun's values into the picture: a warthog's headlights, a
+function of its driver's seat power, read its gun's illumination and went
+dark. Not in the game state: an entry is an object's only while its index
+is, and none is kept across a map's start or a game state's load
+(object_function_inputs_forget). */
+struct object_function_inputs
+{
+	long object_index;
+	real values[NUMBER_OF_INCOMING_OBJECT_FUNCTIONS];
 };
 
 /* ---------- prototypes */
@@ -199,6 +235,8 @@ static const struct object_memory_release_function object_memory_release_procs[3
 static long *object_name_list = NULL;
 static struct memory_pool *object_memory_pool = NULL;
 static struct object_globals *object_globals = NULL;
+/* port: (by the object's absolute index) */
+static struct object_function_inputs object_function_inputs[MAXIMUM_OBJECTS_PER_MAP];
 
 boolean debug_objects_names;
 boolean debug_objects_pathfinding_spheres;
@@ -252,6 +290,13 @@ long cluster_get_next_collideable_object(
 	return cluster_partition_get_next_datum(
 		&collideable_object_cluster_partition,
 		reference_index);
+}
+
+/* port: (object_bounds_cache.c's lists of a cluster's objects) */
+unsigned long cluster_port_collideable_object_changes(
+	short cluster_index)
+{
+	return cluster_partition_port_cluster_changes(&collideable_object_cluster_partition, cluster_index);
 }
 
 short object_get_next_cluster(
@@ -383,6 +428,9 @@ void object_set_object_index_for_name_index(
 	short name_index,
 	long object_index)
 {
+	/* port: expanded MCC names use a separate table. */
+	if (mcc_object_names_active()) { mcc_object_names_set(name_index, object_index); return; }
+
 	/* port: and one the name list holds (a map's count; retail has up to
 	448 names) */
 	if (VALID_INDEX(name_index, MIN(global_scenario_get()->object_names.count, MAXIMUM_OBJECT_NAMES_PER_SCENARIO)))
@@ -574,6 +622,14 @@ void objects_port_set_activating_cluster(
 	}
 	object_globals->pvs_activation_type = _pvs_activation_cluster;
 	object_globals->pvs_activation.cluster_index = cluster_index;
+}
+
+/* port: a scripted camera cluster belongs to one BSP. An object override
+resolves its cluster from the object after reconnection. */
+void objects_clear_activating_cluster(void)
+{
+	if (object_globals->pvs_activation_type == _pvs_activation_cluster)
+		object_pvs_clear();
 }
 
 void object_pvs_clear(void)
@@ -1048,6 +1104,8 @@ void objects_initialize(
 	{
 		object_header_data = game_state_data_new("object", MAXIMUM_OBJECTS_PER_MAP, sizeof(struct object_header_datum));
 		object_memory_pool = game_state_memory_pool_new("objects", OBJECT_MEMORY_POOL_SIZE);
+		/* port: (none in the editor, where riding never runs) */
+		vehicle_riding_objects_initialize();
 	}
 	else
 	{
@@ -1080,6 +1138,8 @@ void objects_initialize_for_new_map(
 	first_person_legs_reset();
 	
 	data_make_valid(object_header_data);
+	/* port: (zeroed for a new map only: a revert or a load brings them back with the bipeds' snapshots) */
+	vehicle_riding_objects_reset();
 	object_name_list_clear();
 
 	cluster_partition_make_valid(&collideable_object_cluster_partition);
@@ -1407,6 +1467,11 @@ void object_set_visibility(
 			object_connect_lights(object_index, TRUE, FALSE);
 		}
 	}
+	else if (!visible_flag && TEST_FLAG(object_header_get(object_index)->flags, _object_header_being_deleted_bit))
+	{
+		/* port: disconnect lights on model-less light objects when deleted */
+		object_connect_lights(object_index, TRUE, FALSE);
+	}
 
 	if (!visible_flag || object_definition->object.model.index!=NONE)
 	{
@@ -1440,6 +1505,27 @@ void object_get_velocities(
 	{
 		*angular_velocity = ultimate_parent->object.angular_velocity;
 	}
+
+	return;
+}
+
+/* port: the velocity of a point on an object: its ultimate parent's motion
+and spin (v + w x r about the parent's position, as physics.c works out its
+mass points' velocities), in world units a tick. For the sounds' Doppler
+effect (game_sound.c, sound_manager.c): a sound on a turning vehicle and the
+ear of whoever rides it move as their points do, and cancel. */
+void object_get_point_velocity(
+	long object_index,
+	real_point3d const *point,
+	real_vector3d *velocity)
+{
+	struct object_datum *ultimate_parent = object_get(object_get_ultimate_parent(object_index));
+	real_vector3d radius;
+	real_vector3d spin;
+
+	vector_from_points3d(&ultimate_parent->object.position, point, &radius);
+	cross_product3d(&ultimate_parent->object.angular_velocity, &radius, &spin);
+	add_vectors3d(&ultimate_parent->object.translational_velocity, &spin, velocity);
 
 	return;
 }
@@ -1549,6 +1635,96 @@ void object_permute_region(
 	return;
 }
 
+void object_functions_set_for_render(
+	boolean for_render)
+{
+	if (for_render)
+		object_function_render_depth++;
+	else if (object_function_render_depth > 0)
+		object_function_render_depth--;
+}
+
+void object_function_inputs_forget(
+	void)
+{
+	long index;
+
+	for (index = 0; index < MAXIMUM_OBJECTS_PER_MAP; index++)
+		object_function_inputs[index].object_index = NONE;
+}
+
+void object_function_values_for_render(
+	long object_index,
+	real values[NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS])
+{
+	struct object_datum *object = object_get(object_index);
+	struct object_definition *definition = object_definition_get(object->definition_index);
+	struct object_function_inputs const *inputs =
+		&object_function_inputs[DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index)];
+	/* port: the inputs the tick's values came from (object_function_inputs) */
+	real const *incoming = inputs->values;
+	/* port: where the picture is, between the previous tick (0) and this one
+	(1) (render_interpolation.c); 1 outside an interpolated frame (Smooth
+	Motion off), where the tick's own values are shown */
+	real fraction = render_interpolation_fraction();
+	short function_count = (short)MIN(
+		definition->object.functions.count,
+		NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS);
+	short function_index;
+	real huh;
+	real back;
+
+	csmemcpy(
+		values,
+		object->object.outgoing_function_values,
+		sizeof(object->object.outgoing_function_values));
+	if (!(fraction >= 0.0f) || !(fraction < 1.0f))
+		return;
+	/* port: none kept for this object (not computed since its index was
+	taken, or since a game state was loaded): the tick's own values */
+	if (inputs->object_index != object_index)
+		return;
+
+	back = 1.0f - fraction;
+	huh = (57 * DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index) + game_time_get()) * 0.033333335f;
+	for (function_index = 0; function_index < function_count; function_index++)
+	{
+		struct object_function_definition *function = TAG_BLOCK_GET_ELEMENT(
+			&definition->object.functions,
+			function_index,
+			struct object_function_definition);
+		boolean active;
+		real output;
+
+		/* port: an additive function steps by a whole tick: the picture
+		is that part of the step back from this tick's value. Anything else
+		is the function at the picture's moment. */
+		if (TEST_FLAG(function->flags, _object_function_clip_to_bounds_and_normalize))
+		{
+			output = object_function_addition(
+				object,
+				function,
+				huh,
+				incoming,
+				object->object.outgoing_function_values,
+				&active);
+			values[function_index] = object_function_wrap(
+				object->object.outgoing_function_values[function_index] - back * output);
+		}
+		else
+		{
+			output = object_function_addition(
+				object,
+				function,
+				huh - back * 0.033333335f,
+				incoming,
+				values,
+				&active);
+			values[function_index] = output;
+		}
+	}
+}
+
 boolean object_get_function_value(
 	long object_index,
 	short function_index,
@@ -1572,7 +1748,17 @@ boolean object_get_function_value(
 		it reads as off */
 		if (VALID_INDEX(function_index, NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS))
 		{
-			*value_reference = object->object.outgoing_function_values[function_index];
+			if (object_function_render_depth > 0)
+			{
+				real shown[NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS];
+
+				object_function_values_for_render(object_index, shown);
+				*value_reference = shown[function_index];
+			}
+			else
+			{
+				*value_reference = object->object.outgoing_function_values[function_index];
+			}
 
 			result = TEST_FLAG(object->object.functions_active_flags, function_index);
 		}
@@ -1669,6 +1855,9 @@ short objects_in_clusters_by_indices(
 long object_index_from_name_index(
 	short name_index)
 {
+	/* port: expanded MCC names use a separate table. */
+	if (mcc_object_names_active()) return mcc_object_names_get(name_index);
+
 	return name_index>=0 && name_index<MAXIMUM_OBJECT_NAMES_PER_SCENARIO ? object_name_list[name_index] : NONE;
 }
 
@@ -1804,7 +1993,11 @@ static void object_delete_initial_recursive(
 	network_objects.c's distributed_client_delete) */
 	if (game_engine_running() && object->object.type == _object_type_weapon && !network_objects_client_deleting())
 	{
-		match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 829, !(weapon_is_flag(object_index)));
+		/* port: (but an Infection zombie's skull: infection.c, or a
+		Headhunter skull on the ground: headhunter.c) */
+		match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 829,
+			!weapon_is_flag(object_index) || infection_can_delete_skull(object_index) ||
+			headhunter_can_delete_skull(object_index));
 	}
 	
 	if (object->object.first_child_object_index!=NONE)
@@ -1824,6 +2017,7 @@ static void object_delete_initial_recursive(
 
 	object_set_visibility(object_index, FALSE);
 	object_name_list_delete(object_index);
+	light_delete_all_for_object(object_index);
 
 	return;
 }
@@ -2954,7 +3148,7 @@ void object_compute_node_matrices(
 		object->object.bounding_sphere_radius *= object->object.scale;
 	}
 	/* port: (and in the packed copy collision reads: object_bounds_cache.c) */
-	object_bounds_cache_update(object_index, &object->object.bounding_sphere_center, object->object.bounding_sphere_radius);
+	object_bounds_cache_update(object_index, object->object.type, &object->object.bounding_sphere_center, object->object.bounding_sphere_radius);
 
 	return;
 }
@@ -3343,6 +3537,8 @@ static void attachments_new(
 			if (attachment_index!=NONE)
 			{
 				SET_FLAG(object->object.flags, _object_has_attached_lights_bit, TRUE);
+				/* port: recompute attached light transforms when light-bearing objects move */
+				SET_FLAG(object->object.flags, _object_dynamic_lighting_recompute_bit, TRUE);
 			}
 			break;
 		case _object_attachment_type_looping_sound:
@@ -3418,6 +3614,14 @@ void object_set_position(
 	object_compute_node_matrices(object_index);
 	object_reconnect_to_map(object_index, NULL);
 
+	/* port: reconnect attached lights when moving objects */
+	if (TEST_FLAG(object->object.flags, _object_has_attached_lights_bit) &&
+		(!TEST_FLAG(object->object.flags, _object_invisible_bit) ||
+		 object_definition_get(object->definition_index)->object.model.index==NONE))
+	{
+		object_connect_lights(object_index, TRUE, TRUE);
+	}
+
 	return;
 }
 
@@ -3435,13 +3639,25 @@ void object_translate(
 
 	object_disconnect_from_map(object_index);
 	object->object.position = *new_position;
+	object_compute_node_matrices(object_index);
 	object_reconnect_to_map(object_index, new_location);
+
+	/* port: reconnect attached lights when translating objects */
+	if (TEST_FLAG(object->object.flags, _object_has_attached_lights_bit) &&
+		(!TEST_FLAG(object->object.flags, _object_invisible_bit) ||
+		 object_definition_get(object->definition_index)->object.model.index==NONE))
+	{
+		object_connect_lights(object_index, TRUE, TRUE);
+	}
 
 	return;
 }
 
-long object_new(
-	struct object_placement_data *data)
+/* port: keep the placement index local to this creation. An attachment
+created inside it has no scenery placement of its own. */
+static long object_new_internal(
+	struct object_placement_data *data,
+	short scenery_index)
 {
 	long object_index = NONE;
 	long definition_index = data->definition_index;
@@ -3633,6 +3849,10 @@ long object_new(
 
 				object_choose_random_change_colors(object_index, data->change_colors);
 				object_choose_random_region_permutations(object_index);
+				/* port: keep the usual random draws, then restore the placement
+				before its nodes, collision and attachments use the new object. */
+				if (scenery_index != NONE)
+					network_objects_preserve_scenery_permutations(scenery_index, object_index);
 				object_initialize_vitality(object_index, NULL, NULL);
 				object_compute_node_matrices(object_index);
 				object_reconnect_to_map(object_index, NULL);
@@ -3704,6 +3924,12 @@ long object_new(
 	return object_index;
 }
 
+/* port: an object created outside scenario placement has no scenery index. */
+long object_new(
+	struct object_placement_data *data)
+{
+	return object_new_internal(data, NONE);
+}
 
 void object_attach_to_node(
 	long parent_object_index,
@@ -3843,6 +4069,9 @@ static boolean object_update(
 	boolean result = TRUE;
 	if (!TEST_FLAG(header->flags, _object_header_do_not_update_bit))
 	{
+		/* port: (vehicle_riding.c) */
+		object_count_update(object_index);
+
 		if (TEST_FLAG(object->object.flags, _object_garbage_bit))
 		{
 			++object_globals->active_garbage_object_count;
@@ -3882,6 +4111,7 @@ static boolean object_update(
 		object_compute_change_colors(object_index);
 
 		if (
+			!TEST_FLAG(header->flags, _object_header_being_deleted_bit) &&
 			TEST_FLAG(object->object.flags, _object_dynamic_lighting_recompute_bit) &&
 			(
 				!TEST_FLAG(object->object.flags, _object_invisible_bit) ||
@@ -3935,7 +4165,8 @@ void object_compute_node_matrices_recursive(
 
 long object_new_from_scenario(
 	struct scenario_object_datum *scenario_object,
-	struct tag_block *palette)
+	struct tag_block *palette,
+	short scenery_index) /* port: the placement survives a BSP switch */
 {
 	struct object_placement_data placement_data;
 	
@@ -3960,6 +4191,9 @@ long object_new_from_scenario(
 
 			if (definition_index!=NONE)
 			{
+				/* port: suppress stock scenario objects deleted or cleared by a Forge sidecar */
+				if (forge_sidecar_should_skip_scenario_object(scenario_object, palette))
+					return NONE;
 				object_placement_data_new(&placement_data, definition_index, NONE);
 				placement_data.position = scenario_object->position;
 				vectors3d_from_euler_angles3d(
@@ -3968,7 +4202,7 @@ long object_new_from_scenario(
 					&scenario_object->rotation);
 				placement_data.variant_number = scenario_object->variant_number;
 				
-				result = object_new(&placement_data);
+				result = object_new_internal(&placement_data, scenery_index); /* port: NONE except for automatic scenery */
 				if (result!=NONE)
 				{
 					object_type_place(result, scenario_object);
@@ -4066,7 +4300,8 @@ long object_new_by_name(
 
 	return object_new_from_scenario(
 		object,
-		palette);
+		palette,
+		NONE); /* port: scripted creation */
 }
 
 void objects_scripting_attach(
@@ -4526,28 +4761,12 @@ void objects_update(
 			cluster_count);
 	}
 
-	object_header = (struct object_header_datum *)object_header_data->data;
-	for (i = 0; i<object_header_data->count; ++object_header)
-	{
-		if (object_header->identifier)
-		{
-			if (TEST_FLAG(object_header->flags, _object_header_active_bit) &&
-				!TEST_FLAG(object_header->flags, _object_header_being_created_bit))
-			{
-				long object_index = DATUM_INDEX_NEW(i, object_header->identifier);
-				match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 416, object_get(object_index)->object.parent_object_index==NONE);
-				match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 417, object_get(object_index)->object.next_object_index==NONE);
-			
-				if (!dont_update_object ||
-					TEST_FLAG(_object_mask_unit, object_header->type) &&
-					unit_get(object_index)->unit.player_index!=NONE)
-				{
-					object_update(object_index);
-				}
-			}
-		}
-		++i;
-	}
+	/* port: the vehicles' touches of riders are kept for this tick's riders
+	alone (vehicle_riding.c): one whose own tick never comes takes none into
+	the next */
+	vehicle_riding_contacts_clear();
+	/* port: the main loop, riders last (objects_update_passes) */
+	objects_update_passes(dont_update_object, object_update_deferred, object_update);
 
 	object_header = (struct object_header_datum *)object_header_data->data;
 	for (i = 0; i<object_header_data->count; ++object_header)
@@ -4608,7 +4827,12 @@ static void object_connect_lights(
 	boolean disconnect,
 	boolean reconnect)
 {
+	struct object_header_datum *header = object_header_get(object_index);
 	struct object_datum *object = object_get(object_index);
+
+	/* port: do not reconnect lights for an object already marked for deletion */
+	if (header && TEST_FLAG(header->flags, _object_header_being_deleted_bit))
+		reconnect = FALSE;
 
 	if (TEST_FLAG(object->object.flags, _object_has_attached_lights_bit))
 	{
@@ -4655,6 +4879,9 @@ static void object_name_list_free(
 static void object_name_list_clear(
 	void)
 {
+	/* port: clear MCC state on every new map and restart. */
+	if (mcc_object_names_active()) mcc_object_names_clear();
+
 	memset(object_name_list, NONE, MAXIMUM_OBJECT_NAMES_PER_SCENARIO * sizeof(*object_name_list));
 
 	return;
@@ -4665,6 +4892,9 @@ static void object_name_list_new(
 	short name_index)
 {
 	struct object_datum *object = object_get(object_index);
+
+	/* port: extended indices must not enter the legacy table. */
+	if (mcc_object_names_active()) { mcc_object_names_claim(name_index, object_index); return; }
 
 	match_assert(
 		"c:\\halo\\SOURCE\\objects\\objects.c",
@@ -4710,6 +4940,9 @@ void object_claim_scenario_name(
 	long object_index,
 	short name_index)
 {
+	/* port: expanded MCC names preserve the same first-owner rule. */
+	if (mcc_object_names_active()) { mcc_object_names_claim(name_index, object_index); return; }
+
 	if (object_index == NONE ||
 		!VALID_INDEX(name_index, MIN(global_scenario_get()->object_names.count, MAXIMUM_OBJECT_NAMES_PER_SCENARIO)) ||
 		object_name_list[name_index] != NONE)
@@ -4725,6 +4958,9 @@ static void object_name_list_delete(
 	long object_index)
 {
 	struct object_datum *object = object_get(object_index);
+
+	/* port: MCC also clears aliases outside the legacy name range. */
+	if (mcc_object_names_active()) { mcc_object_names_delete(object_index); return; }
 
 	if (object->object.name_index!=NONE)
 	{
@@ -4749,6 +4985,9 @@ static void object_name_list_delete(
 static long object_name_list_lookup(
 	short name_index)
 {
+	/* port: expanded MCC names use a separate table. */
+	if (mcc_object_names_active()) return mcc_object_names_get(name_index);
+
 	return VALID_INDEX(name_index, MAXIMUM_OBJECT_NAMES_PER_SCENARIO) ? object_name_list[name_index] : NONE;
 }
 
@@ -5085,6 +5324,9 @@ static void attachments_delete(
 		}
 	}
 
+	/* port: also delete any unattached lights owned by this object */
+	light_delete_all_for_object(object_index);
+
 	return;
 }
 
@@ -5185,6 +5427,151 @@ static void object_delete_recursive(
 	return;
 }
 
+static real object_function_input_value(
+	real const *incoming,
+	real const *outgoing,
+	short index)
+{
+	if ((unsigned long)(index - 1) >=
+		(unsigned long)(NUMBER_OF_INCOMING_OBJECT_FUNCTIONS + NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS))
+		return 0.0f;
+	if (index >= NUMBER_OF_INCOMING_OBJECT_FUNCTIONS + 1)
+		return outgoing[index - NUMBER_OF_INCOMING_OBJECT_FUNCTIONS - 1];
+	return incoming[index - 1];
+}
+
+static real object_function_wrap(
+	real value)
+{
+	value -= (real)floor((double)value);
+	if (!(value >= 0.0f))
+		value += 1.0f;
+	return value;
+}
+
+/* port: the original's loop body, as one function, so that the picture's
+values (object_function_values_for_render) are found as the tick's are: what
+one tick stores, before an additive function folds it into the value it
+already held. `outgoing` is the functions already computed. */
+static real object_function_addition(
+	struct object_datum *object,
+	struct object_function_definition *function,
+	real huh,
+	real const *incoming,
+	real const *outgoing,
+	boolean *active)
+{
+	real value;
+	real output;
+	boolean function_is_active = TRUE;
+	real period = function->runtime_one_over_period;
+
+	if (function->scale_period_by_function_index)
+	{
+		real function_value = object_function_input_value(
+			incoming,
+			outgoing,
+			function->scale_period_by_function_index);
+
+		if (function_value > 0.f)
+			period = period / function_value;
+	}
+
+	value = periodic_function_evaluate(function->function_type, huh * period);
+
+	if (function->scale_function_by_function_index)
+	{
+		value *= object_function_input_value(
+			incoming,
+			outgoing,
+			function->scale_function_by_function_index);
+	}
+
+	if (TEST_FLAG(function->flags, _object_function_invert_function_bit))
+		value = 1.f - value;
+
+	if (function->wobble_magnitude != 0.f)
+	{
+		real val = periodic_function_evaluate(
+			function->wobble_function_type,
+			huh * function->wobble_period);
+
+		value += (2.f * function->wobble_magnitude * (val - 0.5f));
+	}
+
+	if (function->square_wave_threshold != 0.f)
+		value = value > function->square_wave_threshold ? 1.f : 0.f;
+
+	if (function->step_count > 1)
+	{
+		real floor_value = floor(function->step_count * value);
+
+		value = floor_value * function->runtime_reciprocal_step_count;
+	}
+
+	if (function->runtime_reciprocal_sawtooth_count > 0.f)
+		value = fmod(value, function->runtime_reciprocal_sawtooth_count);
+
+	if (function->add_function_index)
+	{
+		value += object_function_input_value(incoming, outgoing, function->add_function_index);
+		value = MIN(value, 1.f);
+	}
+
+	if (function->scale_result_by_function_index)
+	{
+		value *= object_function_input_value(
+			incoming,
+			outgoing,
+			function->scale_result_by_function_index);
+	}
+
+	output = transition_function_evaluate(function->map_result_to_transition_function, value);
+
+	if (function->scale_by > 0.f)
+		output *= function->scale_by;
+
+	if (function->bounds_mode == _object_function_scale_to_fit_bounds)
+	{
+		output *= (function->upper_bound - function->lower_bound);
+		output += function->lower_bound;
+
+		if (function->lower_bound + _real_epsilon >= output)
+		{
+			function_is_active = TEST_FLAG(
+				function->flags,
+				_object_function_does_not_deactivate_below_lower_bound_bit);
+		}
+	}
+	else
+	{
+		if (function->lower_bound + _real_epsilon >= output)
+		{
+			output = function->lower_bound;
+			function_is_active = TEST_FLAG(
+				function->flags,
+				_object_function_does_not_deactivate_below_lower_bound_bit);
+		}
+
+		if (output > function->upper_bound)
+			output = function->upper_bound;
+
+		if (function->bounds_mode == _object_function_clip_to_bounds_and_normalize)
+		{
+			output = (output - function->lower_bound) * function->runtime_reciprocal_bounds_range;
+		}
+	}
+
+	if (function->turn_off_with_function_index != NONE &&
+		!TEST_FLAG(object->object.functions_active_flags, function->turn_off_with_function_index))
+	{
+		function_is_active = FALSE;
+	}
+
+	*active = function_is_active;
+	return output;
+}
+
 static void object_compute_function_values(
 	long object_index)
 {
@@ -5197,119 +5584,35 @@ static void object_compute_function_values(
 	past them are the attachments and the node blocks; retail has up to 4) */
 	short function_count = (short)MIN(object_definition->object.functions.count, NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS);
 
+	struct object_function_inputs *inputs =
+		&object_function_inputs[DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index)];
+
 	if (object_definition->object.functions.count>NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS)
 	{
 		object_definition_data_error(object->definition_index, "function count; only the first 4 are computed");
 	}
 
+	/* port: kept for the picture's values (object_function_inputs) */
+	inputs->object_index = object_index;
+	csmemcpy(inputs->values, object->object.incoming_function_values, sizeof(inputs->values));
+
 	for (function_index = 0; function_index<function_count; ++function_index)
 	{
-		real value;
-		real output;
-
 		struct object_function_definition* function = TAG_BLOCK_GET_ELEMENT(
 			&object_definition->object.functions,
 			function_index,
 			struct object_function_definition);
-		boolean function_is_active = TRUE;
-		real period = function->runtime_one_over_period;
+		boolean function_is_active;
+		real output = object_function_addition(
+			object,
+			function,
+			huh,
+			object->object.incoming_function_values,
+			object->object.outgoing_function_values,
+			&function_is_active);
 
-		if (function->scale_period_by_function_index)
-		{
-			real function_value = OBJECT_INCOMING_FUNCTION_GET_VALUE(object, function->scale_period_by_function_index);
-			if (function_value>0.f)
-			{
-				period = period/function_value;
-			}
-		}
-
-		value = periodic_function_evaluate(function->function_type, huh*period);
-
-		if (function->scale_function_by_function_index)
-		{
-			value*= OBJECT_INCOMING_FUNCTION_GET_VALUE(object, function->scale_function_by_function_index);
-		}
-
-		if (TEST_FLAG(function->flags, _object_function_invert_function_bit))
-		{
-			value = 1.f-value;
-		}
-
-		if (function->wobble_magnitude!=0.f)
-		{
-			real val = periodic_function_evaluate(function->wobble_function_type, huh*function->wobble_period);
-			value+= (2.f*function->wobble_magnitude * (val-0.5f));
-		}
-
-		if (function->square_wave_threshold!=0.f)
-		{
-			value = value>function->square_wave_threshold ? 1.f : 0.f ;
-		}
-
-		if (function->step_count>1)
-		{
-			real floor_value = floor(function->step_count*value);
-			value = floor_value*function->runtime_reciprocal_step_count;
-		}
-
-		if (function->runtime_reciprocal_sawtooth_count>0.f)
-		{
-			value = fmod(value, function->runtime_reciprocal_sawtooth_count);
-		}
-
-		if (function->add_function_index)
-		{
-			value+= OBJECT_INCOMING_FUNCTION_GET_VALUE(object, function->add_function_index);
-			value = MIN(value, 1.f);
-		}
-
-		if (function->scale_result_by_function_index)
-		{
-			value*= OBJECT_INCOMING_FUNCTION_GET_VALUE(object, function->scale_result_by_function_index);
-		}
-
-		output = transition_function_evaluate(function->map_result_to_transition_function, value);
-
-		if (function->scale_by>0.f)
-		{
-			output*= function->scale_by;
-		}
-
-		if (function->bounds_mode==_object_function_scale_to_fit_bounds)
-		{
-			output*= (function->upper_bound-function->lower_bound);
-			output+= function->lower_bound;
-
-			if (function->lower_bound+_real_epsilon>=output)
-			{
-				function_is_active = TEST_FLAG(function->flags, _object_function_does_not_deactivate_below_lower_bound_bit);
-			}
-		}
-		else
-		{
-			if (function->lower_bound+_real_epsilon>=output)
-			{
-				output = function->lower_bound;
-				function_is_active = TEST_FLAG(function->flags, _object_function_does_not_deactivate_below_lower_bound_bit);
-			}
-
-			if (output>function->upper_bound)
-			{
-				output = function->upper_bound;
-			}
-
-			if (function->bounds_mode==_object_function_clip_to_bounds_and_normalize)
-			{
-				output = (output-function->lower_bound)*function->runtime_reciprocal_bounds_range;
-			}
-		}
-
-		if (function->turn_off_with_function_index!=NONE &&
-			!TEST_FLAG(object->object.functions_active_flags, function->turn_off_with_function_index))
-		{
-			function_is_active = FALSE;
-		}
-
+		/* bit 1 is the additive function (the bounds-mode name shares its
+		value). It folds this tick onto the value already held. */
 		if (TEST_FLAG(function->flags, _object_function_clip_to_bounds_and_normalize))
 		{
 			output = fmod(output+object->object.outgoing_function_values[function_index], 1.f);
@@ -5346,7 +5649,11 @@ static void object_compute_change_colors(
 				cc_index,
 				struct object_change_color_definition);
 
-			if (change_color->scaled_by)
+			/* port: MCC signed RGB functions are clamped below, after darkening. */
+			if (change_color->scaled_by && !mcc_object_color_extrapolate(
+				&object->object.outgoing_change_colors[cc_index], change_color->scale_flags,
+				&change_color->color_lower_bound, &change_color->color_upper_bound,
+				OBJECT_INCOMING_FUNCTION_GET_VALUE(object, change_color->scaled_by)))
 			{
 				rgb_colors_interpolate(
 					&object->object.outgoing_change_colors[cc_index],

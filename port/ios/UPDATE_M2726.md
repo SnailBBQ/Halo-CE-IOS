@@ -1,0 +1,16 @@
+# M2.6.126 — OpenCE build 695
+
+This source update integrates [OpenCE build 695](https://github.com/OpenCommunityEdition/OpenCE/releases/tag/build-695), commit `782de2ec65e393d5fcdf0ff855ef57c92af48e56`, over the build-435 iOS source. The regular app identity is **0.2.126 / 2726** and Mod Test is **0.2.126.1**. The network version is **46** (it plays with machines on network 43 to 46); the game state is 23068672 bytes.
+
+## What changed for iOS
+
+- Upstream's engine, networking, menu, renderer and platform changes are merged. With `HALO_IOS_GUEST` disabled, the 54 iOS-adapted engine files are identical to build 695.
+- The iOS shader lookups, per-draw profiling, scene-phase timing, text keyboard, chat keyboard, direct-link and map-load recovery hooks were carried into upstream's reworked renderer, menus and map loading.
+- The guest ABI is now 3. The host's HTTPS fetch takes the new request-header argument (used for ranged downloads) and no longer returns an error string.
+- Upstream's Linux, Windows and Android build workflows are not added: this fork builds only the iOS IPA, manually.
+
+## Validation and device checklist
+
+Strict upstream acceptance, host-import coverage, identity, workflow and map-recovery checks were run locally. Source checks do not prove the guest compiles or runs; there is no local Mac or Xbox-SDK C compiler. The IPA workflow is manual (`workflow_dispatch`), so pushing or merging does not start an IPA build.
+
+Run CI, then manually build the regular IPA. On device, test boot, stock campaign, save/reload, Custom Edition map import and maps with many textures, mods, touch and controller input, chat, menus (including the LAN Connect by IP prompt and Direct Link), sound and rendering, and internet host/join on IPv4 and IPv6. Then test Mod Test and Non-Jailbreak separately.

@@ -66,7 +66,11 @@ what it says it has grows.
 #include "custom_edition_cache.h"
 #include "custom_edition_maps.h"
 #include "map_share.h"
+#include "map_share_community.h"
+#include "mcc_share.h"
+#include "server_director.h"
 #include "../src/p2p.h"
+#include "../../third_party/zlib/zlib_prefixed.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -114,10 +118,20 @@ enum
 	INPUT_BYTES = 0x6000,
 	OUTPUT_BYTES = 0xC000,
 	MAXIMUM_FRAME_BYTES = INPUT_BYTES - 4,
-	/* pieces asked of one connection at once, and of all of them; pieces
-	another machine may ask of this one at once */
-	REQUESTS_PER_CONNECTION = 2,
-	MAXIMUM_PIECES_IN_FLIGHT = 16,
+	/* reads of a connection a call at most, while it has more (64 input
+	buffers: 1.5 MB) */
+	MAXIMUM_READS_PER_CALL = 64,
+	/* pieces asked of one connection at once (the host's; another
+	player's), and of all of them; pieces another machine may ask of this one
+	at once. The host's is asked as many as every version sends at once (it
+	refuses more): a piece comes a round trip after it is asked for, about
+	two frames, and two at a time held a download from it to about 15 MB/s.
+	Another player sends 10 MB/s at most, 256 KB/s unless set otherwise, so
+	it is asked two, which keep up with that, and holds few of the last
+	pieces (connection_requests) */
+	REQUESTS_PER_CONNECTION = 8,
+	PLAYER_REQUESTS_PER_CONNECTION = 2,
+	MAXIMUM_PIECES_IN_FLIGHT = 32,
 	SERVING_PER_CONNECTION = 8,
 	/* the pieces' hashes sent at once */
 	HASHES_PER_FRAME = 256,
@@ -162,9 +176,9 @@ enum
 	MAXIMUM_RESOURCE_MAP_BYTES = 0x20000000,
 
 	/* the kilobytes a second a machine sends, at least and at most: the
-	host 20 MB/s, a player helping it 10 MB/s */
+	host 250 MB/s, a player helping it 10 MB/s */
 	MINIMUM_UPLOAD_KILOBYTES = 16,
-	MAXIMUM_HOST_UPLOAD_KILOBYTES = 20480,
+	MAXIMUM_HOST_UPLOAD_KILOBYTES = 256000,
 	MAXIMUM_SEED_UPLOAD_KILOBYTES = 10240,
 
 	/* network_server_manager.c's host state in game, transport_endpoint_winsock.c's
@@ -199,10 +213,15 @@ enum
 	_frame_hashes_request,
 	_frame_hashes,
 	_frame_keep_alive,
+	/* additive V2 codec capability bitmask and compressed piece slices */
+	_frame_capabilities,
+	_frame_block_compressed,
 };
 
 #define FRAME_MAGIC 0x3153484DUL /* 'MHS1' */
 #define FRAME_VERSION 1
+#define MAP_SHARE_CODEC_ZLIB 1UL
+#define MAP_SHARE_ZLEVEL 3
 
 enum
 {
@@ -383,6 +402,9 @@ struct download
 	download that fails */
 	char message[256];
 	byte wanted;
+	/* One plus the offered map's index until a source has been chosen.
+	No connections may bind the file indices while the list can change. */
+	short choosing;
 	boolean in_progress;
 	short file_count;
 	struct download_file files[MAXIMUM_FILES];
@@ -411,6 +433,9 @@ struct request
 	unsigned long received;
 	unsigned long asked_at;
 	byte *buffer;
+	boolean compressed;
+	unsigned long compressed_size;
+	byte *compressed_buffer;
 };
 
 /* a piece another machine asked of this one, sent a block at a time */
@@ -419,6 +444,9 @@ struct serving
 	short file;
 	long piece;
 	unsigned long offset;
+	boolean compressed;
+	unsigned long compressed_size;
+	byte *compressed_buffer;
 };
 
 struct connection
@@ -441,6 +469,9 @@ struct connection
 	unsigned long bytes_in;
 	unsigned long bytes_out;
 	boolean hello_heard;
+	boolean caps_heard;
+	unsigned long offered_codecs;
+	unsigned long agreed_codecs;
 	/* the files it is about, and for each: the download's file, the
 	catalog's file this machine sends (map_share_files.c), what the other
 	end has (by piece: a bit each of the pieces it covers, as many as the
@@ -499,6 +530,10 @@ struct host_machine
 	unsigned long requested_at;
 	boolean request_waiting;
 	struct distributed_map_share_request waiting_request;
+	/* the download's end (done, or failed) said, in the log and a dedicated
+	server's event: once a request (host_request clears it), however often
+	the machine says it */
+	boolean end_said;
 };
 
 struct map_share_globals
@@ -513,6 +548,11 @@ struct map_share_globals
 	/* the upload's allowance (bytes) and when it was topped up */
 	long upload_tokens;
 	unsigned long upload_at;
+	/* the files of this machine's own that block_read reads, kept open while
+	serve_blocks runs (it closes them): an open a block held a host to about
+	25 MB/s, its frames' time spent opening */
+	FILE *serving_streams[MAXIMUM_FILES];
+	struct map_share_file const *serving_files[MAXIMUM_FILES];
 	/* the catalog files of the game's map and its resource maps, which
 	this machine sends (NONE: none), and the level they are of */
 	char current_level[LEVEL_NAME_BYTES];
@@ -525,6 +565,8 @@ struct map_share_globals
 /* ---------- globals */
 
 static struct map_share_globals map_share_globals;
+static z_stream map_share_deflate_stream;
+static boolean map_share_deflate_ready;
 
 /* ---------- little-endian bytes */
 
@@ -692,6 +734,7 @@ static void map_share_fill_header(
 	header->type = type;
 	header->count = 1;
 	header->game_time = game_in_progress() ? game_time_get() : 0;
+	header->checkpoint_epoch = 0; /* Transfers belong to the connection, not a checkpoint. */
 }
 
 /* a level name copied into a message's field, ended within it */
@@ -720,6 +763,7 @@ static void current_files_update(
 	struct map_share_globals *globals = &map_share_globals;
 	struct network_game *game = map_share_network_game();
 	char const *level_name = game ? game->map.name : "";
+	unsigned long needed;
 	short kind;
 
 	if (csstrncmp(globals->current_level, level_name, LEVEL_NAME_BYTES - 1))
@@ -730,11 +774,12 @@ static void current_files_update(
 	}
 	if (!hash || !custom_edition_level_name(level_name))
 		return;
+	needed = custom_edition_map_resource_maps_needed(level_name) | FLAG(_map_share_file_map);
 	for (kind = 0; kind < MAXIMUM_FILES; kind++)
 	{
 		char path[MAP_SHARE_PATH_SIZE];
-		boolean present = kind == _map_share_file_map ? custom_edition_map_file_path(level_name, path) :
-			custom_edition_resource_map_file_path(kind, path);
+		boolean present = TEST_FLAG(needed, kind) && (kind == _map_share_file_map ?
+			custom_edition_map_file_path(level_name, path) : custom_edition_resource_map_file_path(kind, path));
 
 		globals->current_files[kind] = present ? map_share_file_hash(path, kind) : NONE;
 	}
@@ -782,7 +827,7 @@ static short download_file_with_hash(
 	struct download *download = &map_share_globals.download;
 	short index;
 
-	if (download->state != _download_transferring)
+	if (download->state != _download_transferring || download->choosing)
 		return NONE;
 	for (index = 0; index < download->file_count; index++)
 	{
@@ -850,6 +895,18 @@ static void send_hello(
 	body[5] = (byte)connection->file_count;
 	for (index = 0; index < connection->file_count; index++)
 		csmemcpy(body + 6 + index * MAP_SHARE_HASH_BYTES, connection->file_hashes[index], MAP_SHARE_HASH_BYTES);
+}
+
+static void send_capabilities(
+	struct connection *connection)
+{
+	byte *body;
+
+	if (!config_boolean("network.map_share_compress") || !frame_room(connection, 4))
+		return;
+	body = frame_begin(connection, _frame_capabilities, 4);
+	connection->offered_codecs = MAP_SHARE_CODEC_ZLIB;
+	put_long(body, connection->offered_codecs);
 }
 
 /* what this end has of a connection's file, once it knows */
@@ -1009,7 +1066,10 @@ static void connection_free(
 			download->files[request->file].asked[request->piece]--;
 		}
 		free(request->buffer);
+		free(request->compressed_buffer);
 	}
+	for (index = 0; index < connection->serving_count; index++)
+		free(connection->serving[index].compressed_buffer);
 	for (index = 0; index < MAXIMUM_FILES; index++)
 	{
 		free(connection->remote_pieces[index]);
@@ -1323,6 +1383,8 @@ static void download_end(
 	struct download *download = &globals->download;
 	short index;
 
+	if (download->choosing)
+		map_share_community_end();
 	for (index = 0; index < MAXIMUM_CONNECTIONS; index++)
 	{
 		struct connection *connection = &globals->connections[index];
@@ -1362,8 +1424,15 @@ static void download_end(
 	csmemset(download, 0, sizeof(*download));
 }
 
-/* the download failed: the player told why when the main menu comes, and
-the game left */
+static void download_leave(void)
+{
+	download_report(_progress_failed);
+	download_end(FALSE);
+	map_share_globals.download.state = _download_failed;
+	network_game_abort();
+}
+
+/* Tell the player why a download failed. Cancelling needs no error. */
 static void download_fail(
 	char const *reason)
 {
@@ -1373,15 +1442,12 @@ static void download_fail(
 	short index;
 
 	error(_error_silent, "map sharing: the download of %s failed: %s", download->level_name, reason);
-	snprintf(message, sizeof(message), "%s\r\n\r\n%s", download->message, reason);
+	snprintf(message, sizeof(message), "%s\r%s", download->message, reason);
 	for (index = 0; message[index] && index < NUMBEROF(text) - 1; index++)
 		text[index] = (wchar_t)(unsigned char)message[index];
 	text[index] = 0;
-	download_report(_progress_failed);
-	download_end(FALSE);
-	download->state = _download_failed;
 	display_error_text_when_main_menu_loaded(text);
-	network_game_abort();
+	download_leave();
 }
 
 static void download_report(
@@ -1494,6 +1560,9 @@ boolean map_share_downloading(
 {
 	struct download *download = &map_share_globals.download;
 
+	/* (MCC package sharing's download, a map of mcc_maps: mcc_share.c) */
+	if (mcc_share_game_downloading(level_name))
+		return TRUE;
 	return (download->state == _download_asking || download->state == _download_transferring) &&
 		level_name && !csstrcmp(download->level_name, level_name);
 }
@@ -1504,6 +1573,9 @@ boolean map_share_holds_players(
 	struct download *download = &map_share_globals.download;
 	struct network_game *game = map_share_network_game();
 
+	/* (MCC package sharing's download: mcc_share.c) */
+	if (mcc_share_game_holds_players())
+		return TRUE;
 	/* (a client whose host has not named the game's map yet: whether this
 	machine has it is not known, and a game in progress would start it at
 	once. Asking: whether the game is in progress is not known yet) */
@@ -1571,12 +1643,12 @@ static void download_offered(
 		return;
 	if (offer->result == _offer_off)
 	{
-		download_fail("The host does not share its maps.");
+		download_fail("Host sharing is off.");
 		return;
 	}
 	if (offer->result != _offer_ok || !offer->file_count || offer->file_count > MAXIMUM_FILES)
 	{
-		download_fail("The host cannot share this map.");
+		download_fail("Host map unavailable.");
 		return;
 	}
 	download->in_progress = TEST_FLAG(offer->flags, _offer_in_progress_bit);
@@ -1602,7 +1674,7 @@ static void download_offered(
 			(file->kind == _map_share_file_map && map_share_hash_version(file->hash) != download->version))
 		{
 			download->file_count = index;
-			download_fail("The host's offer was not of this map.");
+			download_fail("Wrong map offered.");
 			return;
 		}
 		offered |= (byte)FLAG(file->kind);
@@ -1611,7 +1683,8 @@ static void download_offered(
 		if (file->kind == _map_share_file_map)
 		{
 			snprintf(file->final_path, sizeof(file->final_path), "%s%s.map", CUSTOM_EDITION_MAP_DIRECTORY, name);
-			if (GetFileAttributesA(file->final_path) != (unsigned long)-1)
+			if (GetFileAttributesA(file->final_path) != (unsigned long)-1 ||
+				custom_edition_folder_find(custom_edition_map_folders(), name) >= 0)
 			{
 				snprintf(file->final_path, sizeof(file->final_path), "%s%s_%s.map", CUSTOM_EDITION_MAP_DIRECTORY, name,
 					digits);
@@ -1628,14 +1701,18 @@ static void download_offered(
 		if (!file->have || !file->asked)
 		{
 			download->file_count = index + 1;
-			download_fail("There is not enough memory to download the map.");
+			download_fail("Not enough memory.");
 			return;
 		}
 		download->total_bytes += file->size;
 	}
 	/* (the hashes come first: no piece can be checked without them) */
 	for (index = 0; index < download->file_count; index++)
+	{
 		download->files[index].state = _file_awaiting_hashes;
+		if (download->files[index].kind == _map_share_file_map)
+			download->choosing = index + 1;
+	}
 	download->state = _download_transferring;
 	download->progress_at = system_milliseconds();
 	download->offered_at = download->progress_at;
@@ -1797,7 +1874,7 @@ static void download_piece_had(
 	if (!file->stream || fseek(file->stream, (long)offset, SEEK_SET) != 0 ||
 		fwrite(data, 1, bytes, file->stream) != bytes)
 	{
-		download_fail("The map could not be written (is the disk full?).");
+		download_fail("Check free disk space.");
 		return;
 	}
 	file->have[piece >> 3] |= (byte)(1 << (piece & 7));
@@ -1882,50 +1959,96 @@ static char const *downloaded_maps_file_name(
 	return slash ? slash + 1 : map_path;
 }
 
-/* whether the list beside a map's file names it */
-static boolean downloaded_maps_listed(
-	char const *map_path)
+/* An unreadable list cannot establish that the map is local. */
+static int downloaded_maps_list_contains(
+	char const *list_path,
+	char const *name,
+	boolean *needs_newline)
 {
-	char list_path[MAP_SHARE_PATH_SIZE];
 	char line[MAP_SHARE_PATH_SIZE];
-	char const *name = downloaded_maps_file_name(map_path);
 	boolean listed = FALSE;
 	FILE *stream;
 
-	if (!downloaded_maps_list_path(map_path, list_path, sizeof(list_path)))
-		return FALSE;
 	stream = fopen(list_path, "rb");
 	if (!stream)
-		return FALSE;
+		return GetFileAttributesA(list_path) == (unsigned long)-1 ? 0 : -1;
 	while (!listed && fgets(line, sizeof(line), stream))
 	{
+		if (needs_newline)
+			*needs_newline = !strchr(line, '\n');
 		line[strcspn(line, "\r\n")] = 0;
 		listed = line[0] && !csstrcasecmp(line, name);
+	}
+	if (ferror(stream))
+	{
+		fclose(stream);
+		return -1;
 	}
 	fclose(stream);
 	return listed;
 }
 
-/* a map file map sharing downloaded, named in the list beside it */
-static void downloaded_maps_mark(
+/* Sorting a download into a folder must not lift its script restrictions.
+Keep accepting a list beside the file as well. */
+static int downloaded_maps_listed(
 	char const *map_path)
 {
 	char list_path[MAP_SHARE_PATH_SIZE];
-	FILE *stream;
+	char const *name = downloaded_maps_file_name(map_path);
+	size_t prefix = sizeof(CUSTOM_EDITION_MAP_DIRECTORY) - 1;
+	int listed;
 
-	if (downloaded_maps_listed(map_path) ||
-		!downloaded_maps_list_path(map_path, list_path, sizeof(list_path)))
-	{
-		return;
-	}
+	if (!downloaded_maps_list_path(map_path, list_path, sizeof(list_path)))
+		return -1;
+	listed = downloaded_maps_list_contains(list_path, name, NULL);
+	if (listed || (size_t)(name - map_path) <= prefix || _strnicmp(map_path, CUSTOM_EDITION_MAP_DIRECTORY, prefix))
+		return listed;
+	return downloaded_maps_list_contains(CUSTOM_EDITION_MAP_DIRECTORY DOWNLOADED_MAPS_FILE, name, NULL);
+}
+
+static boolean downloaded_maps_append(
+	char const *list_path,
+	char const *name)
+{
+	FILE *stream;
+	boolean written, needs_newline = FALSE;
+	int listed = downloaded_maps_list_contains(list_path, name, &needs_newline);
+
+	if (listed)
+		return listed > 0;
 	stream = fopen(list_path, "ab");
 	if (!stream)
-	{
-		error(_error_silent, "map sharing: could not name %s in %s", downloaded_maps_file_name(map_path), list_path);
-		return;
-	}
-	fprintf(stream, "%s\r\n", downloaded_maps_file_name(map_path));
-	fclose(stream);
+		return FALSE;
+	written = fprintf(stream, "%s%s\r\n", needs_newline ? "\r\n" : "", name) > 0;
+	return !fclose(stream) && written && downloaded_maps_list_contains(list_path, name, NULL) > 0;
+}
+
+boolean downloaded_maps_mark(
+	char const *map_path)
+{
+	char list_path[MAP_SHARE_PATH_SIZE];
+	char const *name = downloaded_maps_file_name(map_path);
+	size_t prefix = sizeof(CUSTOM_EDITION_MAP_DIRECTORY) - 1;
+
+	if (GetFileAttributesA(map_path) != (unsigned long)-1 ||
+		!downloaded_maps_list_path(map_path, list_path, sizeof(list_path)))
+		return FALSE;
+	/* (the root list follows the file between folders, even in other
+	forks using this library. Older builds also look beside the map) */
+	if ((size_t)(name - map_path) > prefix && !_strnicmp(map_path, CUSTOM_EDITION_MAP_DIRECTORY, prefix) &&
+		!downloaded_maps_append(CUSTOM_EDITION_MAP_DIRECTORY DOWNLOADED_MAPS_FILE, name))
+		return FALSE;
+	return downloaded_maps_append(list_path, name);
+}
+
+/* Record the new name first. A failed move must leave the old name protected. */
+boolean map_share_preserve_download(
+	char const *from,
+	char const *to)
+{
+	int listed = downloaded_maps_listed(from);
+
+	return !listed || (listed > 0 && downloaded_maps_mark(to));
 }
 
 /* (halo_linux_source_fixups.h) */
@@ -1975,10 +2098,16 @@ static void download_finish(
 			fclose(file->stream);
 			file->stream = NULL;
 		}
+		if (file->kind == _map_share_file_map && !downloaded_maps_mark(file->final_path))
+		{
+			download_unfinish(index);
+			download_fail("Could not record the map.");
+			return;
+		}
 		if (!MoveFileA(file->part_path, file->final_path))
 		{
 			download_unfinish(index);
-			download_fail("The downloaded map could not be put in custom_maps (a file of its name is there).");
+			download_fail("Could not save the map.");
 			return;
 		}
 		if (!csstrcasecmp(map_share_globals.kept_part, file->part_path))
@@ -1991,16 +2120,10 @@ static void download_finish(
 	{
 		csstrncpy(download->message, message, sizeof(download->message) - 1);
 		download_unfinish(download->file_count);
-		download_fail("The map was downloaded, but cannot be played.");
+		download_fail("Installation failed.");
 		return;
 	}
 	error(_error_silent, "map sharing: downloaded %s (%lu bytes)", download->level_name, download->done_bytes);
-	/* (its scripts held to tighter rules: downloaded_maps_mark) */
-	for (index = 0; index < download->file_count; index++)
-	{
-		if (download->files[index].kind == _map_share_file_map)
-			downloaded_maps_mark(download->files[index].final_path);
-	}
 	download_report(_progress_done);
 	/* (sent on to the others from here, without hashing them again) */
 	for (index = 0; index < download->file_count; index++)
@@ -2113,6 +2236,18 @@ static boolean download_unasked_pieces(
 	return FALSE;
 }
 
+/* the pieces the connection may be asked for at once: the host's (this
+machine's connection to it, as hashes_source knows it) REQUESTS_PER_CONNECTION,
+another player's PLAYER_REQUESTS_PER_CONNECTION */
+static short connection_requests(
+	struct connection const *connection)
+{
+	struct download const *download = &map_share_globals.download;
+
+	return connection->outgoing && connection->source != NONE && connection->source < download->source_count &&
+		download->sources[connection->source].host ? REQUESTS_PER_CONNECTION : PLAYER_REQUESTS_PER_CONNECTION;
+}
+
 /* the connection asked for pieces, while it may */
 static void connection_ask(
 	struct connection *connection)
@@ -2125,7 +2260,7 @@ static void connection_ask(
 		return;
 	for (index = 0; index < MAXIMUM_CONNECTIONS; index++)
 		in_flight += map_share_globals.connections[index].used ? map_share_globals.connections[index].request_count : 0;
-	while (connection->request_count < REQUESTS_PER_CONNECTION && in_flight < MAXIMUM_PIECES_IN_FLIGHT &&
+	while (connection->request_count < connection_requests(connection) && in_flight < MAXIMUM_PIECES_IN_FLIGHT &&
 		frame_room(connection, 5))
 	{
 		struct request *request;
@@ -2159,6 +2294,9 @@ static void connection_ask(
 		request->file = connection->download_file[connection_file];
 		request->piece = piece;
 		request->received = 0;
+		request->compressed = FALSE;
+		request->compressed_size = 0;
+		request->compressed_buffer = NULL;
 		request->asked_at = system_milliseconds();
 		download->files[request->file].asked[piece]++;
 		connection->request_count++;
@@ -2182,8 +2320,10 @@ static void request_remove(
 		download->files[request->file].asked[request->piece]--;
 	}
 	free(request->buffer);
+	free(request->compressed_buffer);
 	connection->request_count--;
 	csmemmove(request, request + 1, (connection->request_count - index) * sizeof(*request));
+	csmemset(&connection->requests[connection->request_count], 0, sizeof(*request));
 	/* (the next is sent now: its time from here) */
 	if (!index && connection->request_count)
 		connection->requests[0].asked_at = system_milliseconds();
@@ -2217,6 +2357,7 @@ static void frame_hello(
 		for (index = 0; index < count; index++)
 			csmemcpy(connection->file_hashes[index], body + 6 + index * MAP_SHARE_HASH_BYTES, MAP_SHARE_HASH_BYTES);
 		send_hello(connection);
+		send_capabilities(connection);
 		/* (asked for files this machine may have: those it sends hashed, to
 		know) */
 		if (map_share_sending())
@@ -2339,7 +2480,87 @@ static void frame_request(
 	connection->serving[connection->serving_count].file = body[0];
 	connection->serving[connection->serving_count].piece = piece;
 	connection->serving[connection->serving_count].offset = 0;
+	connection->serving[connection->serving_count].compressed = FALSE;
+	connection->serving[connection->serving_count].compressed_size = 0;
+	connection->serving[connection->serving_count].compressed_buffer = NULL;
 	connection->serving_count++;
+}
+
+static void finish_piece(
+	struct connection *connection,
+	short index,
+	struct request *request,
+	unsigned long piece_bytes)
+{
+	struct download *download = &map_share_globals.download;
+	struct download_file *file = &download->files[request->file];
+	byte hash[MAP_SHARE_HASH_BYTES];
+
+	p2p_blake2b_256(request->buffer, piece_bytes, hash);
+	if (!file->piece_hashes || csmemcmp(hash, file->piece_hashes + request->piece * MAP_SHARE_HASH_BYTES,
+		MAP_SHARE_HASH_BYTES))
+	{
+		if (connection->source != NONE)
+			download->sources[connection->source].banned = TRUE;
+		connection_close(connection, "a piece that is not the map's");
+		return;
+	}
+	download_piece_had(request->file, request->piece, request->buffer);
+	/* (the download may have ended) */
+	if (connection->used && index < connection->request_count)
+		request_remove(connection, index);
+}
+
+static boolean inflate_piece(
+	byte const *in,
+	unsigned long in_size,
+	byte *out,
+	unsigned long piece_bytes)
+{
+	z_stream strm;
+	int rc;
+
+	csmemset(&strm, 0, sizeof(strm));
+	if (z_inflateInit(&strm) != Z_OK)
+		return FALSE;
+	strm.next_in = (Bytef *)in;
+	strm.avail_in = (uInt)in_size;
+	strm.next_out = (Bytef *)out;
+	strm.avail_out = (uInt)piece_bytes;
+	rc = z_inflate(&strm, Z_FINISH);
+	if (rc != Z_STREAM_END || strm.avail_in != 0 || strm.total_out != piece_bytes)
+	{
+		z_inflateEnd(&strm);
+		return FALSE;
+	}
+	z_inflateEnd(&strm);
+	return TRUE;
+}
+
+static void frame_capabilities(
+	struct connection *connection,
+	byte const *body,
+	long size)
+{
+	if (size != 4 || connection->caps_heard)
+		return;
+	connection->caps_heard = TRUE;
+	connection->agreed_codecs = get_long(body) & connection->offered_codecs;
+}
+
+static short request_find(
+	struct connection const *connection,
+	short file_index,
+	long piece)
+{
+	short index;
+
+	for (index = 0; index < connection->request_count; index++)
+	{
+		if (connection->requests[index].file == file_index && connection->requests[index].piece == piece)
+			return index;
+	}
+	return NONE;
 }
 
 static void frame_block(
@@ -2349,11 +2570,10 @@ static void frame_block(
 {
 	struct download *download = &map_share_globals.download;
 	struct download_file *file;
-	struct request *request = NULL;
+	struct request *request;
 	unsigned long offset;
 	unsigned long bytes;
 	unsigned long piece_bytes;
-	byte hash[MAP_SHARE_HASH_BYTES];
 	short index;
 	long piece;
 
@@ -2362,20 +2582,13 @@ static void frame_block(
 	piece = (long)get_long(body + 1);
 	offset = get_long(body + 5);
 	bytes = (unsigned long)(size - 9);
-	for (index = 0; index < connection->request_count; index++)
-	{
-		if (connection->requests[index].file == connection->download_file[body[0]] &&
-			connection->requests[index].piece == piece)
-		{
-			request = &connection->requests[index];
-			break;
-		}
-	}
-	if (!request)
+	index = request_find(connection, connection->download_file[body[0]], piece);
+	if (index == NONE)
 		return;
+	request = &connection->requests[index];
 	file = &download->files[request->file];
 	piece_bytes = MIN(MAP_SHARE_PIECE_BYTES, file->size - (unsigned long)piece * MAP_SHARE_PIECE_BYTES);
-	if (offset != request->received || bytes > piece_bytes - offset || !bytes)
+	if (request->compressed || offset != request->received || bytes > piece_bytes - offset || !bytes)
 	{
 		connection_close(connection, "a block out of place");
 		return;
@@ -2386,18 +2599,77 @@ static void frame_block(
 	request->asked_at = system_milliseconds();
 	if (request->received < piece_bytes)
 		return;
-	p2p_blake2b_256(request->buffer, piece_bytes, hash);
-	if (!file->piece_hashes || csmemcmp(hash, file->piece_hashes + piece * MAP_SHARE_HASH_BYTES, MAP_SHARE_HASH_BYTES))
+	finish_piece(connection, index, request, piece_bytes);
+}
+
+static void frame_block_compressed(
+	struct connection *connection,
+	byte const *body,
+	long size)
+{
+	struct download *download = &map_share_globals.download;
+	struct download_file *file;
+	struct request *request;
+	unsigned long compressed_total;
+	unsigned long offset;
+	unsigned long bytes;
+	unsigned long piece_bytes;
+	boolean ok;
+	short index;
+	long piece;
+
+	if (!(connection->agreed_codecs & MAP_SHARE_CODEC_ZLIB))
+	{
+		connection_close(connection, "unexpected compressed block");
+		return;
+	}
+	if (size < 13 || body[0] >= connection->file_count || connection->download_file[body[0]] == NONE)
+		return;
+	piece = (long)get_long(body + 1);
+	compressed_total = get_long(body + 5);
+	offset = get_long(body + 9);
+	bytes = (unsigned long)(size - 13);
+	index = request_find(connection, connection->download_file[body[0]], piece);
+	if (index == NONE)
+		return;
+	request = &connection->requests[index];
+	file = &download->files[request->file];
+	piece_bytes = MIN(MAP_SHARE_PIECE_BYTES, file->size - (unsigned long)piece * MAP_SHARE_PIECE_BYTES);
+	if (!compressed_total || compressed_total >= piece_bytes ||
+		(request->received && (!request->compressed || request->compressed_size != compressed_total)) ||
+		offset != request->received || !bytes || bytes > compressed_total - offset)
+	{
+		connection_close(connection, "a compressed block out of place");
+		return;
+	}
+	if (!offset)
+	{
+		request->compressed_buffer = malloc(compressed_total);
+		if (!request->compressed_buffer)
+		{
+			connection_close(connection, "out of memory");
+			return;
+		}
+		request->compressed = TRUE;
+		request->compressed_size = compressed_total;
+	}
+	csmemcpy(request->compressed_buffer + offset, body + 13, bytes);
+	request->received += bytes;
+	connection->bytes_in += bytes;
+	request->asked_at = system_milliseconds();
+	if (request->received < compressed_total)
+		return;
+	ok = inflate_piece(request->compressed_buffer, compressed_total, request->buffer, piece_bytes);
+	free(request->compressed_buffer);
+	request->compressed_buffer = NULL;
+	if (!ok)
 	{
 		if (connection->source != NONE)
 			download->sources[connection->source].banned = TRUE;
-		connection_close(connection, "a piece that is not the map's");
+		connection_close(connection, "a corrupt compressed piece");
 		return;
 	}
-	download_piece_had(request->file, piece, request->buffer);
-	/* (the download may have ended) */
-	if (connection->used && index < connection->request_count)
-		request_remove(connection, index);
+	finish_piece(connection, index, request, piece_bytes);
 }
 
 static void frame_refuse(
@@ -2481,16 +2753,18 @@ static void frame_hashes(
 	file->piece_hashes = file->hashes_coming;
 	file->hashes_coming = NULL;
 	if (!download_file_open(file, connection->download_file[body[0]]))
-		download_fail("The map could not be written to custom_maps.");
+		download_fail("Check folder access.");
 }
 
 /* the frames read in, handled */
 static void connection_read(
 	struct connection *connection)
 {
+	long reads = 0;
+
 	for (;;)
 	{
-		long result;
+		long result = 0;
 		long offset = 0;
 
 		if (connection->input_size < INPUT_BYTES)
@@ -2543,6 +2817,8 @@ static void connection_read(
 			case _frame_refuse: frame_refuse(connection, body, size); break;
 			case _frame_hashes_request: frame_hashes_request(connection, body, size); break;
 			case _frame_hashes: frame_hashes(connection, body, size); break;
+			case _frame_capabilities: frame_capabilities(connection, body, size); break;
+			case _frame_block_compressed: frame_block_compressed(connection, body, size); break;
 			}
 		}
 		if (!connection->used)
@@ -2552,8 +2828,10 @@ static void connection_read(
 			csmemmove(connection->input, connection->input + offset, connection->input_size - offset);
 			connection->input_size -= offset;
 		}
-		/* (nothing more to read, or a frame not whole yet) */
-		if (connection->input_size < INPUT_BYTES)
+		/* (nothing more to read, or a frame not whole yet; while the last
+		read brought bytes, on: one buffer a call held a download to about a
+		block a frame, whatever the host sent) */
+		if (connection->input_size < INPUT_BYTES && (result <= 0 || ++reads >= MAXIMUM_READS_PER_CALL))
 			return;
 	}
 }
@@ -2647,6 +2925,81 @@ static unsigned long serving_file_size(
 	return 0;
 }
 
+/* a file of this machine's own, as block_read reads it: the stream open
+for it, else it opened in a free place (or the first's, more files than its
+kinds being open) */
+static FILE *serving_stream_open(
+	struct map_share_file const *file)
+{
+	struct map_share_globals *globals = &map_share_globals;
+	short index;
+	short place = NONE;
+
+	for (index = 0; index < MAXIMUM_FILES; index++)
+	{
+		if (globals->serving_streams[index] && globals->serving_files[index] == file)
+			return globals->serving_streams[index];
+		if (!globals->serving_streams[index] && place == NONE)
+			place = index;
+	}
+	if (place == NONE)
+	{
+		place = 0;
+		fclose(globals->serving_streams[place]);
+	}
+	globals->serving_streams[place] = map_share_file_open(file->path, file->kind);
+	globals->serving_files[place] = file;
+	return globals->serving_streams[place];
+}
+
+static void serving_streams_close(
+	void)
+{
+	struct map_share_globals *globals = &map_share_globals;
+	short index;
+
+	for (index = 0; index < MAXIMUM_FILES; index++)
+	{
+		if (globals->serving_streams[index])
+			fclose(globals->serving_streams[index]);
+		globals->serving_streams[index] = NULL;
+		globals->serving_files[index] = NULL;
+	}
+}
+
+/* bytes of a piece asked for, read from this machine's file */
+static boolean serving_range_read(
+	struct connection *connection,
+	struct serving const *serving,
+	unsigned long offset_in_piece,
+	byte *buffer,
+	unsigned long bytes)
+{
+	struct download *download = &map_share_globals.download;
+	struct map_share_file *catalog_file = map_share_file_get(connection->catalog_file[serving->file]);
+	unsigned long size;
+	unsigned long offset = (unsigned long)serving->piece * MAP_SHARE_PIECE_BYTES + offset_in_piece;
+	FILE *stream;
+
+	if (catalog_file && catalog_file->ready && map_share_sending())
+	{
+		size = catalog_file->size;
+		stream = serving_stream_open(catalog_file);
+	}
+	else if (connection->download_file[serving->file] != NONE)
+	{
+		size = download->files[connection->download_file[serving->file]].size;
+		stream = download->files[connection->download_file[serving->file]].stream;
+	}
+	else
+	{
+		return FALSE;
+	}
+	if (!stream || offset >= size || bytes > size - offset)
+		return FALSE;
+	return fseek(stream, (long)offset, SEEK_SET) == 0 && fread(buffer, 1, bytes, stream) == bytes;
+}
+
 /* a block of a piece asked for, read from this machine's file */
 static boolean block_read(
 	struct connection *connection,
@@ -2654,37 +3007,67 @@ static boolean block_read(
 	byte *buffer,
 	unsigned long *bytes)
 {
-	struct download *download = &map_share_globals.download;
-	struct map_share_file *catalog_file = map_share_file_get(connection->catalog_file[serving->file]);
-	unsigned long size;
+	unsigned long size = serving_file_size(connection, serving->file);
 	unsigned long offset = (unsigned long)serving->piece * MAP_SHARE_PIECE_BYTES + serving->offset;
-	FILE *stream;
-	boolean read;
 
-	if (catalog_file && catalog_file->ready && map_share_sending())
-	{
-		size = catalog_file->size;
-		stream = fopen(catalog_file->path, "rb");
-	}
-	else if (connection->download_file[serving->file] != NONE)
-	{
-		size = download->files[connection->download_file[serving->file]].size;
-		stream = download->files[connection->download_file[serving->file]].stream;
-		if (!stream)
-			return FALSE;
-		*bytes = MIN(MAP_SHARE_BLOCK_BYTES, MIN(size - offset, MAP_SHARE_PIECE_BYTES - serving->offset));
-		return fseek(stream, (long)offset, SEEK_SET) == 0 && fread(buffer, 1, *bytes, stream) == *bytes;
-	}
-	else
-	{
-		return FALSE;
-	}
-	if (!stream)
+	if (offset >= size || serving->offset >= MAP_SHARE_PIECE_BYTES)
 		return FALSE;
 	*bytes = MIN(MAP_SHARE_BLOCK_BYTES, MIN(size - offset, MAP_SHARE_PIECE_BYTES - serving->offset));
-	read = fseek(stream, (long)offset, SEEK_SET) == 0 && fread(buffer, 1, *bytes, stream) == *bytes;
-	fclose(stream);
-	return read;
+	return serving_range_read(connection, serving, serving->offset, buffer, *bytes);
+}
+
+static boolean serving_compress_piece(
+	byte const *raw,
+	unsigned long raw_bytes,
+	byte **out_buffer,
+	unsigned long *out_size)
+{
+	byte *buf;
+	unsigned long produced;
+	int rc;
+
+	if (raw_bytes <= 1)
+		return FALSE;
+	if (!map_share_deflate_ready)
+	{
+		csmemset(&map_share_deflate_stream, 0, sizeof(map_share_deflate_stream));
+		if (z_deflateInit2(&map_share_deflate_stream, MAP_SHARE_ZLEVEL, Z_DEFLATED, 15, 6,
+				Z_DEFAULT_STRATEGY) != Z_OK)
+			return FALSE;
+		map_share_deflate_ready = TRUE;
+	}
+	else if (z_deflateReset(&map_share_deflate_stream) != Z_OK)
+	{
+		return FALSE;
+	}
+	buf = malloc(raw_bytes - 1);
+	if (!buf)
+		return FALSE;
+	map_share_deflate_stream.next_in = (Bytef *)raw;
+	map_share_deflate_stream.avail_in = (uInt)raw_bytes;
+	map_share_deflate_stream.next_out = (Bytef *)buf;
+	map_share_deflate_stream.avail_out = (uInt)(raw_bytes - 1);
+	rc = z_deflate(&map_share_deflate_stream, Z_FINISH);
+	produced = (raw_bytes - 1) - (unsigned long)map_share_deflate_stream.avail_out;
+	if (rc != Z_STREAM_END || map_share_deflate_stream.avail_in != 0 || !produced || produced >= raw_bytes)
+	{
+		free(buf);
+		return FALSE;
+	}
+	*out_size = produced;
+	*out_buffer = buf;
+	return TRUE;
+}
+
+static void serving_pop(
+	struct connection *connection)
+{
+	struct serving *serving = &connection->serving[0];
+
+	free(serving->compressed_buffer);
+	connection->serving_count--;
+	csmemmove(serving, serving + 1, connection->serving_count * sizeof(*serving));
+	csmemset(&connection->serving[connection->serving_count], 0, sizeof(*serving));
 }
 
 /* the pieces asked of this machine, a block at a time, round all the
@@ -2696,9 +3079,13 @@ static void serve_blocks(
 	unsigned long now = system_milliseconds();
 	long limit = upload_limit();
 	boolean sent = TRUE;
+	boolean compressed_this_frame = FALSE;
 
-	/* (the allowance: the limit a second, a quarter second of it at once) */
-	globals->upload_tokens += (long)(MIN(now - globals->upload_at, 1000UL) * (unsigned long)limit / 1000);
+	/* (the allowance: the limit a second, a quarter second of it at once;
+	the milliseconds times the bytes a second in 64 bits, which pass 32 bits
+	above 4 MB/s) */
+	globals->upload_tokens += (long)((unsigned long long)MIN(now - globals->upload_at, 1000UL) *
+		(unsigned long)limit / 1000);
 	globals->upload_tokens = MIN(globals->upload_tokens, MAX(limit / 4, MAP_SHARE_BLOCK_BYTES * 2));
 	globals->upload_at = now;
 	while (sent && globals->upload_tokens >= MAP_SHARE_BLOCK_BYTES)
@@ -2715,17 +3102,58 @@ static void serve_blocks(
 			byte *body;
 
 			if (!connection->used || connection->state != _connection_open || !connection->serving_count ||
-				!frame_room(connection, 9 + MAP_SHARE_BLOCK_BYTES))
+				!frame_room(connection, 13 + MAP_SHARE_BLOCK_BYTES))
 			{
 				continue;
 			}
 			serving = &connection->serving[0];
+			if (!serving->offset && !serving->compressed &&
+				(connection->agreed_codecs & MAP_SHARE_CODEC_ZLIB))
+			{
+				static byte piece_raw[MAP_SHARE_PIECE_BYTES];
+				unsigned long file_size = serving_file_size(connection, serving->file);
+				unsigned long piece_offset = (unsigned long)serving->piece * MAP_SHARE_PIECE_BYTES;
+				unsigned long piece_bytes = piece_offset < file_size ?
+					MIN(MAP_SHARE_PIECE_BYTES, file_size - piece_offset) : 0;
+
+				if (compressed_this_frame)
+					continue;
+				if (!piece_bytes || !serving_range_read(connection, serving, 0, piece_raw, piece_bytes))
+				{
+					frame_piece(connection, _frame_refuse, serving->file, serving->piece);
+					serving_pop(connection);
+					continue;
+				}
+				compressed_this_frame = TRUE;
+				if (serving_compress_piece(piece_raw, piece_bytes, &serving->compressed_buffer,
+					&serving->compressed_size))
+				{
+					serving->compressed = TRUE;
+				}
+			}
+			if (serving->compressed)
+			{
+				bytes = MIN(MAP_SHARE_BLOCK_BYTES, serving->compressed_size - serving->offset);
+				body = frame_begin(connection, _frame_block_compressed, 13 + (long)bytes);
+				body[0] = (byte)serving->file;
+				put_long(body + 1, (unsigned long)serving->piece);
+				put_long(body + 5, serving->compressed_size);
+				put_long(body + 9, serving->offset);
+				csmemcpy(body + 13, serving->compressed_buffer + serving->offset, bytes);
+				serving->offset += bytes;
+				connection->bytes_out += bytes;
+				globals->upload_tokens -= (long)bytes;
+				sent = TRUE;
+				if (serving->offset >= serving->compressed_size)
+					serving_pop(connection);
+				connection_flush(connection);
+				continue;
+			}
 			body = connection->output + connection->output_size + 5;
 			if (!block_read(connection, serving, body + 9, &bytes) || !bytes)
 			{
 				frame_piece(connection, _frame_refuse, serving->file, serving->piece);
-				connection->serving_count--;
-				csmemmove(serving, serving + 1, connection->serving_count * sizeof(*serving));
+				serving_pop(connection);
 				continue;
 			}
 			body = frame_begin(connection, _frame_block, 9 + (long)bytes);
@@ -2739,13 +3167,13 @@ static void serve_blocks(
 			if ((unsigned long)serving->piece * MAP_SHARE_PIECE_BYTES + serving->offset >=
 				serving_file_size(connection, serving->file) || serving->offset >= MAP_SHARE_PIECE_BYTES)
 			{
-				connection->serving_count--;
-				csmemmove(serving, serving + 1, connection->serving_count * sizeof(*serving));
+				serving_pop(connection);
 			}
 			connection_flush(connection);
 		}
 		globals->next_connection = (short)((globals->next_connection + 1) % MAXIMUM_CONNECTIONS);
 	}
+	serving_streams_close();
 }
 
 /* whether a download's file's pieces' hashes may be asked of the
@@ -2802,6 +3230,7 @@ static void connections_update(
 			connection->opened_at = now;
 			connection->heard_at = now;
 			send_hello(connection);
+			send_capabilities(connection);
 		}
 		/* (matched first: the download may have changed since) */
 		if (connection->hello_heard)
@@ -2912,6 +3341,62 @@ static void connections_update(
 
 /* ---------- the client's download, each frame */
 
+/* the bytes a second of the download's last window (the bytes times a
+thousand in 64 bits, which pass 32 bits above 2 MB/s) */
+static unsigned long download_rate(
+	struct download const *download)
+{
+	return download->last_window_time ?
+		(unsigned long)((unsigned long long)download->last_window_bytes * 1000 / download->last_window_time) : 0;
+}
+
+/* Leave the host's resource files in the offer. A repository install
+already has its own receipt and must never be moved or rolled back as
+one of the host's part files. */
+static boolean download_choose_source(struct download *download, unsigned long now)
+{
+	short index = download->choosing - 1;
+	struct download_file *file = &download->files[index];
+	unsigned long received = 0;
+	short action = map_share_community_update(tag_name_strip_path(download->level_name), file->size,
+		file->hash, download->file_count > 1, download->serial << 3 | index, &received);
+
+	if (action == COMMUNITY_JOIN_WAIT)
+	{
+		if (received > download->done_bytes)
+		{
+			download->done_bytes = received;
+			download->progress_at = now;
+		}
+		if (elapsed(download->progress_at, now, STALL_TIMEOUT))
+			download_fail("Download timed out.");
+		else if (elapsed(download->reported_at, now, PROGRESS_INTERVAL))
+			download_report(_progress_downloading);
+		return FALSE;
+	}
+	if (action == COMMUNITY_JOIN_CANCEL)
+	{
+		download_leave();
+		return FALSE;
+	}
+	map_share_community_end();
+	download->choosing = 0;
+	download->offered_at = now;
+	download->progress_at = now;
+	download->done_bytes = 0;
+	if (action == COMMUNITY_JOIN_INSTALLED)
+	{
+		error(_error_silent, "map sharing: installed %s from Community Maps", download->level_name);
+		download->done_bytes = file->size;
+		free(file->have);
+		free(file->asked);
+		download->file_count--;
+		if (index != download->file_count)
+			*file = download->files[download->file_count];
+	}
+	return TRUE;
+}
+
 static void download_update(
 	void)
 {
@@ -2923,7 +3408,7 @@ static void download_update(
 	if (download->state != _download_asking && download->state != _download_transferring)
 		return;
 	/* (the game left, or its map changed) */
-	if (!game || csstrcmp(game->map.name, download->level_name))
+	if (!game || csstrcmp(game->map.name, download->level_name) || (unsigned long)game->map.version != download->version)
 	{
 		error(_error_silent, "map sharing: the download of %s stopped: the game is on another map now",
 			download->level_name);
@@ -2933,9 +3418,11 @@ static void download_update(
 	if (download->state == _download_asking)
 	{
 		if (elapsed(download->asked_at, now, OFFER_TIMEOUT))
-			download_fail("The host did not answer the request for the map.");
+			download_fail("No reply from host.");
 		return;
 	}
+	if (download->choosing && !download_choose_source(download, now))
+		return;
 	for (index = 0; index < download->file_count; index++)
 	{
 		struct download_file *file = &download->files[index];
@@ -2973,7 +3460,7 @@ static void download_update(
 			/* (unreadable, or changed meanwhile: made anew) */
 			else if (!download_file_create(file))
 			{
-				download_fail("The map could not be written to custom_maps.");
+				download_fail("Check folder access.");
 				return;
 			}
 			download->progress_at = now;
@@ -2995,7 +3482,7 @@ static void download_update(
 	}
 	if (elapsed(download->progress_at, now, STALL_TIMEOUT))
 	{
-		download_fail("The download stopped: no player sent any of the map for a minute.");
+		download_fail("Download stalled.");
 		return;
 	}
 	download_reach_sources();
@@ -3012,8 +3499,7 @@ static void download_update(
 		}
 		download->logged_at = now;
 		error(_error_silent, "map sharing: %lu of %lu bytes, %d connections, %lu bytes a second",
-			download->done_bytes, download->total_bytes, (int)connections,
-			download->last_window_time ? download->last_window_bytes * 1000 / download->last_window_time : 0);
+			download->done_bytes, download->total_bytes, (int)connections, download_rate(download));
 	}
 	if (elapsed(download->window_at, now, RATE_WINDOW))
 	{
@@ -3051,6 +3537,9 @@ boolean map_share_machine_downloading(
 	struct host_machine const *machine = host_machine_valid(machine_index) ?
 		&map_share_globals.machines[machine_index] : NULL;
 
+	/* (a machine fetching the game's MCC package: mcc_share.c) */
+	if (mcc_share_game_machine_active(machine_index))
+		return TRUE;
 	return machine && host_machine_downloading(machine);
 }
 
@@ -3060,6 +3549,9 @@ boolean map_share_machine_needs_map(
 	struct host_machine const *machine = host_machine_valid(machine_index) ?
 		&map_share_globals.machines[machine_index] : NULL;
 
+	/* (a machine fetching the game's MCC package: mcc_share.c) */
+	if (mcc_share_game_machine_needs_map(machine_index))
+		return TRUE;
 	return machine && !machine->downloaded && host_machine_downloading(machine);
 }
 
@@ -3234,6 +3726,7 @@ static void host_request(
 	machine->downloading = TRUE;
 	error(_error_silent, "map sharing: machine #%ld asks for %s (files 0x%X)", machine_index, request->level_name,
 		(unsigned)request->wanted);
+	server_event_map_share(machine_index, request->level_name, "asked", 0, 0);
 }
 
 /* a machine's request, as it comes: taken at once if the last it made was
@@ -3360,15 +3853,29 @@ static void host_progress(
 		(machine->done > machine->advanced_done && machine->done == machine->offered_total) ||
 		progress->state == _progress_done)
 	{
-		machine->advanced_done = machine->done;
+		/* (a dedicated server's event at each tenth it passes, going on:
+		what it says it has never goes back) */
+		if (progress->state == _progress_downloading && machine->offered_total &&
+			machine->done > machine->advanced_done &&
+			(unsigned long long)machine->done * 10 / machine->offered_total !=
+			(unsigned long long)machine->advanced_done * 10 / machine->offered_total)
+		{
+			server_event_map_share(machine_index, machine->request.level_name, "downloading", machine->done,
+				machine->offered_total);
+		}
+		if (machine->done > machine->advanced_done)
+			machine->advanced_done = machine->done;
 		machine->advanced_at = machine->heard_at | 1;
 	}
 	machine->downloading = progress->state != _progress_failed;
 	machine->downloaded = progress->state == _progress_done;
-	if (progress->state != _progress_downloading)
+	if (progress->state != _progress_downloading && !machine->end_said)
 	{
+		machine->end_said = TRUE;
 		error(_error_silent, "map sharing: machine #%ld %s %s", machine_index,
 			progress->state == _progress_done ? "downloaded" : "could not download", machine->request.level_name);
+		server_event_map_share(machine_index, machine->request.level_name,
+			progress->state == _progress_done ? "downloaded" : "failed", machine->done, machine->offered_total);
 	}
 }
 
@@ -3479,6 +3986,8 @@ void map_share_update(
 	unsigned long host_address = map_share_host_address();
 	short index;
 
+	/* (MCC package sharing, a map of mcc_maps: mcc_share.c, whatever the Custom Edition maps do) */
+	mcc_share_game_update();
 	map_share_files_update();
 	/* (internet play: a player that shares answers the others, who reach it
 	by its key hash) */
@@ -3522,6 +4031,9 @@ void map_share_render(
 	short base_length;
 	long percent;
 
+	mcc_share_game_render();
+	if (download->choosing)
+		return;
 	if (download->state != _download_asking && download->state != _download_transferring)
 		return;
 	font_tag_index = interface_get_tag_index(_interface_font_terminal);
@@ -3535,8 +4047,7 @@ void map_share_render(
 	}
 	else
 	{
-		unsigned long rate = download->last_window_time ?
-			download->last_window_bytes * 1000 / download->last_window_time : 0;
+		unsigned long rate = download_rate(download);
 		short sources = 0;
 		short index;
 
