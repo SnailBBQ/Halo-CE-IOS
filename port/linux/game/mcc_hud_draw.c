@@ -18,6 +18,8 @@
 #include "rasterizer/xbox/rasterizer_xbox_hardware_bitmaps.h"
 #include "mcc_cache.h"
 #include "mcc_hud_draw.h"
+#include "custom_edition_cache.h"
+#include "custom_edition_hud_scale.h"
 #include "hud_button_layout.h"
 #include "controller_glyphs.h"
 #include <string.h>
@@ -182,10 +184,9 @@ static void mcc_hud_button_draw(struct bitmap_data const *bitmap, real x, real b
         height=(index<8 ? 33.0f : 34.0f)*scale;
         y=bottom-13.0f*scale-height*0.5f;
         u=(index<8 ? 50.0f : 36.0f)/64.0f;v=(index<8 ? 35.0f : 40.0f)/64.0f;
-        hud_button_control_bounds(index,&x,&y,&width,&height);
     }
     if (config_boolean("display.high_res_hud"))
-        hud_button_face_bounds(mcc_buttons_style,index,&x,&y,&width,&height);
+        hud_button_gameplay_bounds(mcc_buttons_style,index,&x,&y,&width,&height);
     memset(&parameters,0,sizeof(parameters));
     parameters.map[0]=(struct bitmap_data *)bitmap;
     parameters.map_texture_scale[0].i=parameters.map_texture_scale[0].j=1.0f;
@@ -234,12 +235,21 @@ real mcc_hud_bitmap_scale(long bitmap_group_index)
 /* Screen-effect masks have no HUD placement: their coordinates are native
  * screen pixels. Apply the bitmap's half-size flag, not the placement canvas
  * factor. Borrow the mask only during this view's synchronous HUD effect;
- * cinematic masks and the renderer's viewport fallback retain their units. */
+ * cinematic masks and the renderer's viewport fallback retain their units.
+ * A Custom Edition map's mask takes its Halo PC HUD scale flags the same way:
+ * the halopc-restored sniper scope's, four times the stock one's pixels, at
+ * a quarter (custom_edition_hud_scale.c). */
 void mcc_hud_mask_begin(struct bitmap_data const *bitmap)
 {
-    mcc_hud_mask=mcc_cache_tags_loaded() && bitmap && bitmap->tag_index!=NONE ? bitmap : NULL;
-    mcc_hud_mask_scale=mcc_hud_mask ?
-        mcc_hud_bitmap_scale(bitmap->tag_index)/mcc_hud_canvas_scale() : 1.0f;
+    boolean custom_edition = custom_edition_cache_tags_loaded();
+
+    mcc_hud_mask=(mcc_cache_tags_loaded() || custom_edition) && bitmap && bitmap->tag_index!=NONE ? bitmap : NULL;
+    if (!mcc_hud_mask)
+        mcc_hud_mask_scale=1.0f;
+    else if (custom_edition)
+        mcc_hud_mask_scale=custom_edition_hud_bitmap_scale(bitmap->tag_index);
+    else
+        mcc_hud_mask_scale=mcc_hud_bitmap_scale(bitmap->tag_index)/mcc_hud_canvas_scale();
 }
 
 void mcc_hud_mask_end(void)
@@ -251,7 +261,7 @@ void mcc_hud_mask_end(void)
 void mcc_hud_mask_transform(struct bitmap_data const *bitmap,
     real_vector2d *size,real_vector2d *texture_scale)
 {
-    if (!mcc_cache_tags_loaded() || !bitmap || bitmap!=mcc_hud_mask) return;
+    if (!bitmap || bitmap!=mcc_hud_mask) return;
     size->i*=mcc_hud_mask_scale;
     size->j*=mcc_hud_mask_scale;
     /* Both linear pixel coordinates and normalized texture coordinates
@@ -284,7 +294,7 @@ boolean mcc_hud_icon_draw(long bitmap_group_index, struct bitmap_data const *bit
         button_index=mcc_hud_button_index(icon);
         button=mcc_hud_button_bitmap(button_index);
         if (button) {
-            /* Match the native High-Res HUD's 21x26 face, capital center
+            /* Match the native High-Res HUD's 21x26 cell, capital center
              * and text advance. Low-res MCC retains its existing geometry. */
             boolean high_res=config_boolean("display.high_res_hud");
             real button_scale=viewport_scale*(high_res ? 1.0f : 20.0f/26.0f);

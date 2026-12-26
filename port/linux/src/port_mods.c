@@ -49,6 +49,9 @@ at startup whether to play them anyway, turn those named off, or quit
 #include "platform.h"
 #include "port_config.h"
 #include "port_mods.h"
+#include "png_decode.h"
+#include "map_jpeg.h"
+#include "../game/bmp_files.h"
 #include "posix.h"
 #include "tomlc17.h"
 
@@ -111,10 +114,13 @@ struct port_mod
 	/* its bitmaps' multipurpose maps and HUD meters keep their channels
 	where the Xbox does (channel_order = "xbox"), not where Halo PC does */
 	int xbox_channels;
+	int flag_team_permutations;
 	/* turned off in the Mods menu */
 	int disabled;
 	/* its place in the load order */
 	long position;
+	long saved_position;
+	int saved_disabled;
 	/* its place in the order its files were listed in (later wins), or -1:
 	not played */
 	long order;
@@ -361,7 +367,7 @@ static int mod_read(struct port_mod *mod, const char *root, const char *folder)
 	static const char *const keys[] =
 	{
 		"name", "id", "version", "authors", "description", "maps", "load_after", "load_before", "incompatible", "format",
-		"channel_order",
+		"channel_order", "flag_team_permutations",
 	};
 	char path[MAXIMUM_PATH_LENGTH];
 	size_t size = 0;
@@ -463,6 +469,11 @@ static int mod_read(struct port_mod *mod, const char *root, const char *folder)
 		platform_log("mods: %s line %d: channel_order is not \"pc\" or \"xbox\": its bitmaps are taken as Halo PC's",
 			path, value.lineno);
 	}
+	value = toml_get(result.toptab, "flag_team_permutations");
+	if (value.type == TOML_BOOLEAN)
+		mod->flag_team_permutations = value.u.boolean;
+	else if (value.type != TOML_UNKNOWN)
+		platform_log("mods: %s line %d: flag_team_permutations must be true or false", path, value.lineno);
 	value = toml_get(result.toptab, "format");
 	if (value.type == TOML_INT64 && value.u.int64 > MODS_FORMAT)
 	{
@@ -716,6 +727,8 @@ static void mods_order(const char *root)
 			if (names_equal(mod->folder, disabled.names[other]))
 				mod->disabled = 1;
 		}
+		mod->saved_position = index;
+		mod->saved_disabled = mod->disabled;
 	}
 	names_dispose(&kept);
 	names_dispose(&disabled);
@@ -1014,6 +1027,31 @@ long port_mods_file_find(const char *tag_file, const char *map_name)
 	return found;
 }
 
+long port_mods_file_sibling(long file, const char *extension)
+{
+	const struct port_mod_file *base;
+	char key[MAXIMUM_PATH_LENGTH];
+	const char *dot;
+	long index;
+
+	if (file < 0 || file >= port_mods.file_count)
+		return -1;
+	base = &port_mods.files[file];
+	dot = strrchr(base->key, '.');
+	if (!dot || dot - base->key + strlen(extension) >= sizeof(key))
+		return -1;
+	memcpy(key, base->key, dot - base->key);
+	strcpy(key + (dot - base->key), extension);
+	for (index = port_mods.buckets[key_hash(key) % FILE_BUCKET_COUNT]; index >= 0; index = port_mods.files[index].next)
+	{
+		const struct port_mod_file *other = &port_mods.files[index];
+
+		if (other->mod == base->mod && !strcmp(other->key, key))
+			return index;
+	}
+	return -1;
+}
+
 int port_mods_file_stamp(long file, unsigned long *size, unsigned long stamp[2])
 {
 	struct posix_file_information information;
@@ -1103,6 +1141,11 @@ int port_mods_file_xbox_channels(long file)
 	return file >= 0 && file < port_mods.file_count && port_mods.mods[port_mods.files[file].mod].xbox_channels;
 }
 
+int port_mods_file_flag_team_permutations(long file)
+{
+	return file >= 0 && file < port_mods.file_count && port_mods.mods[port_mods.files[file].mod].flag_team_permutations;
+}
+
 const char *port_mods_file_path(long file)
 {
 	return file >= 0 && file < port_mods.file_count ? port_mods.files[file].path : "";
@@ -1183,14 +1226,139 @@ long port_mods_at(long position)
 	return position >= 0 && position < port_mods.mod_count ? port_mods.ordered[position] : -1;
 }
 
-const char *port_mods_name(long index)
-{
-	return index >= 0 && index < port_mods.mod_count ? port_mods.mods[index].name : "";
-}
-
 int port_mods_on(long index)
 {
 	return index >= 0 && index < port_mods.mod_count && mod_on(&port_mods.mods[index]);
+}
+
+int port_mods_info(long index, struct port_mod_info *info)
+{
+	const struct port_mod *mod;
+
+	if (index < 0 || index >= port_mods.mod_count)
+		return 0;
+	mod = &port_mods.mods[index];
+	info->name = mod->name;
+	info->authors = mod->authors;
+	info->version = mod->version;
+	info->description = mod->description;
+	info->folder = mod->folder;
+	info->map_count = mod->map_count;
+	info->maps = (const char *const *)mod->maps;
+	return 1;
+}
+
+/* Moving a mod back or toggling it twice also clears the unsaved indicator. */
+int port_mods_changed(void)
+{
+	long index;
+
+	for (index = 0; index < port_mods.mod_count; index++)
+	{
+		const struct port_mod *mod = &port_mods.mods[index];
+
+		if (mod->saved_position != mod->position || mod->saved_disabled != mod->disabled)
+			return 1;
+	}
+	return 0;
+}
+
+static unsigned char *preview_bitmap(unsigned char const *bytes, unsigned long size, unsigned long *width, unsigned long *height)
+{
+	struct bmp_file_picture picture;
+	unsigned char *rgba;
+	unsigned long i;
+
+	if (bmp_file_open(bytes, size, &picture) != _bmp_file_status_ok || picture.width > 2048 || picture.height > 2048)
+		return NULL;
+	rgba = malloc(picture.width * picture.height * 4);
+	if (!rgba)
+		return NULL;
+	*width = picture.width;
+	*height = picture.height;
+	bmp_file_fit(bytes, &picture, 0, 0, picture.width, picture.height, (uint32_t *)rgba);
+	/* The bitmap reader gives little-endian ARGB. Mod previews use RGBA. */
+	for (i = 0; i < picture.width * picture.height * 4; i += 4)
+	{
+		unsigned char blue = rgba[i];
+
+		rgba[i] = rgba[i + 2];
+		rgba[i + 2] = blue;
+	}
+	return rgba;
+}
+
+static unsigned char *preview_file(char const *path, char const *extension, unsigned long *width, unsigned long *height)
+{
+	enum { MAX_BYTES = 4 * 1024 * 1024 };
+	struct posix_file_information file;
+	unsigned char *bytes, *pixels = NULL;
+	size_t size, got = 0;
+#ifdef HALO_ARM64_GUEST
+	FILE *stream;
+#else
+	SDL_IOStream *stream;
+#endif
+
+	if (!posix_plain_entry(path, 0) || posix_stat(path, &file) || file.size_high ||
+		!file.size_low || file.size_low > MAX_BYTES)
+		return NULL;
+	size = file.size_low;
+	bytes = malloc(size);
+	if (!bytes)
+		return NULL;
+#ifdef HALO_ARM64_GUEST
+	stream = fopen(path, "rb");
+	if (stream)
+	{
+		got = fread(bytes, 1, size, stream);
+		fclose(stream);
+	}
+#else
+	stream = SDL_IOFromFile(path, "rb");
+	if (stream)
+	{
+		got = SDL_ReadIO(stream, bytes, size);
+		SDL_CloseIO(stream);
+	}
+#endif
+	if (got == size)
+	{
+		if (!strcmp(extension, "png"))
+			pixels = png_decode_rgba(bytes, size, MAX_BYTES, 2048, 16 * 1024 * 1024, width, height);
+		else if (!strcmp(extension, "bmp"))
+			pixels = preview_bitmap(bytes, size, width, height);
+		else
+			pixels = jpeg_decode_rgba(bytes, size, MAX_BYTES, 2048, width, height);
+	}
+	free(bytes);
+	return pixels;
+}
+
+unsigned char *port_mods_preview(long index, unsigned long *width, unsigned long *height)
+{
+	static char const *const extensions[] = { "png", "jpg", "jpeg", "bmp" };
+	char path[MAXIMUM_PATH_LENGTH];
+	int length;
+	size_t i;
+
+	if (index < 0 || index >= port_mods.mod_count)
+		return NULL;
+	length = snprintf(path, sizeof(path), "%s/mods/%s", platform_data_root(), port_mods.mods[index].folder);
+	if (length < 0 || (size_t)length >= sizeof(path) || !posix_plain_entry(path, 1))
+		return NULL;
+	for (i = 0; i < sizeof(extensions) / sizeof(*extensions); i++)
+	{
+		unsigned char *pixels;
+		int n = snprintf(path + length, sizeof(path) - length, "/preview.%s", extensions[i]);
+
+		if (n < 0 || (size_t)n >= sizeof(path) - length)
+			continue;
+		pixels = preview_file(path, extensions[i], width, height);
+		if (pixels)
+			return pixels;
+	}
+	return NULL;
 }
 
 int port_mods_status(long index, char *text, unsigned long size)
@@ -1225,43 +1393,6 @@ int port_mods_status(long index, char *text, unsigned long size)
 		return _port_mod_out_of_order;
 	}
 	return _port_mod_fine;
-}
-
-int port_mods_details(long index, char *text, unsigned long size)
-{
-	const struct port_mod *mod;
-	size_t length;
-	long map;
-
-	if (!text || !size)
-		return 0;
-	text[0] = 0;
-	if (index < 0 || index >= port_mods.mod_count)
-		return 0;
-	mod = &port_mods.mods[index];
-	if (mod->version[0])
-		snprintf(text, size, "Version %s\n", mod->version);
-	length = strlen(text);
-	if (mod->authors[0])
-		snprintf(text + length, size - length, "By %s\n", mod->authors);
-	length = strlen(text);
-	snprintf(text + length, size - length, "Folder: %s\n", mod->folder);
-	length = strlen(text);
-	if (mod->maps)
-	{
-		snprintf(text + length, size - length, "For:");
-		for (map = 0; map < mod->map_count; map++)
-		{
-			length = strlen(text);
-			snprintf(text + length, size - length, "%s %s", map ? "," : "", mod->maps[map]);
-		}
-		length = strlen(text);
-		snprintf(text + length, size - length, "\n");
-	}
-	length = strlen(text);
-	if (mod->description[0])
-		snprintf(text + length, size - length, "\n%s", mod->description);
-	return 1;
 }
 
 long port_mods_move(long position, long places)

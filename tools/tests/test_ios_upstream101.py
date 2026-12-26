@@ -45,9 +45,13 @@ static void event_manager_post_button(short c,int button){assert(c==0 && button=
 static boolean multiplayer_player(short c){initialized++;playing[c]=1;return TRUE;}
 static boolean p2p_joined_listed_host(void){return listed_host;}
 static void lobby_dedicated_set(struct advertised_game *g,boolean dedicated){assert(g==active);dedicated_calls++;dedicated_value=dedicated;}
-static boolean ui_widget_port_join(struct widget_instance *w,struct advertised_game *g,const char *name,boolean *deleted){(void)w;(void)name;(void)deleted;assert(g==active);joined=lobby_local_player_count();return TRUE;}
+static struct {unsigned long preview_address;} multiplayer;static int direct_stops;
+static void preview_direct_stop(void){direct_stops++;}
+#define MAX(a,b) ((a)>(b)?(a):(b))
+static boolean ui_widget_port_join(struct widget_instance *w,struct advertised_game *g,const char *name,unsigned long address,boolean *deleted){(void)w;(void)name;(void)address;(void)deleted;assert(g==active);joined=lobby_local_player_count();return TRUE;}
 '''
 code+=function('source/interface/ui_widget.c','widget_takes_any_controller')+'\n'+function('source/interface/ui_widget.c','widget_takes_events_of_controller')
+code+='\n'+function('port/linux/game/menu_functions.c','preview_has_room')
 for name in ('preview_add','preview_leave','preview_join'):code+='\n'+function('port/linux/game/menu_functions.c',name)
 code+=r'''
 int main(void){struct widget_instance w={0};boolean deleted=0;

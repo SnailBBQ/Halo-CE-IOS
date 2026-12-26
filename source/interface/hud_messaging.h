@@ -44,6 +44,9 @@ void hud_messaging_port_timer_set(
 	struct hud_timer_state const *state);
 short hud_messaging_port_message_count(
 	void);
+/* port: the message area in this view, or NULL for none (network_chat.c) */
+union rectangle2d const *hud_messaging_port_bounds(
+	void);
 
 void scripted_hud_set_state_message(
 	short message_index);
@@ -82,6 +85,10 @@ void scripted_hud_messages_clear(
 void hud_render_timer(
 	void);
 void hud_print_message(
+	short local_player_index,
+	wchar_t const *message);
+/* port: a bystander's line only when the HUD has room */
+void hud_print_kill_feed_message(
 	short local_player_index,
 	wchar_t const *message);
 void hud_add_item_message(

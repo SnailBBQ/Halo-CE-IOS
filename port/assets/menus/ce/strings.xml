@@ -363,6 +363,7 @@
 		<string text="Join a game by its invite link,\nor one a Discord invite\nreached."/>
 		<string text="Host a game on the Internet:\nplayers join by its invite\nlink or Discord."/>
 		<string text="Host a game on your LAN\nonly." map="4"/>
+		<string text="Play offline with 1 to 4\nplayers on this device."/>
 		<string text="Play the campaign with a\nfriend in split screen:\nplayer 2 on a gamepad."/>
 		<string text="Set all the attributes for your \nmultiplayer gametypes and\nkeep them for future use." map="5"/>
 	</strings>
@@ -375,6 +376,7 @@
 		<string text="EDIT GAMETYPES" map="5"/>
 		<string text="SERVER BROWSER"/>
 		<string text="CO-OP CAMPAIGN"/>
+		<string text="SPLIT SCREEN"/>
 	</strings>
 	<strings name="main_menu/multiplayer_type_select/server_settings/cap_server_settings_options" map="ui\shell\main_menu\multiplayer_type_select\server_settings\cap_server_settings_options">
 		<string text="Enter a name for your server." map="0"/>
@@ -440,11 +442,14 @@
 		<string text="The game's objectives (hills, flags, balls and the like)\nwill appear in your Motion Tracker." map="0"/>
 		<string text="The game's objectives will have special markers\ndisplayed over them on screen." map="1"/>
 		<string text="The game's objectives will not be visible in your\nMotion Tracker or on screen." map="2"/>
+		<string text="Show objective markers only while they are in view."/>
 		<string text="All other players in the game will show up on your \nMotion Tracker when mobile." map="3"/>
 		<string text="Other friendly players in the game will show up on \nyour Motion Tracker when mobile." map="4"/>
 		<string text="Other players in the game will never show up on your\nMotion Tracker." map="5"/>
 		<string text="Green triangles will appear over the heads of your\nteammates as a reminder that you should not shoot\nthem." map="6"/>
 		<string text="Your teammates will only be denoted by the color of\ntheir armor." map="7"/>
+		<string text="Players choose whether to see who killed whom,\nunder Video Setup &gt; Multiplayer HUD."/>
+		<string text="No kill feed for anyone. Players see only their\nown kills and deaths."/>
 	</strings>
 	<strings name="main_menu/settings_select/multiplayer_setup/indicator_options_edit/indicator_options_labels" map="ui\shell\main_menu\settings_select\multiplayer_setup\indicator_options_edit\indicator_options_labels">
 		<string text="OBJECTIVES INDICATOR:" map="0"/>
@@ -469,6 +474,7 @@
 		<string text="MOTION TRACKER" map="0"/>
 		<string text="NAV POINTS" map="1"/>
 		<string text="NONE" map="2"/>
+		<string text="IN VIEW"/>
 	</strings>
 	<strings name="main_menu/settings_select/multiplayer_setup/item_options_edit/cap_item_options" map="ui\shell\main_menu\settings_select\multiplayer_setup\item_options_edit\cap_item_options">
 		<string text="Everyone has a limitless supply of grenades, which\nmakes for loud, explosive and occasionally messy fun."/>
@@ -513,6 +519,18 @@
 		<string text="Everyone spawns with a plasma pistol as their secondary\nweapon (where the map has one)."/>
 		<string text="Everyone spawns with a plasma rifle as their secondary\nweapon (where the map has one)."/>
 		<string text="Everyone spawns with a needler as their secondary\nweapon (where the map has one)."/>
+		<string text="Players spawn with the usual frag grenades: up to\nfour, fewer with five or more players."/>
+		<string text="Players spawn with no frag grenades."/>
+		<string text="Players spawn with one frag grenade."/>
+		<string text="Players spawn with two frag grenades."/>
+		<string text="Players spawn with three frag grenades."/>
+		<string text="Players spawn with four frag grenades."/>
+		<string text="Players spawn with the usual plasma grenades:\nnone, unless the weapon set or map gives some."/>
+		<string text="Players spawn with no plasma grenades."/>
+		<string text="Players spawn with one plasma grenade."/>
+		<string text="Players spawn with two plasma grenades."/>
+		<string text="Players spawn with three plasma grenades."/>
+		<string text="Players spawn with four plasma grenades."/>
 	</strings>
 	<strings name="main_menu/settings_select/multiplayer_setup/item_options_edit/item_options_labels" map="ui\shell\main_menu\settings_select\multiplayer_setup\item_options_edit\item_options_labels">
 		<string text="INFINITE GRENADES:" map="0"/>
@@ -524,6 +542,8 @@
 		<string text="PRIMARY WEAPON:"/>
 		<string text="SECONDARY WEAPON:"/>
 		<string text="MAP WEAPONS:"/>
+		<string text="FRAG GRENADES:"/>
+		<string text="PLASMA GRENADES:"/>
 	</strings>
 	<strings name="main_menu/settings_select/multiplayer_setup/item_options_edit/var_infinite_grenades" map="ui\shell\main_menu\settings_select\multiplayer_setup\item_options_edit\var_infinite_grenades">
 		<string text="YES" map="0"/>
@@ -580,13 +600,7 @@
 		<string text="When you suicide, you must wait fifteen seconds \nbefore you can respawn. This will give you an idea of \nwhat eternity is like." map="27"/>
 		<string text="Players keep their current mouse aim assist setting."/>
 		<string text="Disable mouse aim assist for mouse/keyboard players.\nController and touch aim assist are unchanged."/>
-		<string text="Everyone sees the stock game's shields and\novershield, whatever their own settings."/>
-		<string text="Everyone's shields light their surroundings as\nthey flare."/>
-		<string text="Everyone's shields light their surroundings as\nthey flare, three times as far (Light Show)."/>
-		<string text="For everyone, the overshield rises up the body\nand stays lit, in its own color."/>
-		<string text="For everyone, shields light their surroundings,\nand the overshield rises and stays lit."/>
-		<string text="For everyone, Light Show's shield glow, and the\novershield rising and staying lit."/>
-		<string text="Not synced: each player sees the shield effects\nof their own Video Setup settings."/>
+		<string text="Choose glow, overshield and shield look options."/>
 	</strings>
 	<strings name="main_menu/settings_select/multiplayer_setup/player_options_edit/player_options_labels" map="ui\shell\main_menu\settings_select\multiplayer_setup\player_options_edit\player_options_labels">
 		<string text="NUMBER OF LIVES:" map="0"/>
@@ -597,8 +611,6 @@
 		<string text="ODD MAN OUT:" map="5"/>
 		<string text="INVISIBLE PLAYERS:" map="6"/>
 		<string text="SUICIDE PENALTY:" map="7"/>
-		<string text="AIM ASSIST:"/>
-		<string text="SHIELD EFFECTS:"/>
 	</strings>
 	<strings name="main_menu/settings_select/multiplayer_setup/player_options_edit/var_invisible_players" map="ui\shell\main_menu\settings_select\multiplayer_setup\player_options_edit\var_invisible_players">
 		<string text="YES" map="0"/>
@@ -768,13 +780,27 @@
 		<string text="You'll need to hold the hill for five minutes to win." map="4"/>
 		<string text="Spend a full ten minutes dominating the hill and the\ngame is yours." map="5"/>
 		<string text="Get a comfy chair, because you'll need to control the\nhill for a solid fifteen minutes in order to win." map="6"/>
+		<string text="There is no skull limit."/>
+		<string text="Deliver 1 skull to a hill to win."/>
+		<string text="Deliver 2 skulls to a hill to win."/>
+		<string text="Deliver 5 skulls to a hill to win."/>
+		<string text="Deliver 10 skulls to a hill to win."/>
+		<string text="Deliver 15 skulls to a hill to win."/>
+		<string text="Deliver 20 skulls to a hill to win."/>
+		<string text="Deliver 25 skulls to a hill to win."/>
+		<string text="Deliver 30 skulls to a hill to win."/>
+		<string text="Deliver 40 skulls to a hill to win."/>
+		<string text="Deliver 50 skulls to a hill to win."/>
+		<string text="Deliver 75 skulls to a hill to win."/>
+		<string text="Deliver 100 skulls to a hill to win."/>
+		<string text="Keep the current skull limit."/>
 		<string text="This is a team game." map="7"/>
 		<string text="It's every man for himself." map="8"/>
 		<string text="There will be only one Hill at a time."/>
-		<string text="There will be two Hills at once. Holding either one\nscores."/>
-		<string text="There will be three Hills at once. Holding any of\nthem scores."/>
-		<string text="There will be four Hills at once. Holding any of\nthem scores."/>
-		<string text="There will be five Hills at once. Holding any of\nthem scores."/>
+		<string text="There will be two Hills at once."/>
+		<string text="There will be three Hills at once."/>
+		<string text="There will be four Hills at once."/>
+		<string text="There will be five Hills at once."/>
 		<string text="The game will have no time limit.  It will only end\nwhen someone wins." map="9"/>
 		<string text="This game will have a 10 minute time limit.  It will\nend after the time limit is up or someone wins." map="10"/>
 		<string text="This game will have a 15 minute time limit.  It will\nend after the time limit is up or someone wins." map="11"/>
@@ -787,18 +813,10 @@
 		<string text="MOVING HILL:" map="0"/>
 		<string text="SCORE TO WIN:" map="1"/>
 		<string text="TEAM PLAY:" map="2"/>
-		<string text="MULTI-HILL:"/>
 	</strings>
 	<strings name="main_menu/settings_select/multiplayer_setup/playlist_edit/koth_edit/var_moving_hill" map="ui\shell\main_menu\settings_select\multiplayer_setup\playlist_edit\koth_edit\var_moving_hill">
 		<string text="YES" map="0"/>
 		<string text="NO" map="1"/>
-	</strings>
-	<strings name="main_menu/settings_select/multiplayer_setup/playlist_edit/koth_edit/var_multi_hill">
-		<string text="OFF"/>
-		<string text="2"/>
-		<string text="3"/>
-		<string text="4"/>
-		<string text="5"/>
 	</strings>
 	<strings name="main_menu/settings_select/multiplayer_setup/playlist_edit/koth_edit/var_score_to_win" map="ui\shell\main_menu\settings_select\multiplayer_setup\playlist_edit\koth_edit\var_score_to_win">
 		<string text="1 MINUTE" map="0"/>
@@ -933,7 +951,7 @@
 		<string text="Choose which interface indica-\ntors are available while playing \nthis gametype.\nThis gametype:" map="5"/>
 		<string text="Modify gameplay options and\nrules used by teamplay game\nmodes.\nThis gametype:" map="6"/>
 		<string text="Save changes you've made to\nthis gametype and return to\nthe previous screen.\nThis gametype:" map="7"/>
-		<string text="Choose the rules of OpenCE's\ngametypes: SWAT, Infection,\nGun Game and Hardcore.\nThis gametype:"/>
+		<string text="Choose the rules of OpenCE's\ngametypes: SWAT, Infection,\nGun Game, Headhunter and\nHardcore. This gametype:"/>
 	</strings>
 	<strings name="main_menu/settings_select/multiplayer_setup/playlist_edit/playlist_edit_options" map="ui\shell\main_menu\settings_select\multiplayer_setup\playlist_edit\playlist_edit_options">
 		<string text="CHANGE NAME" map="0"/>
@@ -1129,6 +1147,8 @@
 		<string text="Vehicles will respawn every 5 minutes if idle." map="6"/>
 		<string text="Players standing on a vehicle are carried by it.\nOff: as the original game, riders slide off."/>
 		<string text="Players standing on a vehicle are carried by it.\nOff: as the original game, riders slide off."/>
+		<string text="Enter empty seats in vehicles occupied by\nopponents."/>
+		<string text="You cannot board a vehicle occupied by an\nopponent."/>
 		<string text="Adjust vehicle placement for the Red Team." map="7"/>
 		<string text="Adjust vehicle placement for the Blue Team." map="8"/>
 		<string text="The map will contain the default vehicles specified\nin the map.  Includes Warthogs, Scorpion tanks, \nGhosts, Banshees and Covenant Gun Turrets." map="9"/>
@@ -1215,6 +1235,7 @@
 		<string text="VEHICLE RESPAWN TIME:" map="7"/>
 		<string text="SIDE:" map="8"/>
 		<string text="VEHICLE RIDING:"/>
+		<string text="ENEMY VEHICLE ENTRY:"/>
 	</strings>
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/audio_option_labels" map="ui\shell\main_menu\settings_select\player_setup\player_profile_edit\audio_settings\audio_option_labels">
 		<string text="MASTER VOLUME:" map="0"/>
@@ -1406,8 +1427,8 @@
 		<string text="Set this profile's controller\nsensitivity and layouts.\n\nProfile:"/>
 		<string text="Adjust the mouse's sensitivity\nand aiming.\n\nProfile:"/>
 		<string text="Adjust the volume of the music\nand of everything else.\n\nProfile:"/>
-		<string text="Choose a window or the full\nscreen, the frame rate and more.\n\nProfile:"/>
-		<string text="Internet play, updates and the\nmultiplayer HUD.\n\nProfile:"/>
+		<string text="The display, the graphics and\nthe multiplayer HUD.\n\nProfile:"/>
+		<string text="Internet play, map sharing\nand updates.\n\nProfile:"/>
 		<string text="Change the current profile's\nfree-for-all multiplayer color.\n\nProfile:" map="7"/>
 		<string text="Halo: Combat Evolved, the Xbox\ngame, on this computer.\n\nProfile:"/>
 	</strings>

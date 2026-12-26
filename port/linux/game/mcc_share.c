@@ -27,10 +27,12 @@
 #include "mcc_share_package.h"
 #include "mcc_share_storage.h"
 #include "../src/mcc_share_metadata.h"
+#include "../src/mcc_local_package.h"
 #include "../src/posix.h"
 #include "tag_files/tag_groups.h"
 #include <stdlib.h>
 #include "mcc_workshop.h"
+#include "server_director.h"
 #include <xtl.h>
 #include <errno.h>
 #include <stdio.h>
@@ -154,6 +156,15 @@ static int mcc_share_io_safe(char const *path)
     platform_translate_path(path,native,sizeof(native));
     return posix_mcc_share_path_safe(native);
 }
+#if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+static int mcc_share_io_lock(char const *path)
+{
+    char native[1024];
+    platform_translate_path(path,native,sizeof(native));
+    return posix_mcc_share_lock(native);
+}
+#endif
+
 static int mcc_share_io_publish(char const *from,char const *to)
 {
     char a[1024],b[1024];
@@ -297,6 +308,16 @@ static void mcc_share_host_refused(void *user, long machine, char const *level, 
     error(_error_silent,"mcc share: machine #%ld's download of %s refused (result %d): %s",machine,level,result,why);
 }
 
+/* (the host) a joiner's download, for a dedicated server's events as a Custom
+Edition map's is (map_share.c); a package offered is MCC_SHARE_MAXIMUM_TOTAL_BYTES
+at most, which an unsigned long holds */
+static void mcc_share_host_progress(void *user, long machine, char const *level, uint64_t done, uint64_t total)
+{
+    (void)user;
+    server_event_map_share(machine,level,done==total ? "downloaded" : "downloading",(unsigned long)done,
+        (unsigned long)total);
+}
+
 static void mcc_share_host_package_files(void *user, char const *level,
     struct mcc_share_host_package *package)
 {
@@ -314,6 +335,13 @@ static uint32_t mcc_share_upload_limit(
 	return (uint32_t)PIN(kilobytes, 16, 256000) * 1024;
 }
 
+static int mcc_share_compress_enabled(
+	void *user)
+{
+	(void)user;
+	return config_boolean("network.map_share_compress");
+}
+
 static uint64_t mcc_share_free_bytes(
 	void *user)
 {
@@ -324,9 +352,10 @@ static uint64_t mcc_share_free_bytes(
 	ULARGE_INTEGER available;
 	ULARGE_INTEGER total;
 	ULARGE_INTEGER free_total;
+	char const *directory = mcc_local_maps_override()[0] ? "d:\\mcc_maps" : "d:\\";
 
 	(void)user;
-	if (!GetDiskFreeSpaceExA("d:\\", &available, &total, &free_total))
+	if (!GetDiskFreeSpaceExA(directory, &available, &total, &free_total))
 		return 0;
 	return available.QuadPart;
 #endif
@@ -353,19 +382,23 @@ static int mcc_share_package_taken(void *user, char const *level)
 static int mcc_share_destination(void *user, char const *level,
     struct mcc_share_file const *files, int count, char folder[64])
 {
-    struct mcc_sha256 hash;
+    struct sha256 hash;
     unsigned char digest[32];
     char hex[65];
     int i;
     (void)user;
-    mcc_sha256_begin(&hash);
-    mcc_sha256_add(&hash,mcc_share_digest,32);
-    mcc_sha256_add(&hash,mcc_share_metadata,32);
+    /* The player has accepted. The library must exist before checking
+    space on its volume or making the staging folder inside it. */
+    if (mcc_local_maps_override()[0] && (!mcc_share_io_safe("mcc_maps") ||
+        (!mcc_share_io_exists("mcc_maps") && !mcc_share_io_make("mcc_maps")))) return 0;
+    sha256_begin(&hash);
+    sha256_add(&hash,mcc_share_digest,32);
+    sha256_add(&hash,mcc_share_metadata,32);
     for (i=0;i<count;i++) {
-        mcc_sha256_add(&hash,files[i].leaf,(int)strlen(files[i].leaf)+1);
-        mcc_sha256_add(&hash,files[i].sha256,32);
+        sha256_add(&hash,files[i].leaf,(int)strlen(files[i].leaf)+1);
+        sha256_add(&hash,files[i].sha256,32);
     }
-    mcc_sha256_end(&hash,digest); mcc_share_list_hex(digest,hex);
+    sha256_end(&hash,digest); mcc_share_list_hex(digest,hex);
     snprintf(folder,64,"dl_%.20s",hex);
     return snprintf(mcc_share_installed,sizeof(mcc_share_installed),"mcc_maps\\%s\\%s",
         folder,strrchr(level,'\\')+1)<(int)sizeof(mcc_share_installed);
@@ -976,6 +1009,7 @@ void mcc_share_game_update(
 		env.upload_limit = mcc_share_upload_limit;
         env.host_finished = mcc_share_host_finished;
         env.host_refused = mcc_share_host_refused;
+        env.host_progress = mcc_share_host_progress;
 #if defined(HALO_ANDROID)
         env.hash_begin = mcc_share_hash_begin;
         env.hash_poll = mcc_share_hash_poll;
@@ -984,6 +1018,7 @@ void mcc_share_game_update(
 		env.free_bytes = mcc_share_free_bytes;
 		env.offered = mcc_share_offered;
 		env.destination = mcc_share_destination;
+		env.compress_enabled = mcc_share_compress_enabled;
 		env.io.make_directory = mcc_share_io_make;
 		env.io.remove_directory = mcc_share_io_remove;
 		env.io.directory_exists = mcc_share_io_exists;
@@ -991,6 +1026,10 @@ void mcc_share_game_update(
 		env.io.delete_file = mcc_share_io_delete;
 		env.io.path_safe = mcc_share_io_safe;
 		env.io.publish_directory = mcc_share_io_publish;
+#if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+		env.io.lock_stage = mcc_share_io_lock;
+		env.io.unlock_stage = posix_mcc_share_close;
+#endif
         env.io.open_native_read = mcc_share_open_native_said;
 #ifdef HALO_WEB
         web_mcc_share_io(&env.io);

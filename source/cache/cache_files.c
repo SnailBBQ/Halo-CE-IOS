@@ -616,6 +616,14 @@ void scenario_tags_unload(
 
 		hud_hires_tags_unloaded();
 	}
+	/* port: the GPU programs drawn with until the next map loads are on no
+	map's list (port/linux/src/d3d8_gl.c): a map that fails to load leaves
+	the last one's list as it was */
+	{
+		extern void program_cache_map_unloaded(void);
+
+		program_cache_map_unloaded();
+	}
 	sound_cache_close();
 	texture_cache_close();
 	/* port: the mods' tags go, after the sound and texture caches that held
@@ -1219,6 +1227,10 @@ boolean cache_files_give_time_to_precache(
 	there yet: precached once it is */
 	if (map_share_downloading(map_name))
 		return FALSE;
+	/* port: a missing Custom Edition file belongs to map admission,
+	   never to the damaged-disc dialog */
+	if (custom_edition_level_name(map_name))
+		return custom_edition_cache_playable(map_name);
 	if (cache_files_precache_map_loaded(map_name))
 	{
 		result = TRUE;
@@ -1289,6 +1301,15 @@ long scenario_tags_load(
 				scenario_tags_unload();
 				return NONE;
 			}
+			/* port: the GPU programs the map drew with, loaded ahead
+			(port/linux/src/d3d8_gl.c), as for Xbox maps below; an MCC map's
+			list is its own, not the Xbox map's of its name
+			(the cache key includes the complete package and level path) */
+			{
+				extern void program_cache_map_loaded(const char *map_name);
+
+				program_cache_map_loaded(scenario_name);
+			}
 			/* port: clear prior mods; MCC resources remain authored. */
 			mods_tags_loaded(scenario_name);
 			result = cache_file_globals.tag_header->scenario_tag_index;
@@ -1331,6 +1352,15 @@ long scenario_tags_load(
 
 				hud_hires_tags_loaded(cache_file_globals.tag_header->scenario_tag_index);
 			}
+			/* port: the GPU programs the map drew with, loaded ahead
+			(port/linux/src/d3d8_gl.c), as for Xbox maps below; a Custom
+			Edition map's list is its own, not the Xbox map's of its name
+			(custom_maps\bloodgulch lists as custom_maps_bloodgulch) */
+			{
+				extern void program_cache_map_loaded(const char *map_name);
+
+				program_cache_map_loaded(scenario_name);
+			}
 			/* (and the mods' tags, as below) */
 			{
 				extern void mods_tags_loaded(char const *map_name);
@@ -1339,7 +1369,12 @@ long scenario_tags_load(
 			}
 			result = cache_file_globals.tag_header->scenario_tag_index;
 		}
-
+		else
+		{
+			/* port: a refused import never reaches scenario_tags_unload */
+			sound_cache_close();
+			texture_cache_close();
+		}
 		return result;
 	}
 	if (cache_file_open(stripped_scenario_name, &cache_file_globals.header))
@@ -1449,6 +1484,13 @@ long scenario_tags_load(
 				extern void hud_hires_tags_loaded(long scenario_index);
 
 				hud_hires_tags_loaded(cache_file_globals.tag_header->scenario_tag_index);
+			}
+			/* port: the GPU programs the map drew with, loaded ahead of its
+			first frame (port/linux/src/d3d8_gl.c) */
+			{
+				extern void program_cache_map_loaded(const char *map_name);
+
+				program_cache_map_loaded(cache_file_globals.header.name);
 			}
 			/* port: the mods' sounds, bitmaps, text and models played over
 			the map's, last, over the menus' tags too, and with the high-res

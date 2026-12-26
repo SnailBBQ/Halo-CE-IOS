@@ -9,7 +9,7 @@ from harness import (CHECK_FAILED, build, constant, enum_with, function, mutated
                      run, structure)
 from harness.audio import permutation_picker  # noqa: E402
 
-CASES = ["forty-variations", "thirty-two", "maximum", "replaced-ranges"]
+CASES = ["forty-variations", "thirty-two", "maximum", "replaced-ranges", "map-rate"]
 NEGATIVE_CONTROLS = {
     # the old refusal (OpenH1 issue 1170): a mod's sound picking from more than 32 permutations left out
     "refuse-past-32": (("\t\t\t\trange->actual_permutation_count < 1 ||\n",
@@ -38,7 +38,8 @@ def generated(fault=None):
     types += "".join(line + "\n" for line in mods_header.splitlines()
                      if line.startswith(("#define MOD_TAG_FILE_", "#define MAXIMUM_MOD_TAG_FILE_SIZE")))
     encoder = read("port/linux/game/custom_edition_sounds.c")
-    code = encoder[encoder.index("/* ---------- constants */"):]
+    types += "static void map_loading_pulse(void) {}\n"
+    code = read("port/linux/src/xbox_adpcm.h") + "\n" + encoder[encoder.index("/* ---------- constants */"):]
     mods = read("port/linux/game/mods.c")
     code += "\n".join(function(mods, name) for name in ["mods_read_be16", "mods_read_be32", "mods_read_short",
                                                          "mods_read_real", "mods_in_file", "mods_finite_real",

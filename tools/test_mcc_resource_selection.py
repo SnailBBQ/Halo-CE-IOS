@@ -31,9 +31,11 @@ def build_resource_tool(work, android=False):
 #define CloseHandle(h) ((void)(h))
 ''')
     resources = (game / 'mcc_resources.c').read_text().replace('../../third_party/zlib/zlib_prefixed.h',
-        (ROOT / 'port/third_party/zlib/zlib_prefixed.h').as_posix())
+        (ROOT / 'port/third_party/zlib/zlib_prefixed.h').as_posix()).replace('../src/sha256.h',
+        (ROOT / 'port/linux/src/sha256.h').as_posix())
     planner = (GAME / 'mcc_share_package.c').read_text()
-    code = (ROOT / 'tools/tests/mcc_resource_selection.c').read_text()
+    code = (ROOT / 'tools/tests/mcc_resource_selection.c').read_text().replace('../src/sha256.h',
+        (ROOT / 'port/linux/src/sha256.h').as_posix())
     code = code.replace('/* RESOURCES */', resources).replace('/* PLANNER */',
         '\n'.join(function(planner, n) for n in ('base_resource_copy', 'base_resources')))
     (work / 'driver.c').write_text(code)
@@ -48,8 +50,8 @@ def build_resource_tool(work, android=False):
     if android:
         # (the same driver as Android builds it: its host hash jobs in play)
         (work / 'android.c').write_text('#define HALO_ANDROID 1\n#include "driver.c"\n')
-        return compile_tool(work, [work / 'android.c', package, GAME / 'mcc_sha256.c', work / 'crc.c'])
-    return compile_tool(work, [work / 'driver.c', package, GAME / 'mcc_sha256.c',
+        return compile_tool(work, [work / 'android.c', package, ROOT / 'port/linux/src/sha256.c', work / 'crc.c'])
+    return compile_tool(work, [work / 'driver.c', package, ROOT / 'port/linux/src/sha256.c',
                               work / 'crc.c'])
 
 
@@ -66,7 +68,7 @@ def test_early_failure_cancels_no_host_job(tmp_path):
     assert result.stdout == 'none 0\n'
 
 
-@pytest.mark.parametrize('case', ['match', 'mismatch', 'override', 'unused', 'changed', 'cache', 'stage', 'both',
+@pytest.mark.parametrize('case', ['match', 'mismatch', 'override', 'unused', 'changed', 'cache', 'mp_base', 'stage', 'both',
     'owned_mismatch', 'unused_mismatch', 'all_mismatch', 'denied'])
 def test_local_resources(resource_tool, tmp_path, case):
     def resource(value, kind=2):

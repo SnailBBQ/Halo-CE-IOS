@@ -17,13 +17,13 @@ def stage_tool(tmp_path_factory):
         ROOT / "port/linux/game/mcc_share_stage.c",
         ROOT / "port/linux/game/mcc_share_rules.c",
         ROOT / "port/linux/game/mcc_package.c",
-        ROOT / "port/linux/game/mcc_sha256.c",
+        ROOT / "port/linux/src/sha256.c",
         ROOT / "port/linux/src/posix_mcc_share.c",
     ])
 
 
-def run(tool, *args):
-    result = subprocess.run([str(tool), *map(str, args)], capture_output=True, text=True, timeout=20)
+def run(tool, *args, cwd=None):
+    result = subprocess.run([str(tool), *map(str, args)], cwd=cwd, capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
     return result.stdout.strip()
 
@@ -47,6 +47,13 @@ def test_partial_file_race_does_not_truncate_or_delete(stage_tool, tmp_path):
     assert run(stage_tool, "partial_collision", tmp_path) == "write 7"
     assert (tmp_path / "mcc_staging/snapshot/m0.map.part").read_bytes() == b"not ours"
     assert not (tmp_path / "mcc_maps/snapshot").exists()
+
+
+def test_live_stage_is_exclusive_and_interrupted_stage_can_be_reclaimed(stage_tool, tmp_path):
+    run(stage_tool, "interrupted", tmp_path)
+    assert (tmp_path / "mcc_staging/snapshot/m0.map").read_bytes() == b"x"
+    assert run(stage_tool, "concurrent", tmp_path) == "install 0"
+    assert (tmp_path / "mcc_maps/snapshot/m0.map").read_bytes() == b"x"
 
 
 def test_atomic_nested_install(stage_tool, tmp_path):
@@ -206,6 +213,32 @@ def test_link_above_the_managed_folders_is_the_users_own(stage_tool, tmp_path):
         assert run(stage_tool, "safe", link / "steamapps/workshop/content/1695791/1") == "1"
         assert run(stage_tool, "safe", link / "mcc_staging/snapshot") == "1"
         assert run(stage_tool, "install", link) == "install 0"
+    finally:
+        remove_link(link)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows resolves native paths with GetFullPathNameA")
+def test_current_directory_prefix_keeps_managed_path_checks(stage_tool, tmp_path):
+    package = tmp_path / "mcc_maps/package"
+    package.mkdir(parents=True)
+    (tmp_path / "mcc_maps/link").symlink_to(package, target_is_directory=True)
+    assert run(stage_tool, "safe", "./mcc_maps/package", cwd=tmp_path) == "1"
+    for path in ("./mcc_maps/link", "./mcc_maps/./package", "./mcc_maps/../mcc_maps/package"):
+        assert run(stage_tool, "safe", path, cwd=tmp_path) == "0"
+
+
+@pytest.mark.parametrize("parent", [".mcc_staging/dl_0123456789abcdef0123", "dl_0123456789abcdef0123", "My Package"])
+def test_nested_folder_names_do_not_move_the_download_boundary(stage_tool, tmp_path, parent):
+    library = tmp_path / "Shared Library"
+    snapshot = library / parent
+    snapshot.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    (outside / "mcc_maps").mkdir(parents=True)
+    link = snapshot / "assets"
+    make_link(link, outside)
+    try:
+        assert run(stage_tool, "safe", link / "mcc_maps/preview.png", library) == "0"
+        assert run(stage_tool, "safe", snapshot / "mcc_maps/preview.png", library) == "1"
     finally:
         remove_link(link)
 

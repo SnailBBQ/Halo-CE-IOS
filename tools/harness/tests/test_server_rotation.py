@@ -9,18 +9,19 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
+from harness import CHECK_FAILED, ROOT, build, mutated, read, run  # noqa: E402
 
 CASES = [
     "names", "custom-maps", "paths", "gametypes", "rules", "whitespace-comments", "quotes", "long", "ui",
     "rotation-separators", "rotation-limits", "round-trip", "rule-find", "rule-values", "check-kind", "map-header",
-    "resolve", "maps-each",
+    "resolve", "maps-each", "custom-folders",
     "long-map-level",
     "rotation-cut-entry",
     "resolve-version",
     "resolve-case",
     "riding-rule",
     "riding-coop-entry",
+    "coop-difficulty",
 ]
 
 # a fault in server_rotation.c and the case that must catch it
@@ -55,7 +56,9 @@ NEGATIVE_CONTROLS = {
                           "resolve"),
     "missing-unflagged": (("entry->map_name, entry->map_name, entry->map_name);\n\t\tentry->map_missing = 1;",
                            "entry->map_name, entry->map_name, entry->map_name);"), "resolve"),
-    "campaign-listed": (("type != 1 ||", ""), "maps-each"),
+    "campaign-listed": (("type != 1 || (custom ?", "(custom ?"), "maps-each"),
+    "coop-difficulty-ignored": (("!strcmp(entry->gametype, \"coop\") && text_equal_case(", "0 && text_equal_case("),
+                                "coop-difficulty"),
     "riding-alias-dropped": (('RULE_BOOLEAN("vehicle_riding", "riding",', 'RULE_BOOLEAN("vehicle_riding", NULL,'),
                              "riding-rule"),
     "custom-maps-case-sensitive": (("posix_find_entry_case_insensitive(folder, file_name, on_disk, sizeof(on_disk))",
@@ -63,6 +66,8 @@ NEGATIVE_CONTROLS = {
 }
 # (controls a case-insensitive file system cannot see: it finds Mixed_Case.map by any spelling)
 CASE_CONTROLS = {"custom-maps-case-sensitive"}
+FILES = "port/windows/src/win32_files.c" if sys.platform == "win32" else "port/linux/src/posix_files.c"
+PLATFORM_FILES = (str(ROOT / FILES),)
 
 
 def generated(fault=None):
@@ -70,10 +75,12 @@ def generated(fault=None):
     code = code.replace('#include "../game/mcc_server.h"', '#include "mcc_server.h"')
     if fault:
         code = mutated(code, *fault)
+    code = read("port/linux/src/custom_edition_folders.c") + "\n" + code
     # (the platform's headers: the test's stubs stand for what the file calls)
     stub = "/* (the test's stubs) */\n"
-    return (("server_rotation.h", read("port/linux/src/server_rotation.h")), ("platform.h", stub),
-            ("port_config.h", stub), ("posix.h", stub),
+    return (("custom_edition_folders.h", read("port/linux/src/custom_edition_folders.h")),
+            ("server_rotation.h", read("port/linux/src/server_rotation.h")), ("platform.h", stub),
+            ("port_config.h", stub), ("posix.h", read("port/linux/src/posix.h")),
             ("mcc_server.h", "/* MCC resolution is exercised by test_mcc_server.py. */\n"
              "static void mcc_server_resolve(struct server_entry *entry) {(void)entry;}\n"
              "static int mcc_server_maps_each(void (*each)(void *, const char *, const char *, const char *),"
@@ -81,8 +88,8 @@ def generated(fault=None):
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_case(case):
-    status, output = run(build("server_rotation", generated()), case)
+def test_case(case, tmp_path):
+    status, output = run(build("server_rotation", generated(), PLATFORM_FILES), case, cwd=tmp_path)
     assert status == 0, output
 
 
@@ -93,9 +100,9 @@ def case_insensitive_files():
 
 
 @pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
-def test_negative_control(control):
+def test_negative_control(control, tmp_path):
     if control in CASE_CONTROLS and case_insensitive_files():
         pytest.skip("this file system finds a file in any case")
     fault, case = NEGATIVE_CONTROLS[control]
-    status, output = run(build("server_rotation", generated(fault)), case)
+    status, output = run(build("server_rotation", generated(fault), PLATFORM_FILES), case, cwd=tmp_path)
     assert status == CHECK_FAILED, f"server_rotation.c with a fault ({control}) passed '{case}': the test cannot see it"

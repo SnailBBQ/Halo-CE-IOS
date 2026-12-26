@@ -93,6 +93,10 @@ boolean network_game_port_vehicle_riding(void);
 void network_game_port_vehicle_riding_start(struct network_game *game);
 /* a dedicated server: the riding rule (NONE, FALSE or TRUE) of the co-op entry it applied last */
 void network_game_port_vehicle_riding_entry(short rule);
+/* the round's enemy vehicle entry rule, from the host in a network game */
+boolean network_game_port_enemy_vehicle_entry(void);
+boolean network_game_port_enemy_vehicle_entry_enabled(struct network_game const *game);
+void network_game_port_enemy_vehicle_entry_start(struct network_game *game);
 /* whether this machine is a co-op client, whose devices only the host moves */
 boolean network_coop_devices_remote(void);
 /* devices.c: a group's devices were set straight to its value */
@@ -152,7 +156,10 @@ boolean network_coop_vote_skip(void);
 cinematic, or because the mission failed); now is the game time before the
 revert */
 void network_coop_reverted(long now);
+/* main.c: before restoring the checkpoint */
+void network_coop_reverting(void);
 void network_coop_reset_recovery(void);
+void network_coop_record_kill(long dead_unit_index, long killing_player_index);
 /* main.c: the skip vote is over once the skip has reverted */
 void network_coop_skip_done(void);
 /* the vote count to show, if a skippable cinematic is playing */
