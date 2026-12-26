@@ -6380,7 +6380,15 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 			/* (not a render target's: its pixels change as it is drawn into,
 			and its lookup resolves them; the serials as the lookup left
 			them, an upload in it having written a watched page) */
+#ifdef HALO_IOS_GUEST
+			/* The host cannot see guest writes (its watch serial never changes), so a
+			small uncompressed bitmap the game rewrites between draws (the server
+			browser's text) must be looked up, and its content checked, at every bind. */
+			if (!material_preparing && !target && description.direct &&
+				(description.compressed || xgpu_texture_face_size(&description) > 131072))
+#else
 			if (!material_preparing && !target && description.direct)
+#endif
 			{
 				texture_stage_remember(stage, texture, memory_watch_serial(), xgpu_texture_lookup_serial(),
 					gl_target, gl_texture, sampler, texture_scale[stage], key->sampler_type[stage]);
