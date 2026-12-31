@@ -2,7 +2,7 @@
 
 A native iPhone and iPad port of *Halo: Combat Evolved*, built on the [OpenCE](https://github.com/OpenCommunityEdition/OpenCE) engine. Touch and controller support, cross-play with OpenCE players, iOS/iPadOS 15 or later.
 
-**Status:** playable on jailbroken devices. The Non-Jailbreak build is in beta. Current source: **M2.6.127** (OpenCE build 704, network 46). See [release notes](docs/ios/RELEASE_NOTES.md) and [device tests](docs/ios/DEVICE_TESTS.md).
+**Status:** playable on jailbroken devices. The Non-Jailbreak build is in beta. Current source: **M2.6.128** (OpenCE build 706, network 46). See [release notes](docs/ios/RELEASE_NOTES.md) and [device tests](docs/ios/DEVICE_TESTS.md).
 
 <p align="center">
   <img src="docs/ios/images/main-menu-xbox-ui.jpg" alt="Halo CE main menu on iPhone" width="640">
